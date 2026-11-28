@@ -202,6 +202,7 @@ def make_card(task: Path, output: Path) -> dict:
         "solution.json sources are byte-identical to the workspace sources.",
         "No debug/probe/TODO kernel is submitted as the final solution.",
         "Workspace, blockDim, and UB/queue sizes are checked for the largest case before full.",
+        "numel/offset/stride arithmetic uses int64 where the largest case can exceed int32.",
         "One tiny and one largest case both ran without RUNTIME_ERROR before full.",
         "At least one tiny, one tail/edge, and one large local case passed.",
     ]
@@ -251,6 +252,17 @@ def make_card(task: Path, output: Path) -> dict:
         writer.writerow(["reason", "uuid"])
         for uuid, reason in required.items():
             writer.writerow([reason, uuid])
+
+    rules = [
+        "# Edge-case policy",
+        "",
+        "- GroupNorm: require C % num_groups == 0; otherwise mark the workload invalid.",
+        "- IOU: zero-area boxes give 0/0; define the result or mark the workload invalid.",
+        "- IndexPut: duplicate indices with accumulate=False are undefined; use unique indices or accumulate=True.",
+        "- Scatter: duplicate indices are undefined; do not chase an unspecified overwrite order.",
+        "- Large shapes: use int64 for numel/offset/stride; size workspace and tile from the largest case.",
+    ]
+    (output / "invalid_rules.md").write_text("\n".join(rules) + "\n", encoding="utf-8")
 
     # Engineering skeletons only: no algorithm, no answer.
     input_names = list(inputs)
