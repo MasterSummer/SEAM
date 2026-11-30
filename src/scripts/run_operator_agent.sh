@@ -236,9 +236,14 @@ Rules:
      official smoke as the repeated iteration loop.
    - After a local case passes, snapshot the current solution:
      python $REPO_ROOT/src/scripts/checkpoint.py --task $WORKSPACE --label <stage>.
-   - On a failure, read analysis/failure-card.md and analysis/plan.json before changing code.
+   - On a failure, read analysis/failure-card.md, analysis/unknowns.json and analysis/plan.json before changing code.
+   - Before editing, write analysis/unknowns.md with known facts, unknown hypotheses,
+     rejected paths, and exactly one discriminating experiment. The experiment must
+     distinguish at least two unknowns; do not change code to guess.
    - Work in short iterations: one failing UUID, one hypothesis, one change,
      one local fast_iter case, then record the result in notes.
+   - If two consecutive iterations produce no new evidence, stop changing code and
+     escalate with the unknown list. Do not spend the remaining budget repeating.
    - Before final full, run review_solution.py and fix every critical item:
      source drift, TODO/probe kernel, debug leftovers, missing required cases.
    - Runtime gate: before full, verify workspace/blockDim/UB sizes and run one

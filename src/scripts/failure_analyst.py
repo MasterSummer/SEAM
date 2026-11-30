@@ -39,6 +39,10 @@ def fallback(task: Path) -> dict:
         "next_experiments": ([{"name": "deterministic next check", "command": "", "expected": questions[0]}] if questions else []),
         "priority": "shape_before_numerical",
         "next_single_change": questions[0] if questions else "",
+        "known": [],
+        "unknown": questions[:3],
+        "rejected": [],
+        "next_discriminating_experiment": questions[0] if questions else "",
         "fallback": True,
     }
 
@@ -65,7 +69,11 @@ Return JSON only with this schema:
   "missing_evidence": ["..."],
   "next_experiments": [{"name": "...", "command": "...", "expected": "..."}],
   "priority": "build|shape|runtime|numerical|environment",
-  "next_single_change": "..."
+  "next_single_change": "...",
+  "known": ["..."],
+  "unknown": ["..."],
+  "rejected": ["..."],
+  "next_discriminating_experiment": "..."
 }
 Rules:
 - At most 3 hypotheses.
@@ -75,6 +83,8 @@ Rules:
 - If shape, ask for candidate vs reference shape/dtype and dim/tiling mapping.
 - If runtime, ask for the first runtime UUID and clean-card reproduction.
 - If numerical, ask for one element/reduction comparison.
+- Always separate known facts, unknown hypotheses, and rejected paths.
+- Exactly one next experiment must discriminate between at least two unknowns.
 - If environment, say retry clean card, no code change.
 Failure card:
 """ + card

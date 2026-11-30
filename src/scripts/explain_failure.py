@@ -192,6 +192,50 @@ def build_questions(klass: str, build_error: dict, failure: dict) -> list[str]:
     return ["Resume the task or collect a final result first."]
 
 
+
+def build_unknowns(klass: str, failure: dict) -> dict:
+    if klass == "E0_build":
+        return {
+            "known": ["build failed before any workload ran"],
+            "unknown": ["which source line/type/header causes the first compiler error"],
+            "rejected": [],
+            "next_discriminating_experiment": "open the first file:line and test only that include/type fix",
+        }
+    if klass == "E2_shape":
+        return {
+            "known": ["candidate/reference metadata is captured below"],
+            "unknown": ["which rank/dim/tiling branch produces the shape mismatch"],
+            "rejected": [],
+            "next_discriminating_experiment": "compare one tiny case output shape/dtype, then one non-last-dim case",
+        }
+    if klass == "E1_runtime":
+        return {
+            "known": ["failure is runtime, not a numerical comparison"],
+            "unknown": ["first runtime UUID; whether it reproduces on a clean card", "workspace/blockDim/UB/alignment cause"],
+            "rejected": [],
+            "next_discriminating_experiment": "replay the first runtime UUID on a clean card, then one tiny case",
+        }
+    if klass == "E4_environment":
+        return {
+            "known": ["candidate was not compared; input/reference/device failed first"],
+            "unknown": ["whether a clean card changes the result"],
+            "rejected": ["numerical debugging before environment is excluded"],
+            "next_discriminating_experiment": "retry the same solution on a clean card; do not edit numerics",
+        }
+    if klass == "E3_numerical":
+        return {
+            "known": ["shape/dtype are reported below; no NaN/Inf in the first failure unless stated"],
+            "unknown": ["whether reference uses HF32/TF32", "whether accumulation order or split-K changes the error"],
+            "rejected": [],
+            "next_discriminating_experiment": "dump one output element; compare candidate, reference, and CPU float64 dot product",
+        }
+    return {
+        "known": ["no authoritative failure evidence yet"],
+        "unknown": ["whether the task has a final result"],
+        "rejected": [],
+        "next_discriminating_experiment": "collect a final result or resume the task",
+    }
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", required=True)
@@ -213,6 +257,7 @@ def main() -> int:
     if args.probe and klass not in ("E0_build", "E4_environment"):
         shape_evidence = probe_one(task, str(failure.get("workload") or ""), args.device)
     questions = build_questions(klass, build_error, failure)
+    unknowns = build_unknowns(klass, failure)
     out_dir = Path(args.output).resolve() if args.output else task / "analysis"
     out_dir.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -231,9 +276,14 @@ def main() -> int:
         "process_flags": flags,
         "questions": questions,
         "next_single_check": questions[0] if questions else "",
+        "known": unknowns["known"],
+        "unknown": unknowns["unknown"],
+        "rejected": unknowns["rejected"],
+        "next_discriminating_experiment": unknowns["next_discriminating_experiment"],
     }
     (out_dir / "evidence.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (out_dir / "questions.json").write_text(json.dumps(questions, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (out_dir / "unknowns.json").write_text(json.dumps(unknowns, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     card = [
         f"### {ev['task']}/{failure.get('workload', '?')}", "",
         f"- class: {klass}",
@@ -248,6 +298,13 @@ def main() -> int:
         f"- local_result: {ev['local_status']} tested={ev['local_tested']} passed={ev['local_passed']}",
         f"- process_flags: {', '.join(flags) if flags else 'none'}",
         f"- next_single_check: {payload['next_single_check']}",
+        f"- next_discriminating_experiment: {payload['next_discriminating_experiment']}",
+        "",
+        "#### Known / Unknown / Rejected",
+        "",
+        *[f"- known: {x}" for x in payload["known"]],
+        *[f"- unknown: {x}" for x in payload["unknown"]],
+        *[f"- rejected: {x}" for x in payload["rejected"]],
         "", "#### First failure shape", "",
         "```json", json.dumps(failure.get("shape") or {}, ensure_ascii=False, indent=2)[:3000], "```",
     ]
