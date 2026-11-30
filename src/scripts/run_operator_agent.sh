@@ -3,10 +3,14 @@
 set -euo pipefail
 
 # Keep build/agent scratch off the shared /tmp filesystem.
-RUNTIME_TMP="${SEAM_TMPDIR:-/home/yiding/tmp}"
+RUNTIME_TMP="${SEAM_TMPDIR:-/opt/data/npu_kernelbench_runs/tmp}"
 mkdir -p "$RUNTIME_TMP"
 export TMPDIR="$RUNTIME_TMP"
 export SEAM_AGENT_TMPDIR="$RUNTIME_TMP"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-/opt/data/cache/uv}"
+export PIP_CACHE_DIR="${PIP_CACHE_DIR:-/opt/data/cache/pip}"
+export MODELSCOPE_CACHE="${MODELSCOPE_CACHE:-/opt/data/cache/modelscope}"
+mkdir -p "$UV_CACHE_DIR" "$PIP_CACHE_DIR" "$MODELSCOPE_CACHE"
 
 usage() {
   cat <<'USAGE'
