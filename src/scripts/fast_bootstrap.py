@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -14,9 +15,11 @@ from npu_kernelbench.data.solution import Solution
 def main() -> int:
     task = Path(sys.argv[1]).resolve()
     work = Path(sys.argv[2]).resolve()
-    solution = Solution.model_validate(json.loads((task / "solution.json").read_text()))
+    solution_path = Path(sys.argv[3]).resolve() if len(sys.argv) > 3 and sys.argv[3] else task / "solution.json"
+    solution = Solution.model_validate(json.loads(solution_path.read_text()))
     definition = Definition.model_validate(json.loads((task / "definition.json").read_text()))
     work.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(solution_path, work / "solution.json")
     sources_dir = work / "sources"
     sources_dir.mkdir(parents=True, exist_ok=True)
     for entry in solution.sources:
@@ -27,6 +30,7 @@ def main() -> int:
     print(json.dumps({
         "status": "success",
         "work": str(work),
+        "solution": str(solution_path),
         "kernel": str(work / "kernel.so"),
         "sources": str(work / "sources"),
     }, ensure_ascii=False))

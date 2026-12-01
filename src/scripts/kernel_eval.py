@@ -256,27 +256,52 @@ def update_best(task: Path, solution: Path, envelope: dict) -> None:
     }
     best_score_path(task).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+FAULT_KERNEL_RE = re.compile(r"(?:fault\s+)?kernel_name\s*=\s*([A-Za-z0-9_.-]+)", re.IGNORECASE)
+
+
+def _extract_fault_kernel(text: str) -> str:
+    match = FAULT_KERNEL_RE.search(text or "")
+    return match.group(1) if match else ""
+
+
 def classify_failure_origins(
     statuses: Counter, failures: list[dict], stderr: str, passed: int
 ) -> tuple[dict, str, dict]:
     evidence = stderr.lower()
+    stderr_fault_kernel = _extract_fault_kernel(stderr)
+    stderr_is_candidate_kernel = bool(
+        stderr_fault_kernel and not stderr_fault_kernel.lower().startswith(("aclnn", "dsarandom", "te_"))
+    )
     reference_op = any(marker in evidence for marker in (
         "aclnnreplicationpad", "aclnnuniform", "aclnninplaceuniform",
-        "call aclnn", "reference run() failed",
+        "dsarandomuniform", "aclnnsub", "call aclnn", "reference run() failed",
     ))
     device_stream = any(marker in evidence for marker in (
         "rtstreamsynchronizewithtimeout", "acl stream", "device fault",
-        "aicore exception", "507014", "507034", "suspect remote error",
+        "aicore exception", "507014", "507015", "507033", "507034", "suspect remote error",
     ))
     origins: dict[str, int] = {}
     for failure in failures:
         status = str(failure.get("status") or "")
+        msg = str(failure.get("message") or "").lower()
+        fail_kernel = _extract_fault_kernel(str(failure.get("message") or "")) or stderr_fault_kernel
+        is_candidate_kernel = bool(
+            fail_kernel and not fail_kernel.lower().startswith(("aclnn", "dsarandom", "te_"))
+        )
+        msg_ref = any(marker in msg for marker in (
+            "aclnninplaceuniform", "dsarandomuniform", "aclnnreplicationpad",
+            "reference run() failed", "build_baseline", "gen_inputs",
+        ))
+        if fail_kernel:
+            failure["fault_kernel"] = fail_kernel
         if status == "COMPILE_ERROR":
             origin = "build"
-        elif status == "INCORRECT_NUMERICAL":
+        elif status in {"INCORRECT_NUMERICAL", "INCORRECT_SHAPE", "REWARD_HACK"}:
             origin = "candidate"
         elif status in {"RUNTIME_ERROR", "TIMEOUT", "LAUNCH_ERROR"}:
-            if reference_op and not device_stream:
+            if is_candidate_kernel or stderr_is_candidate_kernel:
+                origin = "candidate"
+            elif msg_ref or (reference_op and not device_stream):
                 origin = "reference"
             elif device_stream:
                 origin = "environment"
@@ -284,8 +309,6 @@ def classify_failure_origins(
                 origin = "candidate_mixed"
             else:
                 origin = "candidate"
-        elif status == "REWARD_HACK":
-            origin = "candidate"
         else:
             origin = "unknown"
         failure["origin"] = origin
@@ -415,9 +438,10 @@ def main() -> int:
     env = os.environ.copy()
     env["ASCEND_RT_VISIBLE_DEVICES"] = str(args.device)
     env["PYTHONUNBUFFERED"] = "1"
-    uv_cache = task / ".uv-cache"
-    uv_cache.mkdir(parents=True, exist_ok=True)
-    env["UV_CACHE_DIR"] = str(uv_cache)
+    if not env.get("UV_CACHE_DIR"):
+        uv_cache = task / ".uv-cache"
+        uv_cache.mkdir(parents=True, exist_ok=True)
+        env["UV_CACHE_DIR"] = str(uv_cache)
     env["UV_NO_PROGRESS"] = "1"
     env.pop("NO_PROXY", None)
     env.pop("no_proxy", None)

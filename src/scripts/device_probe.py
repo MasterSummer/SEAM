@@ -4,7 +4,11 @@ from __future__ import annotations
 import argparse, os, subprocess, sys, time
 from pathlib import Path
 
-PYTHON = os.environ.get("FAST_PYTHON", "/home/yiding/npu-kernelbench/.venv/bin/python")
+DEFAULT_VENV_PYTHON = "/home/yiding/npu-kernelbench/.venv/bin/python"
+PYTHON = os.environ.get(
+    "FAST_PYTHON",
+    DEFAULT_VENV_PYTHON if Path(DEFAULT_VENV_PYTHON).is_file() else sys.executable,
+)
 
 
 def probe(card: int) -> tuple[bool, str]:
@@ -30,7 +34,10 @@ def main() -> int:
         print(f"card={args.card} attempt={attempt + 1} ok={ok} {message}", flush=True)
         if ok:
             return 0
-        time.sleep(5)
+        if "No module named" in message:
+            return 1
+        if attempt + 1 < max(1, args.retries):
+            time.sleep(5)
     return 1
 
 

@@ -189,23 +189,66 @@ def make_card(task: Path, output: Path) -> dict:
             writer.writerow([dtypes, ",".join(map(str, ranks)), int(tail), int(empty), int(non_last),
                              ";".join(uuids), len(uuids)])
 
+    # Boundary profile: summarize actual boundary traits present in this task.
+    all_ranks = sorted({r for row in case_rows for r in str(row.get("ranks") or "").split(",") if r})
+    all_case_dtypes = sorted({d for row in case_rows for d in str(row.get("dtypes") or "").split(",") if d})
+    max_numel_overall = max((int(row.get("max_numel") or 0) for row in case_rows), default=0)
+    max_last_dim_bytes = 0
+    scalar_values: dict[str, list[Any]] = {}
+    for workload in workloads:
+        for _, shape, dtype in tensor_specs(workload):
+            if shape:
+                max_last_dim_bytes = max(max_last_dim_bytes, int(shape[-1]) * SIZE_BYTES.get(dtype, 4))
+        for k, v in attrs(workload).items():
+            vals = scalar_values.setdefault(k, [])
+            if v not in vals:
+                vals.append(v)
+    has_tail_any = any(int(row.get("tail") or 0) == 1 for row in case_rows)
+    has_empty_any = any(int(row.get("empty") or 0) == 1 for row in case_rows)
+    has_non_last_any = any(int(row.get("non_last") or 0) == 1 for row in case_rows)
+    int32_risk = max_numel_overall >= (1 << 28) or (max_numel_overall * 4) >= (1 << 30)
+    ub_row_risk = max_last_dim_bytes > 32768
+    boundary_profile = {
+        "num_cases": len(case_rows),
+        "dtypes": all_case_dtypes,
+        "ranks": [int(r) for r in all_ranks],
+        "has_tail": has_tail_any,
+        "has_empty": has_empty_any,
+        "has_non_last": has_non_last_any,
+        "max_numel": max_numel_overall,
+        "max_last_dim_bytes": max_last_dim_bytes,
+        "int32_risk": int32_risk,
+        "ub_row_risk": ub_row_risk,
+        "scalar_values": scalar_values,
+    }
+    (output / "boundary_profile.json").write_text(
+        json.dumps(boundary_profile, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
     # Implementation checklist + required local cases (no answer).
     op_name = name
     lowered = op_name.lower()
     checks = [
         "Output shape and dtype exactly match the reference.",
         "Every reduction axis is specified explicitly (dim/axis/keepdim).",
-        "All input ranks and empty tensors are handled.",
-        "Tail elements use a padded 32B window with masking; no sub-32B DataCopyPad.",
         "Scratch/UB buffer sizes are checked against the largest tile.",
         "dtype cast/round mode matches the reference (especially f32->f16/bf16).",
         "solution.json sources are byte-identical to the workspace sources.",
         "No debug/probe/TODO kernel is submitted as the final solution.",
         "Workspace, blockDim, and UB/queue sizes are checked for the largest case before full.",
-        "numel/offset/stride arithmetic uses int64 where the largest case can exceed int32.",
         "One tiny and one largest case both ran without RUNTIME_ERROR before full.",
         "At least one tiny, one tail/edge, and one large local case passed.",
     ]
+    if has_empty_any:
+        checks.append("Empty tensors (dim==0) exist in this task: guard in Host/main without zero-block/zero-tile launch.")
+    if has_tail_any:
+        checks.append("Non-32B-aligned tail exists in this task: use exact-byte DataCopyPad (with safe pad value) for load/store; mask padding lanes before reduction.")
+    if has_non_last_any:
+        checks.append("Non-last-dim cases exist: treat as (Outer, Axis, Inner) with contiguous innerTile DMA; do not use 1-element-stride DataCopyPad.")
+    if int32_risk:
+        checks.append(f"Large shape int32 overflow risk (max_numel={max_numel_overall}): use int64_t for numel/offset/stride/workspace before multiplication.")
+    if ub_row_risk:
+        checks.append(f"Single-row bytes reach {max_last_dim_bytes}B: tile along the long axis (online/multi-pass) instead of assuming one full row fits in UB.")
     if "quant" in lowered:
         checks += [
             "Quantization: scale = max_abs / 127, clamped to >= 1e-10.",
@@ -222,36 +265,72 @@ def make_card(task: Path, output: Path) -> dict:
         checks += ["Accumulation dtype and large-value overflow are explicit."]
     if any((spec or {}).get("type") == "scalar" for spec in inputs.values()):
         checks += ["Scalar attrs are passed as attrs, not tensor inputs."]
-    checklist = ["# Implementation checklist", ""]
+    checklist = [
+        "# Implementation checklist",
+        "",
+        "## Detected boundary profile",
+        "",
+        f"- dtypes: {', '.join(all_case_dtypes) or 'none'}",
+        f"- ranks: {', '.join(all_ranks) or 'none'}",
+        f"- has_tail (non-32B): {has_tail_any}",
+        f"- has_empty (dim==0): {has_empty_any}",
+        f"- has_non_last: {has_non_last_any}",
+        f"- max_numel: {max_numel_overall} (int32_risk={int32_risk})",
+        f"- max_last_dim_bytes: {max_last_dim_bytes} (ub_row_risk={ub_row_risk})",
+        "",
+        "## Checks",
+        "",
+    ]
     checklist += [f"- [ ] {item}" for item in checks]
     checklist += ["", "Run `review_solution.py --task <workspace>` before final full.", ""]
     (output / "checklist.md").write_text("\n".join(checklist), encoding="utf-8")
 
-    # Required local cases: min, tail, empty, non-last, largest, one per dtype.
-    required = {}
+    # Required local cases ordered in 4 tiers (smallest-to-largest):
+    # Tier 1: tiny; Tier 2: small edge (empty/tail/non_last/dtype/scalar);
+    # Tier 3: medium multi-tile; Tier 4: largest.
+    required: list[tuple[int, str, str]] = []
+    seen_uuids: set[str] = set()
     if case_rows:
-        def add(reason, row):
-            if row and row.get("uuid") not in required:
-                required[row["uuid"]] = reason
-        add("tiny", min(case_rows, key=lambda r: int(r.get("max_numel") or 0)))
-        add("largest", max(case_rows, key=lambda r: int(r.get("max_numel") or 0)))
-        tail = next((r for r in case_rows if r.get("tail") == "1"), None)
-        add("tail", tail)
-        empty = next((r for r in case_rows if r.get("empty") == "1"), None)
-        add("empty", empty)
-        nonlast = next((r for r in case_rows if r.get("non_last") == "1"), None)
-        add("non_last", nonlast)
-        by_dtype = {}
-        for row in case_rows:
+        sorted_rows = sorted(case_rows, key=lambda r: int(r.get("max_numel") or 0))
+
+        def add(tier: int, reason: str, row: dict | None) -> None:
+            if row and row.get("uuid") and row["uuid"] not in seen_uuids:
+                seen_uuids.add(row["uuid"])
+                required.append((tier, reason, str(row["uuid"])))
+
+        def pick_first(pred):
+            unseen = next((r for r in sorted_rows if pred(r) and str(r.get("uuid") or "") not in seen_uuids), None)
+            return unseen if unseen is not None else next((r for r in sorted_rows if pred(r)), None)
+
+        # Tier 1: smallest non-empty case (fallback to overall smallest)
+        non_empty_rows = [r for r in sorted_rows if int(r.get("empty") or 0) == 0]
+        add(1, "tiny", non_empty_rows[0] if non_empty_rows else sorted_rows[0])
+
+        # Tier 2: smallest representative for each actual boundary trait (prefer distinct UUIDs)
+        add(2, "empty", pick_first(lambda r: int(r.get("empty") or 0) == 1))
+        add(2, "tail", pick_first(lambda r: int(r.get("tail") or 0) == 1))
+        add(2, "non_last", pick_first(lambda r: int(r.get("non_last") or 0) == 1))
+        by_dtype: dict[str, dict] = {}
+        for row in sorted_rows:
             for dtype in str(row.get("dtypes") or "").split(","):
-                by_dtype.setdefault(dtype, row)
+                if dtype and (dtype not in by_dtype or str(by_dtype[dtype].get("uuid")) in seen_uuids):
+                    if str(row.get("uuid")) not in seen_uuids or dtype not in by_dtype:
+                        by_dtype[dtype] = row
         for dtype, row in sorted(by_dtype.items()):
-            add(f"dtype:{dtype}", row)
+            add(2, f"dtype:{dtype}", row)
+
+        # Tier 3: median-sized case for multi-tile / multi-core check
+        if len(sorted_rows) >= 3:
+            add(3, "medium", sorted_rows[len(sorted_rows) // 2])
+
+        # Tier 4: largest case (int32 / UB / workspace / timeout gate)
+        add(4, "largest", sorted_rows[-1])
+
     with (output / "required_cases.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["reason", "uuid"])
-        for uuid, reason in required.items():
-            writer.writerow([reason, uuid])
+        writer.writerow(["reason", "uuid", "tier"])
+        for tier, reason, uuid in required:
+            writer.writerow([reason, uuid, tier])
 
     rules = [
         "# Edge-case policy",

@@ -3,21 +3,65 @@
 from __future__ import annotations
 import argparse
 import csv
+import hashlib
 import json
+import re
 from pathlib import Path
 
 
-def latest_feedback(path: Path) -> dict:
+def sha256_prefix(path: Path) -> str:
     if not path.is_file():
-        return {}
-    result = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+        return ""
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+
+
+def load_feedback_entries(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    entries = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         if line.strip():
             try:
-                result = json.loads(line)
+                entries.append(json.loads(line))
             except json.JSONDecodeError:
                 pass
-    return result
+    return entries
+
+
+def static_boundary_warnings(task: Path) -> list[str]:
+    warnings: list[str] = []
+    profile_path = task / "task_card" / "boundary_profile.json"
+    profile = {}
+    if profile_path.is_file():
+        try:
+            profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            profile = {}
+
+    kernel_texts = []
+    for path in sorted((task / "op_kernel").glob("*.cpp")) if (task / "op_kernel").is_dir() else []:
+        text = path.read_text(errors="replace")
+        kernel_texts.append((path.name, text))
+        # High-risk deadlock pattern: FetchEventID inside loop without ReleaseEventID
+        if re.search(r"\b(?:for|while)\s*\([^)]*\)[^{]*\{[^}]*FetchEventID", text, re.S) and "ReleaseEventID" not in text:
+            warnings.append(f"potential EventID leak in loop without ReleaseEventID: {path.name}")
+        # High-risk deadlock pattern: SyncAll inside GetBlockIdx conditional
+        if re.search(r"if\s*\([^)]*GetBlockIdx[^)]*\)[^{]*\{[^}]*SyncAll", text, re.S):
+            warnings.append(f"potential cross-core deadlock (SyncAll inside GetBlockIdx branch): {path.name}")
+
+    all_cpp = "\n".join(text for _, text in kernel_texts)
+    for path in sorted((task / "op_host").glob("*.cpp")) if (task / "op_host").is_dir() else []:
+        all_cpp += "\n" + path.read_text(errors="replace")
+
+    if profile.get("has_tail") and kernel_texts:
+        if "DataCopy(" in all_cpp and "DataCopyPad" not in all_cpp:
+            warnings.append("task has non-32B tail cases but kernel uses DataCopy without DataCopyPad")
+    if profile.get("int32_risk") and all_cpp:
+        if "int64_t" not in all_cpp and "uint64_t" not in all_cpp and "long long" not in all_cpp:
+            warnings.append(
+                f"task has int32 overflow risk (max_numel={profile.get('max_numel')}) but sources lack int64_t"
+            )
+    return warnings
 
 
 def main() -> int:
@@ -28,6 +72,7 @@ def main() -> int:
     task = Path(args.task).resolve()
     critical, warnings = [], []
     solution_path = task / "solution.json"
+    candidate_id = sha256_prefix(solution_path)
     if not solution_path.is_file():
         critical.append("solution.json missing")
         solution = {}
@@ -46,7 +91,8 @@ def main() -> int:
     # 2. debug/probe/TODO kernels
     kernel_dir = task / "op_kernel"
     if kernel_dir.is_dir():
-        for path in kernel_dir.glob("*.cpp"):
+        cpp_files = list(kernel_dir.glob("*.cpp"))
+        for path in cpp_files:
             text = path.read_text(errors="replace")
             if "probe" in path.name.lower():
                 critical.append(f"probe named as final kernel: {path.name}")
@@ -56,10 +102,13 @@ def main() -> int:
                 critical.append(f"debug build submitted as final kernel: {path.name}")
             elif "DEBUG" in text:
                 warnings.append(f"debug marker in kernel: {path.name}")
-        if not any("TODO" not in p.read_text(errors="replace") for p in kernel_dir.glob("*.cpp")):
+        if not cpp_files or not any("TODO" not in p.read_text(errors="replace") for p in cpp_files):
             critical.append("op_kernel contains only TODO/empty sources")
 
-    # 3. local smoke result and required case coverage
+    # 3. general static Ascend C boundary/sync checks (warnings)
+    warnings.extend(static_boundary_warnings(task))
+
+    # 4. local smoke result and cumulative required case coverage for current candidate
     local = {}
     result_path = task / "fast_eval" / "result.json"
     if result_path.is_file():
@@ -68,7 +117,19 @@ def main() -> int:
             warnings.append("latest local smoke did not pass")
     else:
         warnings.append("no fast_eval/result.json")
+
     tested = set(local.get("tested_uuids") or [])
+    for entry in load_feedback_entries(task / "feedback.jsonl"):
+        if entry.get("kind") != "local_smoke":
+            continue
+        entry_cid = str(entry.get("candidate_id") or "")
+        if candidate_id and entry_cid and entry_cid != candidate_id:
+            continue
+        metrics = entry.get("metrics") or {}
+        for uid in metrics.get("tested_uuids") or []:
+            if uid:
+                tested.add(str(uid))
+
     required_path = task / "task_card" / "required_cases.csv"
     missing_required = []
     if required_path.is_file():
@@ -76,7 +137,7 @@ def main() -> int:
             for row in csv.DictReader(stream):
                 uuid = row.get("uuid")
                 if uuid and uuid not in tested:
-                    missing_required.append({"uuid": uuid, "reason": row.get("reason")})
+                    missing_required.append({"uuid": uuid, "reason": row.get("reason"), "tier": row.get("tier")})
         if missing_required:
             warnings.append(f"required local cases not tested: {len(missing_required)}")
     else:
@@ -85,6 +146,7 @@ def main() -> int:
     status = "fail" if critical else ("warn" if warnings else "pass")
     report = {
         "status": status,
+        "candidate_id": candidate_id,
         "critical": critical,
         "warnings": warnings,
         "local_smoke": local.get("status"),
