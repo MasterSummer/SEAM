@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""Pre-flight Reference audit: validate input generation & reference outputs before agent work.
+
+Runs ONLY input generation and the official reference implementation (no candidate
+needed) in isolated blocking subprocesses on representative workloads (tiny, edge,
+largest). Flags broken references, input-gen timeouts, and reference NaN/Inf cases
+into task_card/reference_audit.json and task_card/reference_audit.md.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+import traceback
+from pathlib import Path
+
+DEFAULT_VENV_PYTHON = "/home/yiding/npu-kernelbench/.venv/bin/python"
+PYTHON = os.environ.get(
+    "FAST_PYTHON",
+    DEFAULT_VENV_PYTHON if Path(DEFAULT_VENV_PYTHON).is_file() else sys.executable,
+)
+
+
+def _select_workloads(task: Path, limit: int, workloads_arg: str, audit_all: bool) -> list[tuple[str, dict]]:
+    all_workloads = [
+        json.loads(line)
+        for line in (task / "workload.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    by_uuid = {str(w.get("uuid")): w for w in all_workloads if w.get("uuid")}
+    if workloads_arg:
+        wanted = [item.strip() for item in workloads_arg.split(",") if item.strip()]
+        return [("selected", by_uuid[u]) for u in wanted if u in by_uuid]
+    if audit_all:
+        return [("all", w) for w in all_workloads]
+
+    selected: list[tuple[str, dict]] = []
+    seen: set[str] = set()
+    req = task / "task_card" / "required_cases.csv"
+    if req.is_file():
+        rows = []
+        with req.open(newline="", encoding="utf-8") as stream:
+            for idx, row in enumerate(csv.DictReader(stream)):
+                tier = int(row.get("tier") or 2)
+                rows.append((tier, idx, str(row.get("reason") or ""), str(row.get("uuid") or "")))
+        rows.sort(key=lambda item: (item[0], item[1]))
+        for _, _, reason, uid in rows:
+            if uid in by_uuid and uid not in seen:
+                seen.add(uid)
+                selected.append((reason, by_uuid[uid]))
+    if not selected and all_workloads:
+        selected.append(("first", all_workloads[0]))
+        if len(all_workloads) > 1:
+            selected.append(("last", all_workloads[-1]))
+    if limit > 0 and len(selected) > limit:
+        # Always preserve first (tiny) and last (largest) when truncating
+        selected = selected[: limit - 1] + [selected[-1]]
+    return selected
+
+
+def _worker_run_one(task: Path, workload_json: str, device_str: str) -> dict:
+    import torch
+    try:
+        import torch_npu  # noqa: F401
+    except ImportError:
+        pass
+    from npu_kernelbench.cli.config import BenchmarkConfig
+    from npu_kernelbench.data.definition import Definition
+    from npu_kernelbench.data.workload import Workload
+    from npu_kernelbench.evaluator.default import DefaultEvaluator, _run_reference
+
+    def _sync() -> None:
+        if hasattr(torch, "npu") and hasattr(torch.npu, "synchronize"):
+            torch.npu.synchronize()
+
+    definition = Definition.model_validate(json.loads((task / "definition.json").read_text(encoding="utf-8")))
+    module_path = task / "task_card" / "validation" / "module.py"
+    if module_path.is_file():
+        definition = definition.model_copy(update={"reference": module_path.read_text(encoding="utf-8")})
+    workload = Workload.model_validate(json.loads(workload_json))
+    output_keys = list(definition.outputs.keys())
+
+    prepare = None
+    prepare_path = task / "task_card" / "validation" / "prepare_inputs.py"
+    if prepare_path.is_file():
+        prep_spec = importlib.util.spec_from_file_location("audit_prepare_inputs", prepare_path)
+        if prep_spec and prep_spec.loader:
+            prep_module = importlib.util.module_from_spec(prep_spec)
+            prep_spec.loader.exec_module(prep_module)
+            prepare = getattr(prep_module, "prepare", None)
+
+    config = BenchmarkConfig(
+        benchmark_reference=False,
+        warmup_runs=0,
+        iterations=1,
+        npu_id=0,
+        npu_ids=[0],
+        enable_anti_hack=[],
+    )
+    started = time.time()
+    stage = "input_gen"
+    try:
+        inputs = None
+        if callable(prepare):
+            inputs = prepare(workload, device_str, config.seed)
+            _sync()
+        if inputs is not None:
+            if not isinstance(inputs, (list, tuple)):
+                inputs = [inputs]
+            stage = "reference"
+            outputs = _run_reference(definition.reference, list(inputs), output_keys)
+            _sync()
+        else:
+            _gen_inputs = None
+            try:
+                from npu_kernelbench.evaluator.generator import gen_inputs as _gen_inputs  # type: ignore[attr-defined]
+            except ImportError:
+                try:
+                    from npu_kernelbench.evaluator.generator import generate_inputs as _gen_inputs  # type: ignore[attr-defined]
+                except ImportError:
+                    _gen_inputs = None
+            if callable(_gen_inputs):
+                try:
+                    stage = "input_gen"
+                    gen = _gen_inputs(definition, workload, device_str, config.seed)
+                    _sync()
+                except TypeError:
+                    stage = "reference"
+                    baseline = DefaultEvaluator().build_baseline(definition, workload, device_str, config)
+                    _sync()
+                    outputs = baseline.outputs
+                else:
+                    stage = "reference"
+                    outputs = _run_reference(definition.reference, list(gen), output_keys)
+                    _sync()
+            else:
+                stage = "reference"
+                baseline = DefaultEvaluator().build_baseline(definition, workload, device_str, config)
+                _sync()
+                outputs = baseline.outputs
+
+        out_summary = []
+        any_nan = False
+        any_inf = False
+        if isinstance(outputs, dict):
+            iter_outputs = [(k, outputs[k]) for k in output_keys if k in outputs]
+        elif torch.is_tensor(outputs):
+            iter_outputs = [("out", outputs)]
+        elif isinstance(outputs, (list, tuple)):
+            iter_outputs = [(f"out_{i}", t) for i, t in enumerate(outputs)]
+        else:
+            iter_outputs = []
+
+        for name, tensor in iter_outputs:
+            if not torch.is_tensor(tensor):
+                continue
+            cpu_t = tensor.detach().cpu()
+            numel = int(cpu_t.numel())
+            has_nan = bool(torch.isnan(cpu_t).any().item()) if cpu_t.is_floating_point() and numel > 0 else False
+            has_inf = bool(torch.isinf(cpu_t).any().item()) if cpu_t.is_floating_point() and numel > 0 else False
+            any_nan = any_nan or has_nan
+            any_inf = any_inf or has_inf
+            finite_min = None
+            finite_max = None
+            if numel > 0:
+                try:
+                    f64 = cpu_t.to(torch.float64)
+                    finite = f64[torch.isfinite(f64)]
+                    if finite.numel() > 0:
+                        finite_min = round(float(finite.min().item()), 6)
+                        finite_max = round(float(finite.max().item()), 6)
+                except Exception:  # noqa: BLE001
+                    pass
+            out_summary.append({
+                "name": name,
+                "shape": list(cpu_t.shape),
+                "dtype": str(cpu_t.dtype).replace("torch.", ""),
+                "numel": numel,
+                "has_nan": has_nan,
+                "has_inf": has_inf,
+                "finite_min": finite_min,
+                "finite_max": finite_max,
+            })
+
+        status = "reference_nan_inf" if (any_nan or any_inf) else "ok"
+        return {
+            "uuid": workload.uuid,
+            "status": status,
+            "stage": "done",
+            "duration_s": round(time.time() - started, 2),
+            "has_nan": any_nan,
+            "has_inf": any_inf,
+            "outputs": out_summary,
+            "error": "",
+        }
+    except Exception as exc:  # noqa: BLE001
+        tb_text = traceback.format_exc()
+        if stage == "reference" and ("gen_inputs" in tb_text or "aclnnInplaceUniform" in tb_text):
+            stage = "input_gen"
+        return {
+            "uuid": workload.uuid,
+            "status": f"{stage}_error",
+            "stage": stage,
+            "duration_s": round(time.time() - started, 2),
+            "has_nan": False,
+            "has_inf": False,
+            "outputs": [],
+            "error": f"{type(exc).__name__}: {exc}"[:500],
+            "traceback": tb_text[-800:],
+        }
+
+
+def run_audit(
+    task: Path,
+    device: int,
+    limit: int = 6,
+    per_case_timeout: int = 60,
+    workloads_arg: str = "",
+    audit_all: bool = False,
+    kernelbench_root: str = "/home/yiding/npu-kernelbench",
+) -> dict:
+    selected = _select_workloads(task, limit, workloads_arg, audit_all)
+    if not selected:
+        return {
+            "overall_status": "skipped",
+            "reason": "no workloads found",
+            "audited": 0,
+            "ok_count": 0,
+            "flagged_uuids": [],
+            "cases": [],
+        }
+
+    env = os.environ.copy()
+    env["ASCEND_RT_VISIBLE_DEVICES"] = str(device)
+    env["ASCEND_LAUNCH_BLOCKING"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"
+    kb_src = str(Path(kernelbench_root) / "src")
+    if Path(kb_src).is_dir():
+        env["PYTHONPATH"] = kb_src + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+
+    cases: list[dict] = []
+    self_path = str(Path(__file__).resolve())
+    for reason, workload in selected:
+        uid = str(workload.get("uuid") or "unknown")
+        cmd = [
+            PYTHON,
+            self_path,
+            "--task", str(task),
+            "--device", str(device),
+            "--worker-case", json.dumps(workload, ensure_ascii=False),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(task),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=max(10, int(per_case_timeout)),
+            )
+            parsed = None
+            for line in reversed(proc.stdout.splitlines()):
+                line = line.strip()
+                if line.startswith("{"):
+                    try:
+                        parsed = json.loads(line)
+                        break
+                    except json.JSONDecodeError:
+                        continue
+            if parsed is None:
+                err = (proc.stderr or proc.stdout or f"worker exited {proc.returncode}")[-500:]
+                if "No module named" in err and ("npu_kernelbench" in err or "torch" in err):
+                    return {
+                        "overall_status": "skipped",
+                        "reason": f"missing runtime dependency: {err.splitlines()[-1][:200]}",
+                        "audited": 0,
+                        "ok_count": 0,
+                        "flagged_uuids": [],
+                        "cases": [],
+                    }
+                parsed = {
+                    "uuid": uid,
+                    "status": "reference_error",
+                    "stage": "unknown",
+                    "duration_s": 0.0,
+                    "has_nan": False,
+                    "has_inf": False,
+                    "outputs": [],
+                    "error": err,
+                }
+            parsed["reason"] = reason
+            cases.append(parsed)
+        except subprocess.TimeoutExpired:
+            cases.append({
+                "uuid": uid,
+                "reason": reason,
+                "status": "reference_timeout",
+                "stage": "reference",
+                "duration_s": float(per_case_timeout),
+                "has_nan": False,
+                "has_inf": False,
+                "outputs": [],
+                "error": f"reference audit timed out after {per_case_timeout}s",
+            })
+
+    ok_count = sum(1 for c in cases if c.get("status") == "ok")
+    flagged = [
+        {"uuid": c["uuid"], "reason": c.get("reason", ""), "status": c["status"], "error": c.get("error", "")}
+        for c in cases
+        if c.get("status") != "ok"
+    ]
+    if ok_count == len(cases):
+        overall = "ok"
+    elif ok_count == 0:
+        overall = "all_failed"
+    else:
+        overall = "partial_invalid"
+
+    return {
+        "overall_status": overall,
+        "audited": len(cases),
+        "ok_count": ok_count,
+        "flagged_count": len(flagged),
+        "flagged_uuids": [item["uuid"] for item in flagged],
+        "flagged": flagged,
+        "cases": cases,
+    }
+
+
+def render_markdown(report: dict) -> str:
+    lines = [
+        "# Reference Pre-flight Audit",
+        "",
+        f"- overall_status: `{report.get('overall_status')}`",
+        f"- audited: {report.get('audited', 0)} (ok={report.get('ok_count', 0)}, flagged={report.get('flagged_count', 0)})",
+    ]
+    if report.get("reason"):
+        lines.append(f"- note: {report['reason']}")
+    if report.get("flagged"):
+        lines += [
+            "",
+            "## Flagged cases (do NOT distort candidate math to match broken/NaN reference)",
+            "",
+            "| uuid | tier/reason | status | error |",
+            "|---|---|---|---|",
+        ]
+        for item in report["flagged"]:
+            err = str(item.get("error") or "").replace("\n", " ").replace("|", "/")[:160]
+            lines.append(f"| `{item['uuid']}` | {item.get('reason', '')} | `{item['status']}` | {err} |")
+    if report.get("cases"):
+        lines += [
+            "",
+            "## Audited cases summary",
+            "",
+            "| uuid | reason | status | duration_s | outputs |",
+            "|---|---|---|---:|---|",
+        ]
+        for c in report["cases"]:
+            outs = ", ".join(
+                f"{o['shape']}:{o['dtype']}(nan={o['has_nan']},inf={o['has_inf']})"
+                for o in (c.get("outputs") or [])
+            )
+            lines.append(
+                f"| `{c['uuid']}` | {c.get('reason', '')} | `{c['status']}` | {c.get('duration_s', 0)} | {outs} |"
+            )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--task", required=True)
+    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--limit", type=int, default=6)
+    parser.add_argument("--per-case-timeout", type=int, default=60)
+    parser.add_argument("--workloads", default="")
+    parser.add_argument("--all", action="store_true")
+    parser.add_argument("--kernelbench-root", default="/home/yiding/npu-kernelbench")
+    parser.add_argument("--output", default="")
+    parser.add_argument("--worker-case", default="", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    task = Path(args.task).expanduser().resolve()
+    if args.worker_case:
+        result = _worker_run_one(task, args.worker_case, "npu:0")
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        return 0
+
+    report = run_audit(
+        task=task,
+        device=args.device,
+        limit=args.limit,
+        per_case_timeout=args.per_case_timeout,
+        workloads_arg=args.workloads,
+        audit_all=args.all,
+        kernelbench_root=args.kernelbench_root,
+    )
+    out_json = Path(args.output).expanduser().resolve() if args.output else task / "task_card" / "reference_audit.json"
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    out_md = out_json.with_suffix(".md")
+    out_md.write_text(render_markdown(report), encoding="utf-8")
+    print(json.dumps({
+        "overall_status": report["overall_status"],
+        "audited": report["audited"],
+        "ok_count": report["ok_count"],
+        "flagged_uuids": report["flagged_uuids"],
+        "json": str(out_json),
+        "md": str(out_md),
+    }, ensure_ascii=False))
+    return 2 if report["overall_status"] == "all_failed" else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

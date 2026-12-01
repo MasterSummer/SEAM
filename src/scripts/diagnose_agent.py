@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""Diagnostic Subagent CLI: autonomously investigate a failure without editing operator sources.
+
+Callable both mid-iteration by the main agent and automatically after a failed full eval.
+Uses the same provider/model/base_url/api_key as the main agent.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent.parent
+CONFIG_FALLBACK = Path("/home/yiding/seam/.opencode/opencode.jsonc")
+ALLOWED_STAGES = {
+    "build",
+    "input_gen",
+    "reference",
+    "candidate_runtime",
+    "candidate_shape",
+    "candidate_numerical",
+    "environment",
+    "process",
+}
+
+
+def _read_json(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _resolve_api_key(api_key_env: str) -> str:
+    key = os.environ.get(api_key_env, "") or os.environ.get("CHUANGZHI_KEY", "")
+    if not key and CONFIG_FALLBACK.is_file():
+        text = CONFIG_FALLBACK.read_text(encoding="utf-8", errors="replace")
+        idx = text.find('"chuangzhi"')
+        if idx >= 0:
+            m = re.search(r'"apiKey"\s*:\s*"([^"]+)"', text[idx:])
+            if m:
+                key = m.group(1)
+    return key
+
+
+def _snapshot_protected(task: Path) -> dict[Path, bytes]:
+    """Snapshot protected workspace files so accidental edits by the diagnostic subagent can be reverted."""
+    snap: dict[Path, bytes] = {}
+    for name in ("solution.json", "main.py", "definition.json", "workload.jsonl"):
+        p = task / name
+        if p.is_file():
+            snap[p] = p.read_bytes()
+    for sub in ("op_host", "op_kernel"):
+        d = task / sub
+        if d.is_dir():
+            for p in d.rglob("*"):
+                if p.is_file():
+                    snap[p] = p.read_bytes()
+    return snap
+
+
+def _enforce_readonly(task: Path, snap: dict[Path, bytes]) -> list[str]:
+    reverted: list[str] = []
+    for path, content in snap.items():
+        if not path.is_file() or path.read_bytes() != content:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            reverted.append(str(path.relative_to(task)))
+    return reverted
+
+
+def _deterministic_diagnosis(evidence: dict) -> dict:
+    klass = str(evidence.get("class") or "E6_process")
+    stage_map = {
+        "E0_build": "build",
+        "E1_runtime": "candidate_runtime",
+        "E2_shape": "candidate_shape",
+        "E3_numerical": "candidate_numerical",
+        "E4_environment": "environment",
+        "E5_reference": "reference",
+        "E6_process": "process",
+    }
+    first = evidence.get("first_failure") or {}
+    raw_stage = str(first.get("stage") or "")
+    if raw_stage in ("input_gen", "reference"):
+        fault_stage = raw_stage
+    else:
+        fault_stage = stage_map.get(klass, "process")
+
+    confirmed: list[str] = []
+    if first.get("uuid"):
+        confirmed.append(f"first_failure uuid={first['uuid']} status={first.get('status')} stage={raw_stage or fault_stage}")
+    build_err = evidence.get("build_error") or {}
+    if build_err.get("file"):
+        confirmed.append(f"build error at {build_err['file']}:{build_err.get('line')}: {build_err.get('message', '')[:160]}")
+    rt = evidence.get("runtime_info") or {}
+    if rt.get("fault_kernel"):
+        confirmed.append(f"fault_kernel={rt['fault_kernel']} (candidate={rt.get('is_candidate_kernel')}, codes={rt.get('ascend_codes')})")
+    tiny_bi = evidence.get("tiny_bisection") or {}
+    if tiny_bi.get("tiny_status"):
+        confirmed.append(f"tiny bisection ({tiny_bi.get('tiny_uuid')}): {tiny_bi['tiny_status']} ({tiny_bi.get('interpretation')})")
+    for pattern in (evidence.get("pass_vs_fail_diff") or {}).get("patterns") or []:
+        confirmed.append(f"pass_vs_fail: {pattern}")
+
+    next_exp = str(evidence.get("next_discriminating_experiment") or "")
+    next_act = str(evidence.get("next_single_check") or next_exp or "inspect analysis/failure-card.md")
+    return {
+        "fault_stage": fault_stage,
+        "root_cause": str(evidence.get("reason") or "insufficient evidence"),
+        "confirmed_evidence": confirmed[:6],
+        "known": list(evidence.get("known") or []),
+        "unknown": list(evidence.get("unknown") or []),
+        "rejected_hypotheses": list(evidence.get("rejected") or []),
+        "next_discriminating_experiment": next_exp,
+        "single_next_action": next_act,
+        "confidence": "medium" if confirmed else "low",
+        "agent_used": False,
+    }
+
+
+def _render_markdown(diag: dict, task_name: str) -> str:
+    lines = [
+        f"# Diagnostic Report ({task_name})",
+        "",
+        f"- fault_stage: `{diag.get('fault_stage')}`",
+        f"- confidence: `{diag.get('confidence', 'medium')}`",
+        f"- agent_used: `{diag.get('agent_used', False)}`",
+        f"- root_cause: {diag.get('root_cause', '')}",
+        f"- single_next_action: {diag.get('single_next_action', '')}",
+        f"- next_discriminating_experiment: {diag.get('next_discriminating_experiment', '')}",
+        "",
+        "## Confirmed Evidence",
+        "",
+    ]
+    lines += [f"- {item}" for item in (diag.get("confirmed_evidence") or ["(none)"])]
+    lines += ["", "## Known / Unknown / Rejected", ""]
+    lines += [f"- known: {item}" for item in (diag.get("known") or [])]
+    lines += [f"- unknown: {item}" for item in (diag.get("unknown") or [])]
+    lines += [f"- rejected: {item}" for item in (diag.get("rejected_hypotheses") or [])]
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _write_plan_compat(out_dir: Path, diag: dict) -> None:
+    """Also write analysis/plan.json for backward compatibility with existing callers."""
+    stage = str(diag.get("fault_stage") or "process")
+    priority_map = {
+        "build": "build",
+        "candidate_shape": "shape",
+        "candidate_runtime": "runtime",
+        "candidate_numerical": "numerical",
+        "environment": "environment",
+        "input_gen": "environment",
+        "reference": "environment",
+    }
+    plan = {
+        "root_cause_hypotheses": [diag.get("root_cause", "")] if diag.get("root_cause") else [],
+        "missing_evidence": list(diag.get("unknown") or [])[:3],
+        "next_experiments": [{
+            "name": "discriminating experiment",
+            "command": "",
+            "expected": diag.get("next_discriminating_experiment", ""),
+        }] if diag.get("next_discriminating_experiment") else [],
+        "priority": priority_map.get(stage, "runtime"),
+        "next_single_change": diag.get("single_next_action", ""),
+        "known": list(diag.get("known") or []),
+        "unknown": list(diag.get("unknown") or []),
+        "rejected": list(diag.get("rejected_hypotheses") or []),
+        "next_discriminating_experiment": diag.get("next_discriminating_experiment", ""),
+        "fault_stage": stage,
+        "agent_used": bool(diag.get("agent_used")),
+    }
+    (out_dir / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _run_dsh_diagnostic(
+    task: Path,
+    out_dir: Path,
+    device: int,
+    timeout_s: int,
+    provider: str,
+    model: str,
+    base_url: str,
+    api_key_env: str,
+    api_key: str,
+    profile: str,
+) -> dict | None:
+    dsh_bin = shutil.which("dsh")
+    if not dsh_bin or not api_key:
+        return None
+
+    diag_json = out_dir / "diagnosis.json"
+    if diag_json.exists():
+        diag_json.unlink()
+
+    sync_skill = REPO_ROOT / ".skills" / "ascendc-event-sync" / "SKILL.md"
+    num_skill = REPO_ROOT / ".skills" / "npu-kernelbench-numerics" / "SKILL.md"
+    patch_text = (
+        "- id: tool-bash\n"
+        "  disabled: false\n"
+        "- id: tool-fs\n"
+        "  disabled: false\n"
+        "- id: tool-fs-search\n"
+        "  disabled: false\n"
+        "- id: tool-subagent\n"
+        "  disabled: true\n"
+        "- id: llm-pi-ai\n"
+        "  config:\n"
+        "    providers:\n"
+        f"      {provider}:\n"
+        f"        displayName: {provider}\n"
+        "        api: openai-completions\n"
+        f"        baseURL: {base_url}\n"
+        f"        apiKeyEnv: {api_key_env}\n"
+        "        models:\n"
+        f"          - id: {model}\n"
+        "            contextWindow: 262144\n"
+        "- id: agent-default-model\n"
+        "  config:\n"
+        f"    provider: {provider}\n"
+        f"    model: {model}\n"
+    )
+    prompt = f"""You are a Diagnostic Subagent (read-only on operator sources) for an Ascend C KernelBench task.
+Your ONLY job is to diagnose the root cause of the current failure with concrete evidence and write `{diag_json}`.
+
+Workspace: {task}
+NPU device: {device} (ASCEND_RT_VISIBLE_DEVICES={device})
+Time budget: {timeout_s} seconds (be fast and focused!)
+
+Start by reading these lab-sheet artifacts:
+- {out_dir / 'failure-card.md'}
+- {out_dir / 'evidence.json'}
+- {task / 'task_card' / 'boundary_profile.json'} (if exists)
+- {task / 'task_card' / 'reference_audit.md'} (if exists)
+
+Troubleshooting reference checklists (read only the relevant section if needed):
+- Runtime/timeout/deadlock: {sync_skill}
+- Numerics/tail/layout/NaN: {num_skill}
+
+Rules (STRICT):
+1. NEVER modify op_host/, op_kernel/, main.py, solution.json, definition.json, or workload.jsonl.
+2. NEVER run `kernel_eval.py full`.
+3. You MAY read source/log files and run fast isolated diagnostic commands via bash:
+   - e.g. `python {HERE / 'fast_iter.py'} run --task {task} --workloads <uuid> --limit 1 --device {device} --timeout 90 --isolate`
+   - or tiny vs failing case comparison, or inspecting stderr/plog/source lines.
+4. Separate KNOWN facts, UNKNOWN hypotheses, and REJECTED hypotheses. Do not guess without evidence.
+5. Write valid JSON to `{diag_json}` matching this exact schema:
+{{
+  "fault_stage": "build|input_gen|reference|candidate_runtime|candidate_shape|candidate_numerical|environment|process",
+  "root_cause": "concise root cause with exact file/line/symbol or stage evidence",
+  "confirmed_evidence": ["fact 1", "fact 2"],
+  "known": ["..."],
+  "unknown": ["..."],
+  "rejected_hypotheses": ["..."],
+  "next_discriminating_experiment": "one experiment that separates remaining unknowns",
+  "single_next_action": "the single concrete fix or verification step for the main agent",
+  "confidence": "high|medium|low"
+}}
+
+Finish as soon as `{diag_json}` is written. Do not ask questions.
+"""
+    with tempfile.NamedTemporaryFile("w", suffix=".patch.yml", delete=False, encoding="utf-8") as tmp:
+        tmp.write(patch_text)
+        patch_path = Path(tmp.name)
+
+    env = os.environ.copy()
+    env[api_key_env] = api_key
+    env["ASCEND_RT_VISIBLE_DEVICES"] = str(device)
+    env["DSH_PERMISSION_MODE"] = os.environ.get("SEAM_DSH_PERMISSION_MODE", "danger-full-access")
+    env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+    env["no_proxy"] = "127.0.0.1,localhost,::1"
+
+    log_path = out_dir / "diagnose_agent.log"
+    try:
+        proc = subprocess.run(
+            [dsh_bin, "--profile", profile, "--patch", str(patch_path), prompt],
+            cwd=str(task),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=max(30, int(timeout_s)),
+        )
+        log_path.write_text(proc.stdout or "", encoding="utf-8")
+    except subprocess.TimeoutExpired as exc:
+        out_s = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+        log_path.write_text(out_s + f"\n[diagnose_agent timed out after {timeout_s}s]\n", encoding="utf-8")
+    finally:
+        patch_path.unlink(missing_ok=True)
+
+    parsed = _read_json(diag_json)
+    if parsed and parsed.get("root_cause"):
+        if parsed.get("fault_stage") not in ALLOWED_STAGES:
+            parsed["fault_stage"] = "process"
+        parsed["agent_used"] = True
+        return parsed
+    return None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--task", required=True)
+    parser.add_argument("--output", default="")
+    parser.add_argument("--uuid", default="")
+    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--probe", action="store_true", help="run isolated probe + tiny bisection in explain_failure")
+    parser.add_argument("--no-notes", action="store_true", help="do not append failure-card to notes.md")
+    parser.add_argument("--no-dsh", action="store_true", help="skip autonomous dsh session and use deterministic report")
+    parser.add_argument("--timeout", type=int, default=240)
+    parser.add_argument("--provider", default=os.environ.get("SEAM_PROVIDER", "chuangzhi"))
+    parser.add_argument("--model", default=os.environ.get("SEAM_MODEL", "deepseek-v4-flash-0731"))
+    parser.add_argument("--base-url", default=os.environ.get("SEAM_BASE_URL", "https://apicz.boyuerichdata.com/v1"))
+    parser.add_argument("--api-key-env", default=os.environ.get("SEAM_API_KEY_ENV", "CHUANGZHI_KEY"))
+    parser.add_argument("--profile", default=os.environ.get("SEAM_DSH_PROFILE", "headless"))
+    args = parser.parse_args()
+
+    task = Path(args.task).expanduser().resolve()
+    out_dir = Path(args.output).expanduser().resolve() if args.output else task / "analysis"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Generate deterministic lab sheet first via explain_failure.py
+    explain_cmd = [
+        sys.executable, str(HERE / "explain_failure.py"),
+        "--task", str(task),
+        "--output", str(out_dir),
+        "--device", str(args.device),
+    ]
+    if args.uuid:
+        explain_cmd += ["--uuid", args.uuid]
+    if args.probe:
+        explain_cmd.append("--probe")
+    if args.no_notes:
+        explain_cmd.append("--no-notes")
+    subprocess.run(explain_cmd, cwd=str(task), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    evidence = _read_json(out_dir / "evidence.json")
+    fallback_diag = _deterministic_diagnosis(evidence)
+
+    # 2. Run autonomous read-only diagnostic subagent (same model as main agent)
+    diag = None
+    reverted: list[str] = []
+    if not args.no_dsh:
+        snap = _snapshot_protected(task)
+        api_key = _resolve_api_key(args.api_key_env)
+        diag = _run_dsh_diagnostic(
+            task=task,
+            out_dir=out_dir,
+            device=args.device,
+            timeout_s=args.timeout,
+            provider=args.provider,
+            model=args.model,
+            base_url=args.base_url,
+            api_key_env=args.api_key_env,
+            api_key=api_key,
+            profile=args.profile,
+        )
+        reverted = _enforce_readonly(task, snap)
+
+    if diag is None:
+        diag = fallback_diag
+    if reverted:
+        diag["readonly_guard_reverted"] = reverted
+
+    (out_dir / "diagnosis.json").write_text(json.dumps(diag, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    task_name = str((evidence.get("evidence") or {}).get("task") or task.parent.name)
+    (out_dir / "diagnosis.md").write_text(_render_markdown(diag, task_name), encoding="utf-8")
+    _write_plan_compat(out_dir, diag)
+    print(json.dumps({
+        "fault_stage": diag.get("fault_stage"),
+        "root_cause": diag.get("root_cause"),
+        "single_next_action": diag.get("single_next_action"),
+        "agent_used": diag.get("agent_used", False),
+        "diagnosis_json": str(out_dir / "diagnosis.json"),
+        "diagnosis_md": str(out_dir / "diagnosis.md"),
+    }, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
