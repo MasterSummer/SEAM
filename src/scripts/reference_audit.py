@@ -224,6 +224,16 @@ def run_audit(
     audit_all: bool = False,
     kernelbench_root: str = "/home/yiding/npu-kernelbench",
 ) -> dict:
+    kb_src = Path(kernelbench_root) / "src"
+    if not kb_src.is_dir():
+        return {
+            "overall_status": "skipped",
+            "reason": f"npu_kernelbench source not found: {kb_src}",
+            "audited": 0,
+            "ok_count": 0,
+            "flagged_uuids": [],
+            "cases": [],
+        }
     selected = _select_workloads(task, limit, workloads_arg, audit_all)
     if not selected:
         return {

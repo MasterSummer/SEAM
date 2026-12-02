@@ -32,6 +32,6 @@
 
 - **Workspace Allocation Rule**:
   - In `TilingFunc`, set workspace size as `currentWorkspace[0] = sysWorkspaceSize + userWorkspaceSize;`.
-  - Always include framework `sysWorkspaceSize` (query via `PlatformAscendC` workspace helper or confirm with `query_kb.py symbol WorkSpace`, typically >= 16 MB for Cube/Matmul/high-level APIs).
+  - Always include framework `sysWorkspaceSize` (query via `PlatformAscendC` workspace helper or confirm with `query_kb.py symbol WorkSpaceInfo`, typically >= 16 MB for Cube/Matmul/high-level APIs).
   - Size `userWorkspaceSize` from the **largest** supported shape using `int64_t` arithmetic, aligned to 32B/512B boundaries per buffer slice.
   - Prefer in-place UB reuse and minimize intermediate temporary tensors to avoid UB overflow and bank conflicts.

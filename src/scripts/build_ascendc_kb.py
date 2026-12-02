@@ -53,6 +53,10 @@ CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
 STRUCT_CLASS_RE = re.compile(r"^\s*(?:template\s*<[^>]*>\s*)?(struct|class)\s+(?:[A-Z0-9_]+\s+)*([A-Za-z_][A-Za-z0-9_]*)\b")
 ENUM_RE = re.compile(r"^\s*enum(?:\s+class)?\s+([A-Za-z_][A-Za-z0-9_]*)\b")
 MACRO_RE = re.compile(r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)")
+ALIAS_RE = re.compile(
+    r"^\s*(?:using\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[^;]+;"
+    r"|typedef\s+[^;]+?\b([A-Za-z_][A-Za-z0-9_]*)\s*;)\s*$"
+)
 FUNC_RE = re.compile(
     r"^\s*(?:(?:__aicore__|__global__|__gm__|inline|static|constexpr|extern|virtual|ASCENDC_INLINE|GE_FUNC_DEV_VISIBILITY)\s+)*"
     r"(?:(?:const\s+)?[A-Za-z_][A-Za-z0-9_:<> ,*&]*?\s+)([A-Za-z_][A-Za-z0-9_]*)\s*\("
@@ -218,6 +222,25 @@ def extract_cpp_symbols(header_path: Path, relpath: str, cann_version: str) -> l
                     })
                 i = j + 1
                 continue
+
+        # 1b. type aliases: using Name = ...; / typedef ... Name;
+        m_alias = ALIAS_RE.match(stripped)
+        if m_alias:
+            name = m_alias.group(1) or m_alias.group(2)
+            key = (name, "alias", i + 1)
+            if name and key not in seen_keys:
+                seen_keys.add(key)
+                symbols.append({
+                    "name": name,
+                    "kind": "alias",
+                    "header_path": relpath,
+                    "abs_path": str(header_path),
+                    "line_no": i + 1,
+                    "cann_version": cann_version,
+                    "signature": stripped[:1200],
+                })
+            i += 1
+            continue
 
         # 2. struct / class definitions
         m_sc = STRUCT_CLASS_RE.match(line)

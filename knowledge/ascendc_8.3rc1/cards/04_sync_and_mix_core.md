@@ -1,7 +1,8 @@
 # Pipeline Synchronization, EventID & Mix-Core (AIC+AIV) Rules (T0)
 
 > Verify exact CANN 8.3.RC1 sync APIs via:
-> `query_kb.py symbol FetchEventID`
+> `query_kb.py symbol TEventID`
+> `FetchEventID` is a `TPipe` method returning `TEventID`
 > `query_kb.py symbol CrossCoreSetFlag`
 > `query_kb.py symbol SyncAll`
 
