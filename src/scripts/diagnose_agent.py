@@ -217,8 +217,7 @@ def _run_dsh_diagnostic(
     if diag_json.exists():
         diag_json.unlink()
 
-    sync_skill = REPO_ROOT / ".skills" / "ascendc-event-sync" / "SKILL.md"
-    num_skill = REPO_ROOT / ".skills" / "npu-kernelbench-numerics" / "SKILL.md"
+    cards_dir = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "cards"
     patch_text = (
         "- id: tool-bash\n"
         "  disabled: false\n"
@@ -259,9 +258,10 @@ Start by reading these lab-sheet artifacts:
 - {task / 'task_card' / 'reference_audit.md'} (if exists)
 - {task / 'fast_eval' / 'plog'} (isolated CANN hardware error logs, if present)
 
-Troubleshooting reference checklists (read only the relevant section if needed):
-- Runtime/timeout/deadlock: {sync_skill}
-- Numerics/tail/layout/NaN: {num_skill}
+Troubleshooting reference cards (read only the relevant card if needed):
+- Runtime/timeout/deadlock: {cards_dir / '04_sync_and_mix_core.md'} and {cards_dir / '06_error_codes_and_sanitizer.md'}
+- Numerics/tail/layout/NaN: {cards_dir / '02_datacopy_tail_alignment.md'} and {cards_dir / '07_general_coding_patterns.md'}
+- Matmul/HF32/Split-K: {cards_dir / '05_matmul_hf32_fp32_splitk.md'}
 
 Rules (STRICT):
 1. NEVER modify op_host/, op_kernel/, main.py, solution.json, definition.json, or workload.jsonl.
@@ -271,6 +271,10 @@ Rules (STRICT):
      `python {HERE / 'fast_iter.py'} run --task {task} --workloads <uuid> --limit 1 --device {device} --timeout 90 --isolate`
    - on-demand Ascend mssanitizer (memcheck for GM/UB OOB & alignment; synccheck/racecheck for deadlocks/races):
      `python {HERE / 'run_sanitizer.py'} --task {task} --uuid <uuid> --tool memcheck|synccheck|racecheck --device {device} --timeout 180`
+   - local CANN 8.3.RC1 Knowledge Base lookup (exact local header signatures, error codes, T0/T1 cards — use instead of grepping the whole include tree):
+     `python {HERE / 'query_kb.py'} symbol <StructOrAPI>`
+     `python {HERE / 'query_kb.py'} error <CodeOrMsg>`
+     `python {HERE / 'query_kb.py'} search "<keywords>"`
    - tiny vs failing case comparison, or inspecting stderr/plog/source lines.
 4. Separate KNOWN facts, UNKNOWN hypotheses, and REJECTED hypotheses. Do not guess without evidence.
 5. Write valid JSON to `{diag_json}` matching this exact schema:

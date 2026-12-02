@@ -1,0 +1,634 @@
+#!/usr/bin/env python3
+"""Build local Ascend C 8.3.RC1 Knowledge Base (SQLite FTS5, zero external deps).
+
+Indexes three clean sources:
+  1. Distilled T0/T1 reference cards (knowledge/ascendc_8.3rc1/cards/*.md) + repo .skills
+  2. Local CANN 8.3.RC1 C++ headers (exact struct/class/enum/macro/function signatures)
+  3. Optional official Markdown docs directories (--extra-docs)
+
+No vector embeddings, no external DB server, atomic sqlite replacement for 8-card read safety.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sqlite3
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent.parent
+DEFAULT_CARDS_DIR = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "cards"
+DEFAULT_OUTPUT_DB = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "index" / "kb.sqlite"
+DEFAULT_SKILLS = (
+    REPO_ROOT / ".skills" / "ascendc-event-sync" / "SKILL.md",
+    REPO_ROOT / ".skills" / "npu-kernelbench-numerics" / "SKILL.md",
+)
+TARGET_HEADER_SUBDIRS = ("tikcpp", "register", "tiling", "aclnn")
+
+ERROR_CODE_RE = re.compile(r"\b(507014|507015|507033|507034|500002|107020)\b")
+CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
+STRUCT_CLASS_RE = re.compile(r"^\s*(?:template\s*<[^>]*>\s*)?(struct|class)\s+(?:[A-Z0-9_]+\s+)*([A-Za-z_][A-Za-z0-9_]*)\b")
+ENUM_RE = re.compile(r"^\s*enum(?:\s+class)?\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+MACRO_RE = re.compile(r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)")
+FUNC_RE = re.compile(
+    r"^\s*(?:(?:__aicore__|__global__|__gm__|inline|static|constexpr|extern|virtual|ASCENDC_INLINE|GE_FUNC_DEV_VISIBILITY)\s+)*"
+    r"(?:(?:const\s+)?[A-Za-z_][A-Za-z0-9_:<> ,*&]*?\s+)([A-Za-z_][A-Za-z0-9_]*)\s*\("
+)
+CONTROL_KEYWORDS = {"if", "for", "while", "switch", "catch", "return", "sizeof", "alignof", "decltype", "static_assert"}
+
+
+def expand_tokens(text: str) -> str:
+    """Split CamelCase and snake_case identifiers alongside original terms for FTS5."""
+    words = re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+", text)
+    out: list[str] = []
+    seen_recent: set[str] = set()
+    for w in words:
+        if len(w) <= 1 and w.isascii():
+            continue
+        if w not in seen_recent:
+            out.append(w)
+            seen_recent.add(w)
+        if w.isascii() and ("_" in w or any(c.isupper() for c in w[1:])):
+            split_camel = CAMEL_SPLIT_RE.sub(r"\1\3 \2\4", w)
+            for part in re.split(r"[_\s]+", split_camel):
+                part_low = part.lower()
+                if len(part_low) > 1 and part_low not in seen_recent:
+                    out.append(part_low)
+                    seen_recent.add(part_low)
+        if len(out) >= 400:
+            break
+    return " ".join(out)
+
+
+def detect_cann_root(explicit_include: str = "") -> Path | None:
+    if explicit_include:
+        p = Path(explicit_include).expanduser().resolve()
+        return p if p.is_dir() else None
+    candidates = []
+    for env_var in ("ASCEND_TOOLKIT_HOME", "ASCEND_HOME_PATH", "ASCEND_CANN_PACKAGE_PATH"):
+        val = os.environ.get(env_var, "")
+        if val:
+            candidates.append(Path(val))
+    candidates.append(Path("/usr/local/Ascend/ascend-toolkit/latest"))
+    for c in candidates:
+        if c.is_dir():
+            return c.resolve()
+    return None
+
+
+def detect_cann_version(cann_root: Path | None) -> str:
+    if not cann_root:
+        return "unknown"
+    for base in (cann_root, cann_root.parent, cann_root.parent.parent):
+        for cfg in ("version.cfg", "ascend_toolkit_install.info", "version.info"):
+            p = base / cfg
+            if p.is_file():
+                text = p.read_text(encoding="utf-8", errors="replace")
+                m = re.search(r"(\d+\.\d+\.[A-Za-z0-9._-]+)", text)
+                if m:
+                    return m.group(1)
+    return "8.3.RC1-local"
+
+
+def _leading_comment(lines: list[str], idx: int, max_lines: int = 5) -> list[str]:
+    result: list[str] = []
+    j = idx - 1
+    in_block = False
+    while j >= 0 and len(result) < max_lines:
+        s = lines[j].strip()
+        if not s:
+            if result:
+                break
+            j -= 1
+            continue
+        if s.startswith("//") or s.startswith("*") or s.startswith("/*") or s.endswith("*/"):
+            if s.endswith("*/"):
+                in_block = True
+            result.append(lines[j].rstrip())
+            if s.startswith("/*"):
+                in_block = False
+            j -= 1
+        elif in_block:
+            result.append(lines[j].rstrip())
+            j -= 1
+        else:
+            break
+    result.reverse()
+    # Skip boilerplate copyright blocks
+    joined = "\n".join(result).lower()
+    if "copyright" in joined or "huawei technologies" in joined or "apache license" in joined:
+        return []
+    return result
+
+
+def _collect_brace_block(lines: list[str], start: int, max_lines: int = 60, max_chars: int = 2400) -> tuple[str, int]:
+    """Collect a balanced {...}; C++ block starting at line `start`."""
+    collected: list[str] = []
+    depth = 0
+    seen_open = False
+    total_chars = 0
+    idx = start
+    while idx < len(lines) and len(collected) < max_lines and total_chars < max_chars:
+        raw = lines[idx].rstrip()
+        collected.append(raw)
+        total_chars += len(raw) + 1
+        # Ignore comments on same line for brace count
+        code_part = raw.split("//", 1)[0]
+        opens = code_part.count("{")
+        closes = code_part.count("}")
+        if opens:
+            seen_open = True
+        depth += opens - closes
+        if seen_open and depth <= 0:
+            break
+        if not seen_open and ";" in code_part:
+            # Forward declaration only (e.g. `struct Foo;`)
+            return "", idx
+        idx += 1
+    if not seen_open:
+        return "", start
+    return "\n".join(collected), idx
+
+
+def extract_cpp_symbols(header_path: Path, relpath: str, cann_version: str) -> list[dict]:
+    """Extract struct/class, enum, macro, and function signatures from one C++ header."""
+    try:
+        text = header_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    lines = text.splitlines()
+    symbols: list[dict] = []
+    seen_keys: set[tuple[str, str, int]] = set()
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*"):
+            i += 1
+            continue
+
+        # 1. Macros (#define NAME...)
+        m_mac = MACRO_RE.match(line)
+        if m_mac:
+            name = m_mac.group(1)
+            # Skip include guards (*_H, *_HPP, *_INCLUDED)
+            if not (name.endswith(("_H", "_H_", "_HPP", "_HPP_", "_INCLUDED")) or name.startswith("__")):
+                block = [line.rstrip()]
+                j = i
+                while block[-1].endswith("\\") and j + 1 < n and len(block) < 12:
+                    j += 1
+                    block.append(lines[j].rstrip())
+                sig = "\n".join(block)[:1200]
+                key = (name, "macro", i + 1)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    symbols.append({
+                        "name": name,
+                        "kind": "macro",
+                        "header_path": relpath,
+                        "abs_path": str(header_path),
+                        "line_no": i + 1,
+                        "cann_version": cann_version,
+                        "signature": sig,
+                    })
+                i = j + 1
+                continue
+
+        # 2. struct / class definitions
+        m_sc = STRUCT_CLASS_RE.match(line)
+        if m_sc:
+            kind, name = m_sc.group(1), m_sc.group(2)
+            # Include preceding `template <...>` line if immediately above
+            start = i
+            if i > 0 and lines[i - 1].strip().startswith("template"):
+                start = i - 1
+            body, end_i = _collect_brace_block(lines, start)
+            if body:
+                comments = _leading_comment(lines, start)
+                sig = ("\n".join(comments) + "\n" + body if comments else body)[:2400]
+                key = (name, kind, start + 1)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    symbols.append({
+                        "name": name,
+                        "kind": kind,
+                        "header_path": relpath,
+                        "abs_path": str(header_path),
+                        "line_no": start + 1,
+                        "cann_version": cann_version,
+                        "signature": sig,
+                    })
+                i = max(i + 1, end_i + 1)
+                continue
+
+        # 3. enum / enum class
+        m_en = ENUM_RE.match(line)
+        if m_en:
+            name = m_en.group(1)
+            body, end_i = _collect_brace_block(lines, i, max_lines=40, max_chars=1600)
+            if body:
+                comments = _leading_comment(lines, i)
+                sig = ("\n".join(comments) + "\n" + body if comments else body)[:1800]
+                key = (name, "enum", i + 1)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    symbols.append({
+                        "name": name,
+                        "kind": "enum",
+                        "header_path": relpath,
+                        "abs_path": str(header_path),
+                        "line_no": i + 1,
+                        "cann_version": cann_version,
+                        "signature": sig,
+                    })
+                i = max(i + 1, end_i + 1)
+                continue
+
+        # 4. Function / template function declarations (prefer Ascend C / public API lines)
+        is_template_prev = i > 0 and lines[i - 1].strip().startswith("template")
+        is_api_line = (
+            is_template_prev
+            or "__aicore__" in line
+            or "inline " in line
+            or "extern " in line
+            or stripped.startswith(("void ", "bool ", "int", "uint", "ge::", "aclnn", "static "))
+        )
+        if is_api_line and "(" in line and not stripped.startswith("#"):
+            m_fn = FUNC_RE.match(line)
+            if m_fn:
+                name = m_fn.group(1)
+                if name not in CONTROL_KEYWORDS and not name.startswith("_"):
+                    start = i - 1 if is_template_prev else i
+                    sig_lines = [lines[k].rstrip() for k in range(start, i + 1)]
+                    j = i
+                    paren_depth = line.count("(") - line.count(")")
+                    while paren_depth > 0 and j + 1 < n and len(sig_lines) < 10:
+                        j += 1
+                        sig_lines.append(lines[j].rstrip())
+                        paren_depth += lines[j].count("(") - lines[j].count(")")
+                    raw_sig = "\n".join(sig_lines)
+                    # Trim function body after '{'
+                    if "{" in raw_sig:
+                        raw_sig = raw_sig.split("{", 1)[0].rstrip() + ";"
+                    comments = _leading_comment(lines, start, max_lines=4)
+                    sig = ("\n".join(comments) + "\n" + raw_sig if comments else raw_sig)[:1200]
+                    key = (name, "func", start + 1)
+                    if key not in seen_keys and paren_depth == 0:
+                        seen_keys.add(key)
+                        symbols.append({
+                            "name": name,
+                            "kind": "func",
+                            "header_path": relpath,
+                            "abs_path": str(header_path),
+                            "line_no": start + 1,
+                            "cann_version": cann_version,
+                            "signature": sig,
+                        })
+                    i = j + 1
+                    continue
+
+        i += 1
+    return symbols
+
+
+def _split_long_markdown(body: str, max_chars: int = 1600) -> list[str]:
+    """Split a long markdown section at blank lines without ever breaking inside ``` code fences."""
+    if len(body) <= max_chars:
+        return [body]
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    in_fence = False
+    for line in body.splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+        cur.append(line)
+        cur_len += len(line) + 1
+        if not in_fence and not line.strip() and cur_len >= max_chars:
+            text = "\n".join(cur).strip()
+            if text:
+                chunks.append(text)
+            cur = []
+            cur_len = 0
+    tail = "\n".join(cur).strip()
+    if tail:
+        chunks.append(tail)
+    return chunks or [body]
+
+
+def chunk_markdown(path: Path, tier: str, weight: float, base_dir: Path | None = None) -> list[dict]:
+    """Clean and split a Markdown document into self-contained heading sections."""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    # Strip HTML comments and image links
+    cleaned = re.sub(r"<!--.*?-->", "", raw, flags=re.S)
+    cleaned = re.sub(r"!\[[^\]]*\]\([^)]+\)", "", cleaned)
+    lines = cleaned.splitlines()
+
+    doc_title = path.stem
+    sections: list[tuple[str, int, list[str]]] = []
+    cur_section = "Overview"
+    cur_line = 1
+    cur_lines: list[str] = []
+    in_fence = False
+
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            cur_lines.append(line)
+            continue
+        if not in_fence and stripped.startswith("# "):
+            doc_title = stripped[2:].strip() or doc_title
+            continue
+        if not in_fence and (stripped.startswith("## ") or stripped.startswith("### ")):
+            if any(l.strip() for l in cur_lines):
+                sections.append((cur_section, cur_line, cur_lines))
+            cur_section = stripped.lstrip("#").strip()
+            cur_line = idx
+            cur_lines = []
+            continue
+        cur_lines.append(line)
+
+    if any(l.strip() for l in cur_lines):
+        sections.append((cur_section, cur_line, cur_lines))
+
+    rel = str(path.relative_to(base_dir)) if base_dir and path.is_relative_to(base_dir) else str(path)
+    docs: list[dict] = []
+    for sec_title, start_line, sec_lines in sections:
+        body = re.sub(r"\n{3,}", "\n\n", "\n".join(sec_lines)).strip()
+        if not body:
+            continue
+        for part_i, part in enumerate(_split_long_markdown(body), start=1):
+            sec_label = sec_title if part_i == 1 else f"{sec_title} (part {part_i})"
+            codes = sorted(set(ERROR_CODE_RE.findall(sec_title + "\n" + part)))
+            docs.append({
+                "doc_id": f"{path.stem}#{sec_label}",
+                "title": doc_title,
+                "section": sec_label,
+                "tier": tier,
+                "weight": weight,
+                "source_path": rel,
+                "line_no": start_line,
+                "error_codes": ",".join(codes),
+                "body": part,
+            })
+    return docs
+
+
+def _collect_headers(cann_root: Path) -> list[tuple[Path, str]]:
+    """Collect operator-relevant CANN 8.3.RC1 headers across tools/tikcpp, ascendc/include, and include/*."""
+    candidate_roots = [
+        cann_root / "tools" / "tikcpp" / "tikcfw",
+        cann_root / "tools" / "tikcpp",
+        cann_root / "ascendc" / "include",
+        cann_root / "aarch64-linux" / "tikcpp" / "tikcfw",
+        cann_root / "x86_64-linux" / "tikcpp" / "tikcfw",
+        cann_root / "include" / "tikcpp",
+        cann_root / "include" / "register",
+        cann_root / "include" / "tiling",
+        cann_root / "include" / "aclnn",
+    ]
+    # Also support passing `<cann_root>/include` directly
+    for sub in TARGET_HEADER_SUBDIRS:
+        candidate_roots.append(cann_root / sub)
+
+    existing_roots: list[Path] = []
+    seen_roots: set[Path] = set()
+    for r in candidate_roots:
+        if r.is_dir():
+            rr = r.resolve()
+            if rr not in seen_roots:
+                seen_roots.add(rr)
+                existing_roots.append(rr)
+
+    if not existing_roots:
+        existing_roots = [cann_root.resolve()]
+
+    found: list[tuple[Path, str]] = []
+    seen_files: set[Path] = set()
+    cann_resolved = cann_root.resolve()
+    for root in existing_roots:
+        for ext in ("*.h", "*.hpp"):
+            for p in sorted(root.rglob(ext)):
+                if not p.is_file():
+                    continue
+                rp = p.resolve()
+                if rp in seen_files:
+                    continue
+                seen_files.add(rp)
+                rel = str(rp.relative_to(cann_resolved)) if rp.is_relative_to(cann_resolved) else str(p.relative_to(root))
+                found.append((rp, rel))
+    return found
+
+
+def build_kb(
+    output_db: Path,
+    cards_dir: Path = DEFAULT_CARDS_DIR,
+    cann_include: Path | None = None,
+    extra_docs: list[Path] | None = None,
+    include_skills: bool = False,
+) -> dict:
+    output_db.parent.mkdir(parents=True, exist_ok=True)
+    tmp_db = output_db.with_suffix(".sqlite.tmp")
+    if tmp_db.exists():
+        tmp_db.unlink()
+
+    cann_version = detect_cann_version(cann_include)
+    all_docs: list[dict] = []
+    all_symbols: list[dict] = []
+    indexed_sources: list[str] = []
+
+    # 1. Distilled T0/T1 reference cards
+    if cards_dir.is_dir():
+        for md in sorted(cards_dir.glob("*.md")):
+            tier = "T1_card" if "(T1)" in md.read_text(encoding="utf-8", errors="replace")[:200] else "T0_card"
+            weight = 1.5 if tier == "T0_card" else 1.35
+            all_docs.extend(chunk_markdown(md, tier=tier, weight=weight, base_dir=REPO_ROOT))
+            indexed_sources.append(str(md.relative_to(REPO_ROOT)) if md.is_relative_to(REPO_ROOT) else str(md))
+
+    # 2. Existing repo .skills
+    if include_skills:
+        for skill in DEFAULT_SKILLS:
+            if skill.is_file():
+                all_docs.extend(chunk_markdown(skill, tier="T0_skill", weight=1.45, base_dir=REPO_ROOT))
+                indexed_sources.append(str(skill.relative_to(REPO_ROOT)))
+
+    # 3. Optional official Markdown docs (--extra-docs)
+    extra_doc_files = 0
+    for extra in extra_docs or []:
+        extra = extra.expanduser().resolve()
+        if extra.is_file() and extra.suffix.lower() in (".md", ".markdown", ".txt"):
+            all_docs.extend(chunk_markdown(extra, tier="official_doc", weight=1.15))
+            extra_doc_files += 1
+        elif extra.is_dir():
+            for md in sorted(extra.rglob("*.md")):
+                if md.is_file():
+                    all_docs.extend(chunk_markdown(md, tier="official_doc", weight=1.15, base_dir=extra))
+                    extra_doc_files += 1
+
+    # 4. Local CANN 8.3.RC1 C++ headers
+    header_files = 0
+    if cann_include and cann_include.is_dir():
+        headers = _collect_headers(cann_include)
+        header_files = len(headers)
+        for h_path, rel in headers:
+            all_symbols.extend(extract_cpp_symbols(h_path, rel, cann_version))
+
+    conn = sqlite3.connect(str(tmp_db))
+    try:
+        cur = conn.cursor()
+        cur.executescript(
+            """
+            PRAGMA journal_mode=OFF;
+            PRAGMA synchronous=OFF;
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE symbols (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                name_lower TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                header_path TEXT NOT NULL,
+                abs_path TEXT NOT NULL,
+                line_no INTEGER NOT NULL,
+                cann_version TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                tokens TEXT NOT NULL
+            );
+            CREATE INDEX idx_symbols_name_lower ON symbols(name_lower);
+            CREATE INDEX idx_symbols_kind ON symbols(kind);
+            CREATE VIRTUAL TABLE symbols_fts USING fts5(
+                name, header_path, signature, tokens, content='symbols', content_rowid='id'
+            );
+
+            CREATE TABLE docs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                section TEXT NOT NULL,
+                tier TEXT NOT NULL,
+                weight REAL NOT NULL,
+                source_path TEXT NOT NULL,
+                line_no INTEGER NOT NULL,
+                error_codes TEXT NOT NULL,
+                body TEXT NOT NULL,
+                tokens TEXT NOT NULL
+            );
+            CREATE INDEX idx_docs_tier ON docs(tier);
+            CREATE INDEX idx_docs_error_codes ON docs(error_codes);
+            CREATE VIRTUAL TABLE docs_fts USING fts5(
+                title, section, error_codes, body, tokens, content='docs', content_rowid='id'
+            );
+            """
+        )
+
+        for sym in all_symbols:
+            tokens = expand_tokens(f"{sym['name']} {sym['header_path']} {sym['signature']}")
+            cur.execute(
+                """
+                INSERT INTO symbols(name, name_lower, kind, header_path, abs_path, line_no, cann_version, signature, tokens)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sym["name"], sym["name"].lower(), sym["kind"], sym["header_path"],
+                    sym["abs_path"], sym["line_no"], sym["cann_version"], sym["signature"], tokens,
+                ),
+            )
+        cur.execute("INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild')")
+
+        for doc in all_docs:
+            tokens = expand_tokens(f"{doc['title']} {doc['section']} {doc['error_codes']} {doc['body']}")
+            cur.execute(
+                """
+                INSERT INTO docs(doc_id, title, section, tier, weight, source_path, line_no, error_codes, body, tokens)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    doc["doc_id"], doc["title"], doc["section"], doc["tier"], doc["weight"],
+                    doc["source_path"], doc["line_no"], doc["error_codes"], doc["body"], tokens,
+                ),
+            )
+        cur.execute("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')")
+
+        built_at = dt.datetime.now().isoformat(timespec="seconds")
+        # Cross-check symbols referenced in cards (`query_kb.py symbol <Name>`) against indexed local headers
+        referenced_syms: list[str] = []
+        for doc in all_docs:
+            for m in re.finditer(r"query_kb\.py\s+symbol\s+([A-Za-z_][A-Za-z0-9_:]*)", doc.get("body") or ""):
+                s_name = m.group(1).split("::")[-1]
+                if s_name not in referenced_syms:
+                    referenced_syms.append(s_name)
+        indexed_names_low = {s["name"].lower() for s in all_symbols}
+        verified_card_syms = [s for s in referenced_syms if s.lower() in indexed_names_low]
+        missing_card_syms = [s for s in referenced_syms if s.lower() not in indexed_names_low] if all_symbols else []
+
+        manifest = {
+            "built_at": built_at,
+            "cann_version": cann_version,
+            "cann_include": str(cann_include) if cann_include else "",
+            "header_files": header_files,
+            "symbol_count": len(all_symbols),
+            "doc_chunk_count": len(all_docs),
+            "extra_doc_files": extra_doc_files,
+            "card_sources": indexed_sources,
+            "card_symbol_check": {
+                "referenced": referenced_syms,
+                "verified_in_headers": verified_card_syms,
+                "missing_in_headers": missing_card_syms,
+            },
+            "db_path": str(output_db),
+        }
+        for k, v in (
+            ("built_at", built_at),
+            ("cann_version", cann_version),
+            ("cann_include", manifest["cann_include"]),
+            ("symbol_count", str(len(all_symbols))),
+            ("doc_chunk_count", str(len(all_docs))),
+        ):
+            cur.execute("INSERT INTO meta(key, value) VALUES (?, ?)", (k, v))
+        conn.commit()
+    finally:
+        conn.close()
+
+    os.replace(tmp_db, output_db)
+    manifest_path = output_db.parent / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", default=str(DEFAULT_OUTPUT_DB), help="output kb.sqlite path")
+    parser.add_argument("--cards-dir", default=str(DEFAULT_CARDS_DIR), help="directory of distilled Markdown cards")
+    parser.add_argument("--cann-include", default="", help="local CANN toolkit root or include directory (auto-detected if omitted)")
+    parser.add_argument("--no-headers", action="store_true", help="skip CANN C++ header indexing")
+    parser.add_argument("--include-skills", action="store_true", help="also index legacy .skills markdown files (off by default to avoid duplicating cards 04/07)")
+    parser.add_argument(
+        "--extra-docs",
+        action="append",
+        default=[],
+        help="extra official Markdown doc file or directory (repeatable)",
+    )
+    args = parser.parse_args()
+
+    cann_include = None if args.no_headers else detect_cann_root(args.cann_include)
+    manifest = build_kb(
+        output_db=Path(args.output).expanduser().resolve(),
+        cards_dir=Path(args.cards_dir).expanduser().resolve(),
+        cann_include=cann_include,
+        extra_docs=[Path(p) for p in args.extra_docs],
+        include_skills=args.include_skills,
+    )
+    print(json.dumps(manifest, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,5 @@
+# Generated local SQLite index (built per-machine from local CANN 8.3.RC1 headers)
+*.sqlite
+*.sqlite-*
+manifest.json
+.build.lock

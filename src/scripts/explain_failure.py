@@ -288,6 +288,63 @@ def choose_sanitizer_tool(runtime_info: dict, failure: dict) -> str:
     return "memcheck"
 
 
+def _extract_build_symbols(build_error: dict) -> list[str]:
+    """Extract likely Ascend C / C++ type or API identifiers from the first compiler error."""
+    msg = str(build_error.get("message") or "")
+    src = "\n".join(build_error.get("source_context") or [])
+    quoted = re.findall(r"['`‘]([A-Za-z_][A-Za-z0-9_:]{2,60})['`’]", msg)
+    camel = re.findall(r"\b([A-Z][A-Za-z0-9_]{3,50})\b", msg + "\n" + src)
+    ignore = {"error", "note", "warning", "struct", "class", "const", "void", "bool", "char", "float", "double", "uint32_t", "int32_t", "int64_t", "uint64_t", "GM_ADDR"}
+    out: list[str] = []
+    for raw in quoted + camel:
+        sym = raw.split("::")[-1]
+        if sym and sym not in ignore and sym not in out:
+            out.append(sym)
+        if len(out) >= 3:
+            break
+    return out
+
+
+def lookup_kb_hints(klass: str, build_error: dict, runtime_info: dict, sanitizer_info: dict) -> dict:
+    """Auto-query local Ascend C 8.3.RC1 KB for exact symbol defs (E0) or error cards (E1)."""
+    kb_script = Path(__file__).with_name("query_kb.py")
+    if not kb_script.is_file():
+        return {}
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_local_query_kb", kb_script)
+        if not spec or not spec.loader:
+            return {}
+        qkb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(qkb)
+        db_path = Path(os.environ.get("SEAM_ASCENDC_KB", str(qkb.DEFAULT_DB))).expanduser().resolve()
+    except Exception:  # noqa: BLE001
+        return {}
+
+    hints: dict = {"symbols": [], "cards": []}
+    try:
+        if klass == "E0_build" and build_error:
+            for sym in _extract_build_symbols(build_error):
+                res = qkb.query_symbol(db_path, sym, limit=2, max_sig_chars=600)
+                for item in (res.get("results") or [])[:2]:
+                    hints["symbols"].append(item)
+                    if len(hints["symbols"]) >= 3:
+                        break
+                if len(hints["symbols"]) >= 3:
+                    break
+        elif klass in ("E1_runtime", "E4_environment"):
+            parts = list(runtime_info.get("ascend_codes") or []) + list(runtime_info.get("exception_reasons") or [])
+            if sanitizer_info.get("first_error"):
+                parts.append(str(sanitizer_info["first_error"])[:120])
+            query_str = " ".join(parts).strip()
+            if query_str:
+                res = qkb.query_error(db_path, query_str, limit=2, max_body_chars=650)
+                hints["cards"] = res.get("results") or []
+    except Exception:  # noqa: BLE001
+        return {}
+    return hints if (hints["symbols"] or hints["cards"]) else {}
+
+
 def run_conditional_sanitizer(
     task: Path,
     uuid: str,
@@ -689,6 +746,7 @@ def main() -> int:
         )
 
     ref_flagged = bool(fail_uuid and fail_uuid in set(ev.get("reference_flagged_uuids") or []))
+    kb_hints = lookup_kb_hints(klass, build_error, runtime_info, sanitizer_info)
     questions = build_questions(klass, build_error, failure, runtime_info)
     unknowns = build_unknowns(klass, failure, tiny_bisection)
     payload = {
@@ -708,6 +766,7 @@ def main() -> int:
         "shape_evidence": shape_evidence,
         "tiny_bisection": tiny_bisection,
         "sanitizer": sanitizer_info,
+        "kb_hints": kb_hints,
         "pass_vs_fail_diff": attr_diff,
         "evidence": ev,
         "process_flags": flags,
@@ -812,6 +871,20 @@ def main() -> int:
             card += ["", "```cpp", *build_error["source_context"], "```"]
     if runtime_info.get("matched_lines"):
         card += ["", "#### Runtime / plog Error Lines", "", "```text", *runtime_info["matched_lines"], "```"]
+    if kb_hints:
+        card += ["", "#### Local CANN 8.3.RC1 KB Hints", ""]
+        for sym in kb_hints.get("symbols") or []:
+            card += [
+                f"- `{sym['kind']} {sym['name']}` (`{sym['header_path']}:{sym['line_no']}`)",
+                "```cpp",
+                sym["signature"][:600],
+                "```",
+            ]
+        for doc in kb_hints.get("cards") or []:
+            card += [
+                f"- **{doc['title']} > {doc['section']}** (`{doc['source_path']}:{doc['line_no']}`)",
+                doc["body"][:600],
+            ]
     card += ["", "#### Questions", ""] + [f"- {q}" for q in questions]
     (out_dir / "failure-card.md").write_text("\n".join(card) + "\n", encoding="utf-8")
     if not args.no_notes:

@@ -285,6 +285,28 @@ def make_card(task: Path, output: Path) -> dict:
     checklist += ["", "Run `review_solution.py --task <workspace>` before final full.", ""]
     (output / "checklist.md").write_text("\n".join(checklist), encoding="utf-8")
 
+    # Compact KB card pointers tailored to this task's boundary profile (no prompt bloat)
+    kb_dir = Path(__file__).resolve().parents[2] / "knowledge" / "ascendc_8.3rc1" / "cards"
+    kb_lines = [
+        "# Ascend C 8.3.RC1 KB Pointers",
+        "",
+        "Use `python3 <repo>/src/scripts/query_kb.py symbol <Name>` to inspect exact local CANN 8.3.RC1",
+        "header definitions (do NOT guess CANN 7.x/8.0 APIs or grep the entire include tree).",
+        "",
+        "Relevant reference cards for this task:",
+        f"- Registration & Tiling: `{kb_dir / '03_tiling_and_registration.md'}`",
+    ]
+    if has_tail_any or has_non_last_any:
+        kb_lines.append(f"- 32B Alignment, DataCopyPad & Non-last Dim: `{kb_dir / '02_datacopy_tail_alignment.md'}`")
+    if int32_risk or ub_row_risk:
+        kb_lines.append(f"- 910B UB Budget, int64 Addressing & Workspace: `{kb_dir / '01_hardware_910b_specs.md'}`")
+    if any(tok in lowered for tok in ("matmul", "gemm", "linear", "attn", "attention", "ffn", "mamba", "conv")):
+        kb_lines.append(f"- Matmul API, HF32 vs FP32 & Split-K: `{kb_dir / '05_matmul_hf32_fp32_splitk.md'}`")
+        kb_lines.append(f"- Sync, EventID & Mix-Core (AIC+AIV): `{kb_dir / '04_sync_and_mix_core.md'}`")
+    kb_lines.append(f"- General Numerics & Edge Patterns: `{kb_dir / '07_general_coding_patterns.md'}`")
+    kb_lines.append(f"- Error Codes (507014/507015/507033/507034) & mssanitizer: `{kb_dir / '06_error_codes_and_sanitizer.md'}`")
+    (output / "kb_hints.md").write_text("\n".join(kb_lines) + "\n", encoding="utf-8")
+
     # Required local cases ordered in 4 tiers (smallest-to-largest):
     # Tier 1: tiny; Tier 2: small edge (empty/tail/non_last/dtype/scalar);
     # Tier 3: medium multi-tile; Tier 4: largest.

@@ -165,6 +165,21 @@ if [[ ! -d "$WORKSPACE/task_card" || ! -f "$WORKSPACE/task_card/boundary_profile
     --task "$TASK_DIR" --output "$WORKSPACE/task_card" >> "$OUT/agent.log" 2>&1
 fi
 
+# Auto-build local CANN 8.3.RC1 KB index once with file lock (safe for 8 concurrent cards).
+KB_DB_PATH="${SEAM_ASCENDC_KB:-$REPO_ROOT/knowledge/ascendc_8.3rc1/index/kb.sqlite}"
+if [[ "${SEAM_SKIP_KB_BUILD:-0}" != "1" && ! -f "$KB_DB_PATH" ]]; then
+  python3 - "$REPO_ROOT/src/scripts/build_ascendc_kb.py" "$KB_DB_PATH" >> "$OUT/agent.log" 2>&1 <<'PY' || true
+import fcntl, subprocess, sys
+from pathlib import Path
+script, db_path = sys.argv[1], Path(sys.argv[2])
+db_path.parent.mkdir(parents=True, exist_ok=True)
+with open(db_path.parent / ".build.lock", "w") as lf:
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    if not db_path.is_file():
+        subprocess.run([sys.executable, script, "--output", str(db_path)], check=False)
+PY
+fi
+
 if [[ "$ENSURE_KEY" == "1" && -z "${!API_KEY_ENV:-}" ]]; then
   export "$API_KEY_ENV=$(python3 -c "import json;print(json.load(open('/root/.local/share/opencode/auth.json'))['deepseek']['key'])")"
 fi
@@ -296,118 +311,59 @@ Official task data: $TASK_DIR
 KernelBench root: $KB_ROOT
 Task deadline: $DEADLINE ($DEADLINE_HUMAN, about $((TASK_BUDGET / 60)) minutes from launch)
 
-Tools:
+Core tools (primary loop):
 - read / write / edit / glob / grep / bash / subagent
-- local smoke (primary; no official evaluator needed):
+- local fast iteration (default loop; auto-captures CANN plog and auto-isolates first RUNTIME_ERROR/TIMEOUT):
   python $REPO_ROOT/src/scripts/fast_iter.py bootstrap --task $WORKSPACE
   python $REPO_ROOT/src/scripts/fast_iter.py build --task $WORKSPACE
   python $REPO_ROOT/src/scripts/fast_iter.py run --task $WORKSPACE --suite gate --limit 8 --device $DEVICE --feedback $WORKSPACE/feedback.jsonl
-  (Captures isolated CANN plog under fast_eval/plog/ and auto-isolates the first RUNTIME_ERROR/TIMEOUT UUID; add '--isolate' to isolate every case.)
+- local CANN 8.3.RC1 KB lookup (exact local header signatures, error codes, T0/T1 cards — use instead of scanning /usr/local/Ascend/.../include):
+  python $REPO_ROOT/src/scripts/query_kb.py symbol <StructOrAPI>
+  python $REPO_ROOT/src/scripts/query_kb.py error <507015|507014|msg>
+  python $REPO_ROOT/src/scripts/query_kb.py search "<keywords>"
 - diagnostic subagent CLI (autonomous read-only diagnosis with plog + conditional mssanitizer; run when stuck or on runtime/NaN/numerical failure):
   python $REPO_ROOT/src/scripts/diagnose_agent.py --task $WORKSPACE --device $DEVICE --probe --no-notes --provider $PROVIDER --model $MODEL --base-url $BASE_URL --api-key-env $API_KEY_ENV
-- Ascend sanitizer CLI (on-demand memcheck/synccheck/racecheck for a single runtime-crashing UUID):
-  python $REPO_ROOT/src/scripts/run_sanitizer.py --task $WORKSPACE --uuid <uuid> --tool memcheck --device $DEVICE --timeout 180
-- official smoke (optional; only to stage a build tree or for integration):
-  python $REPO_ROOT/src/scripts/kernel_eval.py smoke \\
-    --task $WORKSPACE --solution $WORKSPACE/solution.json \\
-    --device $DEVICE --limit 1 --output-dir $WORKSPACE/evaluations \\
-    --feedback $WORKSPACE/feedback.jsonl --kernelbench-root $KB_ROOT
-- authoritative full (final):
+- implementation review (before full):
+  python $REPO_ROOT/src/scripts/review_solution.py --task $WORKSPACE
+- authoritative full (final judge):
   python $REPO_ROOT/src/scripts/kernel_eval.py full \\
     --task $WORKSPACE --solution $WORKSPACE/solution.json \\
     --device $DEVICE --timeout $FULL_TIMEOUT --output-dir $WORKSPACE/evaluations \\
     --feedback $WORKSPACE/feedback.jsonl --kernelbench-root $KB_ROOT
-- implementation review (before full):
-  python $REPO_ROOT/src/scripts/review_solution.py --task $WORKSPACE
-- skeleton compile check (optional):
-  python $REPO_ROOT/src/scripts/validate_task_card.py --task $WORKSPACE
-- selftest (optional; plain Python test is enough):
-  python $REPO_ROOT/src/scripts/selftest_eval.py --task $WORKSPACE --feedback $WORKSPACE/feedback.jsonl
 
-Reference checklists (read on demand when hitting sync/runtime or numerics/tail issues):
-- $REPO_ROOT/.skills/ascendc-event-sync/SKILL.md
-- $REPO_ROOT/.skills/npu-kernelbench-numerics/SKILL.md
+Optional tools (on demand only):
+- sanitizer: `python $REPO_ROOT/src/scripts/run_sanitizer.py --task $WORKSPACE --uuid <uuid> --tool memcheck|synccheck --device $DEVICE`
+- checkpoint: `python $REPO_ROOT/src/scripts/checkpoint.py --task $WORKSPACE --label <stage>`
+- official smoke (`kernel_eval.py smoke --limit 1`), skeleton check (`validate_task_card.py`), selftest (`selftest_eval.py`).
 
 Rules:
 0. Preflight first: run 'ls -l /dev/davinci$DEVICE' and a tiny
    'python -c "import torch,torch_npu; print(torch.npu.is_available(), torch.npu.device_count())"'.
-   If the device is not visible, stop and report an environment blocker immediately;
-   do not spend the budget building a candidate that cannot be evaluated.
-1. Read task_card/checklist.md, task_card/boundary_profile.json, task_card/reference_audit.md (if present),
-   invalid_rules.md, api_desc.md, cases.csv, required_cases.csv and shape_matrix.csv first.
-   If task_card/reference_audit.md flags specific UUIDs as reference_nan_inf/reference_error, do NOT distort
-   candidate math to match a broken reference.
-   Then read definition.json, workload.jsonl and reference.
+   If the device is not visible, stop and report an environment blocker immediately.
+1. Read task_card/checklist.md, task_card/boundary_profile.json, task_card/kb_hints.md, task_card/reference_audit.md (if present),
+   invalid_rules.md, api_desc.md, cases.csv, and required_cases.csv first, then definition.json and workload.jsonl.
+   If task_card/reference_audit.md flags UUIDs as reference_nan_inf/reference_error, do NOT distort candidate math to match a broken reference.
 2. Write a valid KernelBench solution.json plus main.py / op_host / op_kernel.
-   Use task_card/question/op_host and task_card/question/op_kernel as engineering
-   skeletons (signatures/registration only), and the native Cat example only as
-   a packaging reference: /opt/data/npu_kernelbench_runs/llm-cat/workspace
+   Use task_card/question/op_host and task_card/question/op_kernel as signatures/registration skeletons only, and
+   /opt/data/npu_kernelbench_runs/llm-cat/workspace only as a packaging reference.
 3. No torch.cat/reference bypass, no CPU fallback, no fake success. Follow docs/operator_constraints.example.json.
-4. Validation loop: local smoke is the default, not official smoke.
-   - Once solution.json exists, build and run the 4-tier boundary ladder (tiny -> small edges -> medium -> largest):
-       fast_iter.py bootstrap --task <workspace>
-       fast_iter.py build --task <workspace>
-       fast_iter.py run --task <workspace> --suite gate --limit 8 --device <card> --feedback <workspace>/feedback.jsonl
-   - Use '--suite auto' after a full failure to prioritize replay.json UUIDs + gate cases,
-     '--suite edge' for tail/empty/non-last, and '--workloads <uuid> --isolate' to diagnose a single failure safely.
-   - Official smoke is optional. Use at most one '--limit 1' run when fast_iter
-     has no staged build tree, or when you need an integration check. Do not use
-     official smoke as the repeated iteration loop.
-   - After a local milestone passes, snapshot the current solution:
-     python $REPO_ROOT/src/scripts/checkpoint.py --task $WORKSPACE --label <stage>.
-   - On a failure (especially runtime/timeout, NaN, or 2 consecutive failed edits), run the diagnostic subagent CLI
-     (`diagnose_agent.py --task $WORKSPACE --device $DEVICE --probe --no-notes ...`) and read
-     `analysis/diagnosis.md` and `analysis/failure-card.md` before changing code.
-   - Before editing, write analysis/unknowns.md with known facts, unknown hypotheses,
-     rejected paths, and exactly one discriminating experiment. Do not change code to guess.
-   - Work in short iterations: one failing UUID, one hypothesis, one change,
-     one local fast_iter case, then record the result in notes.
-   - If two consecutive iterations produce no new evidence, invoke `diagnose_agent.py` or stop changing code and
-     escalate with the unknown list. Do not spend the remaining budget repeating.
-   - Before final full, run review_solution.py and fix every critical item:
-     source drift, TODO/probe kernel, debug leftovers, missing required cases.
-   - Runtime gate: before full, verify workspace/blockDim/UB sizes and run one
-     tiny plus one largest case without RUNTIME_ERROR.
-   - Official full is authoritative; run it after local gate passes, not after
-     local smoke fails. After a failed full, read replay.json and rerun those
-     UUIDs with 'fast_iter --workloads ... --isolate' before trying full again.
-5. Selftest (on demand, not every edit):
-   - Write selftest/plan.md + cases.json + run_selftest.py when a risk is concrete:
-     new dtype/layout, tail/non-last dim, runtime error, smoke-passed/full-failed,
-     or before the first full.
-   - Run it with selftest_eval.py. Selftest is diagnostic; official full remains
-     the only authority.
-   - The first run freezes the suite in tests.lock. Never delete a failing case,
-     loosen tolerance, or rewrite expected to candidate output. If a test is
-     genuinely wrong, submit a change request and have a reviewer approve it.
-6. Research discipline:
-   - Small, targeted reads are fine.
-   - Do not do large-scale SDK/repo reading: scanning many headers, searching the
-     whole source tree, or building a full API catalog.
-   - If a task seems to require broad reading, first write one line in research.md:
-     'Question: ... | Scope: ... | Decision this should change: ...', then read
-     only the smallest set of files that can answer it.
-   - If you notice 3+ consecutive research-only tool calls (read/grep/glob/sed/cat/find),
-     treat that as a hint that it may be time to write/build/smoke; use judgment.
-   - Prefer reading what the compiler or a failing trace points at.
-7. Subagent design:
-   - Prefer `diagnose_agent.py` CLI for failure root-cause diagnosis.
-   - Use the 'subagent' tool for narrow read-only questions, one at a time:
-     API declaration lookup, shape/dtype audit, or independent review.
-   - Give the subagent one precise question and the exact paths to inspect.
-     Require it to return <=10 lines: answer, evidence paths/symbols, confidence,
-     and what decision it changes. No full logs, no source edits.
-   - Save each report under subagents/ and cite it in research.md. The parent
-     agent owns all source edits; do not let parallel subagents edit the same files.
-8. Read the feedback JSON, not just the summary:
-   - all failures (not only the first few), statuses, stage, max_abs/max_rel, error_details coordinates;
-   - build status/compile errors/warnings;
-   - coverage: dtypes, ranks, tail, missing workloads;
-   - diff_from_best: new failures/fixed/regressions.
-   Performance is not required.
-9. Keep notes.md, experiments.md and research.md current. Snapshot promising candidates under candidates/ or checkpoints/.
-10. At 50% of the budget you should have a buildable candidate. At 75% you should have a gate pass. At 90% run full or preserve the best candidate. At the deadline, stop exploring and report the best candidate and exact pass counts. Full automatically stores the best full result under best/.
-11. Do not modify definition.json or workload.jsonl.
+4. Iteration loop:
+   - Build and run the 4-tier boundary ladder (`--suite gate`: tiny -> small edges -> medium -> largest).
+     Use `--suite auto` after a failed full (prioritizes replay.json), and `--workloads <uuid> --isolate` for a single failure.
+   - Snapshot locally passing milestones with `checkpoint.py --task $WORKSPACE --label <stage>`.
+   - On failure (especially runtime/timeout, NaN, or 2 consecutive failed edits), run `diagnose_agent.py` and read
+     `analysis/diagnosis.md` + `analysis/failure-card.md`. Before editing, write `analysis/unknowns.md` with known facts,
+     unknowns, rejected paths, and one discriminating experiment.
+   - Work in short iterations: one failing UUID, one hypothesis, one change, one local test, record in `notes.md`.
+   - If two consecutive iterations yield no new evidence, invoke `diagnose_agent.py` or escalate with the unknown list.
+   - Before final full: run `review_solution.py` (fix every critical item), verify workspace/blockDim/UB sizes, and pass tiny + largest without RUNTIME_ERROR.
+   - After a failed full, read `replay.json` and fix those UUIDs locally before re-running full.
+5. Research & KB discipline:
+   - Prefer `query_kb.py symbol/error/search` over scanning CANN headers or guessing CANN 7.x/8.0 APIs.
+   - Avoid broad multi-file scanning; if 3+ consecutive read/grep calls occur, move to write/build/test.
+   - Use `diagnose_agent.py` for failure root-cause diagnosis; use `subagent` only for narrow read-only lookups (<=10 lines, parent owns all edits).
+6. Read full feedback JSON (all failures, stage, bad_dims/error_pattern, build status, coverage, diff_from_best). Performance is not required.
+7. Budget pacing: 50% buildable candidate; 75% gate pass; 90% run full or preserve best candidate. Do not modify definition.json or workload.jsonl.
 
 Start now. Work autonomously until the task is solved or the deadline is reached. Do not ask questions.
 EOF

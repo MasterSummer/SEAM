@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""Fast, zero-dependency local lookup CLI for the Ascend C 8.3.RC1 Knowledge Base.
+
+Not vector RAG: exact C++ symbol lookup + Ascend error-code lookup + SQLite FTS5 keyword search.
+Opens kb.sqlite read-only (safe for 8 concurrent NPU cards) and caps output length so agent
+context is never flooded.
+
+Examples:
+  python3 src/scripts/query_kb.py symbol DataCopyPadExtParams
+  python3 src/scripts/query_kb.py error 507015
+  python3 src/scripts/query_kb.py search "HF32 FP32 Matmul SetHF32"
+  python3 src/scripts/query_kb.py cards
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent.parent
+DEFAULT_DB = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "index" / "kb.sqlite"
+DEFAULT_CARDS_DIR = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "cards"
+ERROR_CODE_RE = re.compile(r"\b(507014|507015|507033|507034|500002|107020)\b")
+CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
+KIND_RANK = {"struct": 0, "class": 1, "enum": 2, "macro": 3, "func": 4}
+
+
+def _fts_query(raw: str) -> str:
+    """Turn arbitrary user text/C++ identifiers into a safe FTS5 MATCH expression."""
+    words = re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+", raw or "")
+    terms: list[str] = []
+    seen: set[str] = set()
+    for w in words:
+        if len(w) <= 1 and w.isascii():
+            continue
+        low = w.lower()
+        if low not in seen:
+            seen.add(low)
+            terms.append(f'"{w}"')
+        if w.isascii() and ("_" in w or any(c.isupper() for c in w[1:])):
+            split_camel = CAMEL_SPLIT_RE.sub(r"\1\3 \2\4", w)
+            for part in re.split(r"[_\s]+", split_camel):
+                p_low = part.lower()
+                if len(p_low) > 1 and p_low not in seen:
+                    seen.add(p_low)
+                    terms.append(f'"{p_low}"')
+        if len(terms) >= 16:
+            break
+    return " OR ".join(terms)
+
+
+def _open_ro(db_path: Path) -> sqlite3.Connection | None:
+    if not db_path.is_file():
+        return None
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _fallback_cards_search(query: str, limit: int, cards_dir: Path = DEFAULT_CARDS_DIR) -> list[dict]:
+    """Instant fallback over raw Markdown cards if kb.sqlite has not been built yet."""
+    if not cards_dir.is_dir():
+        return []
+    needles = [w.lower() for w in re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+", query) if len(w) > 1 or not w.isascii()]
+    hits: list[tuple[int, dict]] = []
+    for md in sorted(cards_dir.glob("*.md")):
+        text = md.read_text(encoding="utf-8", errors="replace")
+        sections = re.split(r"(?m)^(?=## )", text)
+        doc_title = md.stem
+        for sec in sections:
+            low = sec.lower()
+            score = sum(1 for n in needles if n in low)
+            if score > 0:
+                first_line = sec.splitlines()[0].lstrip("#").strip() if sec.splitlines() else md.stem
+                hits.append((
+                    score,
+                    {
+                        "title": doc_title,
+                        "section": first_line,
+                        "tier": "T0_card",
+                        "source_path": str(md.relative_to(REPO_ROOT)) if md.is_relative_to(REPO_ROOT) else str(md),
+                        "line_no": 1,
+                        "error_codes": ",".join(sorted(set(ERROR_CODE_RE.findall(sec)))),
+                        "body": sec.strip()[:800],
+                    },
+                ))
+    hits.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in hits[:limit]]
+
+
+def query_symbol(
+    db_path: Path,
+    name: str,
+    kind: str = "",
+    limit: int = 5,
+    max_sig_chars: int = 900,
+) -> dict:
+    conn = _open_ro(db_path)
+    if conn is None:
+        return {
+            "mode": "symbol",
+            "query": name,
+            "db_ready": False,
+            "note": "kb.sqlite not built yet; run `python3 src/scripts/build_ascendc_kb.py` on the NPU host to index CANN 8.3.RC1 headers.",
+            "results": [],
+        }
+    try:
+        cur = conn.cursor()
+        name_clean = name.strip()
+        name_low = name_clean.lower()
+        # Strip C++ namespace prefix if user passed e.g. AscendC::DataCopyPad
+        short_name = name_clean.split("::")[-1]
+        short_low = short_name.lower()
+        kind_clause = " AND kind = ?" if kind else ""
+        kind_args = (kind,) if kind else ()
+
+        rows: list[sqlite3.Row] = []
+        seen_ids: set[int] = set()
+
+        def _add(fetched: list[sqlite3.Row]) -> None:
+            for r in fetched:
+                if r["id"] not in seen_ids:
+                    seen_ids.add(r["id"])
+                    rows.append(r)
+
+        # 1. Exact case-sensitive
+        _add(cur.execute(
+            f"SELECT * FROM symbols WHERE name = ?{kind_clause} LIMIT ?",
+            (short_name, *kind_args, limit * 3),
+        ).fetchall())
+        # 2. Exact case-insensitive
+        if len(rows) < limit:
+            _add(cur.execute(
+                f"SELECT * FROM symbols WHERE name_lower = ?{kind_clause} LIMIT ?",
+                (short_low, *kind_args, limit * 3),
+            ).fetchall())
+        # 3. Prefix match
+        if len(rows) < limit:
+            _add(cur.execute(
+                f"SELECT * FROM symbols WHERE name_lower LIKE ?{kind_clause} LIMIT ?",
+                (f"{short_low}%", *kind_args, limit * 3),
+            ).fetchall())
+        # 4. Substring / FTS5 fallback
+        if len(rows) < limit:
+            fts = _fts_query(name_clean)
+            if fts:
+                try:
+                    _add(cur.execute(
+                        f"""
+                        SELECT s.* FROM symbols_fts f
+                        JOIN symbols s ON s.id = f.rowid
+                        WHERE symbols_fts MATCH ?{kind_clause}
+                        ORDER BY bm25(symbols_fts)
+                        LIMIT ?
+                        """,
+                        (fts, *kind_args, limit * 3),
+                    ).fetchall())
+                except sqlite3.OperationalError:
+                    pass
+
+        # Prioritize exact match first, then struct/class/enum over generic functions
+        rows.sort(key=lambda r: (
+            0 if r["name"] == short_name else (1 if r["name_lower"] == short_low else 2),
+            KIND_RANK.get(r["kind"], 9),
+            len(r["header_path"]),
+        ))
+        results = [
+            {
+                "name": r["name"],
+                "kind": r["kind"],
+                "header_path": r["header_path"],
+                "abs_path": r["abs_path"],
+                "line_no": r["line_no"],
+                "cann_version": r["cann_version"],
+                "signature": r["signature"][:max_sig_chars],
+            }
+            for r in rows[:limit]
+        ]
+        meta = dict(cur.execute("SELECT key, value FROM meta").fetchall())
+        return {
+            "mode": "symbol",
+            "query": name,
+            "db_ready": True,
+            "cann_version": meta.get("cann_version", ""),
+            "total_symbols": int(meta.get("symbol_count", "0") or 0),
+            "results": results,
+        }
+    finally:
+        conn.close()
+
+
+def query_error(db_path: Path, query: str, limit: int = 3, max_body_chars: int = 800) -> dict:
+    codes = sorted(set(ERROR_CODE_RE.findall(query or "")))
+    conn = _open_ro(db_path)
+    if conn is None:
+        return {
+            "mode": "error",
+            "query": query,
+            "codes": codes,
+            "db_ready": False,
+            "results": _fallback_cards_search(query, limit),
+        }
+    try:
+        cur = conn.cursor()
+        rows: list[sqlite3.Row] = []
+        seen_ids: set[int] = set()
+
+        def _add(fetched: list[sqlite3.Row]) -> None:
+            for r in fetched:
+                if r["id"] not in seen_ids:
+                    seen_ids.add(r["id"])
+                    rows.append(r)
+
+        for code in codes:
+            _add(cur.execute(
+                "SELECT * FROM docs WHERE error_codes LIKE ? ORDER BY weight DESC LIMIT ?",
+                (f"%{code}%", limit * 2),
+            ).fetchall())
+
+        if len(rows) < limit:
+            fts = _fts_query(query)
+            if fts:
+                try:
+                    _add(cur.execute(
+                        """
+                        SELECT d.* FROM docs_fts f
+                        JOIN docs d ON d.id = f.rowid
+                        WHERE docs_fts MATCH ?
+                        ORDER BY (bm25(docs_fts) / d.weight)
+                        LIMIT ?
+                        """,
+                        (fts, limit * 2),
+                    ).fetchall())
+                except sqlite3.OperationalError:
+                    pass
+
+        results = [
+            {
+                "title": r["title"],
+                "section": r["section"],
+                "tier": r["tier"],
+                "source_path": r["source_path"],
+                "line_no": r["line_no"],
+                "error_codes": r["error_codes"],
+                "body": r["body"][:max_body_chars],
+            }
+            for r in rows[:limit]
+        ]
+        return {
+            "mode": "error",
+            "query": query,
+            "codes": codes,
+            "db_ready": True,
+            "results": results,
+        }
+    finally:
+        conn.close()
+
+
+def query_search(
+    db_path: Path,
+    query: str,
+    kind: str = "all",
+    tier: str = "",
+    limit: int = 5,
+    max_body_chars: int = 750,
+) -> dict:
+    conn = _open_ro(db_path)
+    if conn is None:
+        return {
+            "mode": "search",
+            "query": query,
+            "db_ready": False,
+            "docs": _fallback_cards_search(query, limit) if kind in ("all", "docs") else [],
+            "symbols": [],
+        }
+    try:
+        cur = conn.cursor()
+        fts = _fts_query(query)
+        docs_out: list[dict] = []
+        syms_out: list[dict] = []
+
+        if fts and kind in ("all", "docs"):
+            tier_clause = " AND d.tier = ?" if tier else ""
+            tier_args = (tier,) if tier else ()
+            try:
+                rows = cur.execute(
+                    f"""
+                    SELECT d.* FROM docs_fts f
+                    JOIN docs d ON d.id = f.rowid
+                    WHERE docs_fts MATCH ?{tier_clause}
+                    ORDER BY (bm25(docs_fts) / d.weight)
+                    LIMIT ?
+                    """,
+                    (fts, *tier_args, limit),
+                ).fetchall()
+                docs_out = [
+                    {
+                        "title": r["title"],
+                        "section": r["section"],
+                        "tier": r["tier"],
+                        "source_path": r["source_path"],
+                        "line_no": r["line_no"],
+                        "error_codes": r["error_codes"],
+                        "body": r["body"][:max_body_chars],
+                    }
+                    for r in rows
+                ]
+            except sqlite3.OperationalError:
+                pass
+
+        if fts and kind in ("all", "symbols"):
+            sym_limit = limit if kind == "symbols" else min(3, limit)
+            try:
+                rows = cur.execute(
+                    """
+                    SELECT s.* FROM symbols_fts f
+                    JOIN symbols s ON s.id = f.rowid
+                    WHERE symbols_fts MATCH ?
+                    ORDER BY bm25(symbols_fts)
+                    LIMIT ?
+                    """,
+                    (fts, sym_limit),
+                ).fetchall()
+                syms_out = [
+                    {
+                        "name": r["name"],
+                        "kind": r["kind"],
+                        "header_path": r["header_path"],
+                        "line_no": r["line_no"],
+                        "cann_version": r["cann_version"],
+                        "signature": r["signature"][:max_body_chars],
+                    }
+                    for r in rows
+                ]
+            except sqlite3.OperationalError:
+                pass
+
+        return {
+            "mode": "search",
+            "query": query,
+            "db_ready": True,
+            "docs": docs_out,
+            "symbols": syms_out,
+        }
+    finally:
+        conn.close()
+
+
+def list_cards(cards_dir: Path = DEFAULT_CARDS_DIR) -> dict:
+    cards = []
+    if cards_dir.is_dir():
+        for md in sorted(cards_dir.glob("*.md")):
+            first = md.read_text(encoding="utf-8", errors="replace").splitlines()
+            title = first[0].lstrip("#").strip() if first else md.stem
+            cards.append({
+                "name": md.name,
+                "title": title,
+                "path": str(md),
+            })
+    return {"mode": "cards", "cards": cards}
+
+
+def _format_text(payload: dict) -> str:
+    mode = payload.get("mode")
+    lines: list[str] = []
+    if payload.get("note"):
+        lines.append(f"[note] {payload['note']}")
+
+    if mode == "cards":
+        for c in payload.get("cards") or []:
+            lines.append(f"- {c['name']}: {c['title']} ({c['path']})")
+        return "\n".join(lines)
+
+    if mode == "symbol":
+        results = payload.get("results") or []
+        if not results:
+            lines.append(f"No symbol match for '{payload.get('query')}'.")
+            return "\n".join(lines)
+        for idx, r in enumerate(results, 1):
+            lines.append(f"[{idx}] {r['kind']} {r['name']} ({r['header_path']}:{r['line_no']}, CANN {r['cann_version']})")
+            lines.append("```cpp")
+            lines.append(r["signature"])
+            lines.append("```")
+        return "\n".join(lines)
+
+    if mode == "error":
+        results = payload.get("results") or []
+        if not results:
+            lines.append(f"No troubleshooting card matched '{payload.get('query')}'.")
+            return "\n".join(lines)
+        for idx, r in enumerate(results, 1):
+            lines.append(f"[{idx}] {r['title']} > {r['section']} ({r['source_path']}:{r['line_no']})")
+            lines.append(r["body"])
+            lines.append("")
+        return "\n".join(lines).strip()
+
+    # mode == "search"
+    docs = payload.get("docs") or []
+    syms = payload.get("symbols") or []
+    if not docs and not syms:
+        lines.append(f"No KB matches for '{payload.get('query')}'.")
+        return "\n".join(lines)
+    if docs:
+        lines.append("## Cards & Docs")
+        for idx, r in enumerate(docs, 1):
+            lines.append(f"[{idx}] [{r['tier']}] {r['title']} > {r['section']} ({r['source_path']}:{r['line_no']})")
+            lines.append(r["body"])
+            lines.append("")
+    if syms:
+        lines.append("## CANN Header Symbols")
+        for idx, r in enumerate(syms, 1):
+            lines.append(f"[{idx}] {r['kind']} {r['name']} ({r['header_path']}:{r['line_no']})")
+            lines.append("```cpp")
+            lines.append(r["signature"])
+            lines.append("```")
+    return "\n".join(lines).strip()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", default=os.environ.get("SEAM_ASCENDC_KB", str(DEFAULT_DB)))
+    parser.add_argument("--json", action="store_true", help="emit raw JSON instead of compact text")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_sym = sub.add_parser("symbol", help="exact/prefix lookup of CANN 8.3.RC1 C++ header symbol")
+    p_sym.add_argument("name")
+    p_sym.add_argument("--kind", choices=["", "struct", "class", "func", "macro", "enum"], default="")
+    p_sym.add_argument("--limit", type=int, default=5)
+
+    p_err = sub.add_parser("error", help="lookup CANN error code or mssanitizer message")
+    p_err.add_argument("query")
+    p_err.add_argument("--limit", type=int, default=3)
+
+    p_sea = sub.add_parser("search", help="keyword search over T0/T1 cards, docs, and header symbols")
+    p_sea.add_argument("query")
+    p_sea.add_argument("--kind", choices=["all", "docs", "symbols"], default="all")
+    p_sea.add_argument("--tier", default="")
+    p_sea.add_argument("--limit", type=int, default=5)
+
+    sub.add_parser("cards", help="list all distilled T0/T1 reference cards")
+
+    args = parser.parse_args()
+    db_path = Path(args.db).expanduser().resolve()
+
+    if args.command == "cards":
+        payload = list_cards()
+    elif args.command == "symbol":
+        payload = query_symbol(db_path, args.name, kind=args.kind, limit=args.limit)
+    elif args.command == "error":
+        payload = query_error(db_path, args.query, limit=args.limit)
+    else:
+        payload = query_search(db_path, args.query, kind=args.kind, tier=args.tier, limit=args.limit)
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(_format_text(payload))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

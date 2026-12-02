@@ -414,6 +414,7 @@ def test_run_operator_agent_resume_preserves_workspace_and_writes_run_json_befor
     env["UV_CACHE_DIR"] = str(tmp_path / "uv")
     env["PIP_CACHE_DIR"] = str(tmp_path / "pip")
     env["MODELSCOPE_CACHE"] = str(tmp_path / "ms")
+    env["SEAM_ASCENDC_KB"] = str(tmp_path / "auto_kb.sqlite")
 
     proc = subprocess.run(
         [
@@ -439,6 +440,8 @@ def test_run_operator_agent_resume_preserves_workspace_and_writes_run_json_befor
     assert run_meta["triage_decision"] == triage["decision"] == "stop"
     assert triage["evidence"]["full_exit"] == 2
     assert diag["fault_stage"] == "process"
+    # Auto-built KB index must exist at SEAM_ASCENDC_KB
+    assert (tmp_path / "auto_kb.sqlite").is_file()
 
 
 def test_run_operator_agent_early_stop_on_reference_audit_all_failed(tmp_path: Path):
@@ -462,6 +465,7 @@ def test_run_operator_agent_early_stop_on_reference_audit_all_failed(tmp_path: P
     env["UV_CACHE_DIR"] = str(tmp_path / "uv")
     env["PIP_CACHE_DIR"] = str(tmp_path / "pip")
     env["MODELSCOPE_CACHE"] = str(tmp_path / "ms")
+    env["SEAM_ASCENDC_KB"] = str(tmp_path / "auto_kb_ref.sqlite")
 
     proc = subprocess.run(
         [
@@ -685,6 +689,145 @@ def test_explain_failure_promotes_ambiguous_env_to_candidate_runtime_on_probe(tm
     card_md = (task / "analysis" / "failure-card.md").read_text(encoding="utf-8")
     assert "Sanitizer Report (mssanitizer)" in card_md
     assert "op_kernel/k.cpp:88" in card_md
+
+
+def test_build_and_query_ascendc_kb_headers_cards_and_extra_docs(tmp_path: Path):
+    build_mod = _load_script("build_ascendc_kb")
+    query_mod = _load_script("query_kb")
+
+    # Create mock CANN 8.3.RC1 toolkit layout (tools/tikcpp/tikcfw + include/tiling)
+    cann_root = tmp_path / "cann"
+    hdr_dir = cann_root / "tools" / "tikcpp" / "tikcfw"
+    hdr_dir.mkdir(parents=True)
+    tiling_dir = cann_root / "include" / "tiling"
+    tiling_dir.mkdir(parents=True)
+    (cann_root / "version.cfg").write_text("CANN_VERSION=8.3.RC1\n", encoding="utf-8")
+    (tiling_dir / "platform_ascendc.h").write_text(
+        "class PlatformAscendC {\n"
+        "public:\n"
+        "    uint32_t GetCoreNumAiv() const;\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    (hdr_dir / "kernel_struct_data_copy.h").write_text(
+        "#ifndef KERNEL_STRUCT_DATA_COPY_H\n"
+        "#define KERNEL_STRUCT_DATA_COPY_H\n"
+        "// Byte-granular pad parameters in CANN 8.3.RC1\n"
+        "template <typename T>\n"
+        "struct DataCopyPadExtParams {\n"
+        "    bool isPad = false;\n"
+        "    uint8_t leftPadding = 0;\n"
+        "    uint8_t rightPadding = 0;\n"
+        "    T paddingValue = 0;\n"
+        "};\n"
+        "enum class HardEvent {\n"
+        "    MTE2_V = 0,\n"
+        "    V_MTE3 = 1,\n"
+        "};\n"
+        "#define GET_TILING_DATA(tiling_data, tiling_arg) \\\n"
+        "    InitTilingData(tiling_data, tiling_arg)\n"
+        "template <typename T>\n"
+        "__aicore__ inline void DataCopyPad(const LocalTensor<T>& dst, const GlobalTensor<T>& src, const DataCopyExtParams& copyParams, const DataCopyPadExtParams<T>& padParams) {\n"
+        "    return;\n"
+        "}\n"
+        "#endif\n",
+        encoding="utf-8",
+    )
+
+    # Create mock extra official markdown doc
+    extra_dir = tmp_path / "official_docs"
+    extra_dir.mkdir()
+    (extra_dir / "hf32_guide.md").write_text(
+        "# Official Matmul HF32 Guide\n\n"
+        "## Disabling HF32 for FP32 Matmul\n\n"
+        "Call `SetHF32(false, 0)` on Ascend 910B to avoid 10-bit mantissa truncation on large K.\n",
+        encoding="utf-8",
+    )
+
+    db_path = tmp_path / "kb.sqlite"
+    manifest = build_mod.build_kb(
+        output_db=db_path,
+        cards_dir=REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "cards",
+        cann_include=cann_root,
+        extra_docs=[extra_dir],
+        include_skills=True,
+    )
+    assert manifest["cann_version"] == "8.3.RC1"
+    assert manifest["header_files"] == 2
+    assert manifest["symbol_count"] >= 5
+    assert manifest["doc_chunk_count"] >= 10
+    assert manifest["extra_doc_files"] == 1
+    assert query_mod.query_symbol(db_path, "PlatformAscendC")["results"][0]["kind"] == "class"
+
+    # 1. Exact symbol lookup (with namespace prefix stripping)
+    sym_res = query_mod.query_symbol(db_path, "AscendC::DataCopyPadExtParams")
+    assert sym_res["db_ready"] is True
+    assert sym_res["results"][0]["name"] == "DataCopyPadExtParams"
+    assert sym_res["results"][0]["kind"] == "struct"
+    assert "rightPadding" in sym_res["results"][0]["signature"]
+    assert sym_res["results"][0]["cann_version"] == "8.3.RC1"
+
+    # Macro & enum extracted, include guard skipped
+    mac_res = query_mod.query_symbol(db_path, "GET_TILING_DATA")
+    assert mac_res["results"][0]["kind"] == "macro"
+    guard_res = query_mod.query_symbol(db_path, "KERNEL_STRUCT_DATA_COPY_H")
+    assert all(r["name"] != "KERNEL_STRUCT_DATA_COPY_H" for r in guard_res["results"])
+
+    # 2. Error code lookup
+    err_res = query_mod.query_error(db_path, "507015 UB out of bounds")
+    assert err_res["results"]
+    assert "507015" in err_res["results"][0]["error_codes"]
+
+    # 3. Keyword search hits both T0/T1 cards and extra official doc
+    sea_res = query_mod.query_search(db_path, "SetHF32 FP32 Matmul 10-bit")
+    assert sea_res["docs"]
+    assert any("SetHF32" in d["body"] for d in sea_res["docs"])
+
+    # 4. Graceful fallback when kb.sqlite does not exist yet
+    fb = query_mod.query_error(tmp_path / "missing.sqlite", "507014")
+    assert fb["db_ready"] is False
+    assert fb["results"]
+
+
+def test_explain_failure_auto_attaches_kb_hints_for_build_and_runtime(tmp_path: Path, monkeypatch):
+    build_mod = _load_script("build_ascendc_kb")
+    inc = tmp_path / "inc"
+    inc.mkdir()
+    (inc / "dc.h").write_text(
+        "struct DataCopyExtParams {\n"
+        "    uint16_t blockCount;\n"
+        "    uint32_t blockLen;\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "kb.sqlite"
+    build_mod.build_kb(output_db=db_path, cann_include=inc, include_skills=False)
+    monkeypatch.setenv("SEAM_ASCENDC_KB", str(db_path))
+
+    # E0_build auto-attaches exact struct definition for DataCopyExtParams
+    out = tmp_path / "run_kb_build"
+    ws = out / "workspace"
+    _make_sample_task(ws)
+    _load_script("make_task_card").make_card(ws, ws / "task_card")
+    assert (ws / "task_card" / "kb_hints.md").is_file()
+    (ws / "fast_bootstrap.log").write_text(
+        "/tmp/op_kernel/sample.cpp:22:9: error: 'struct DataCopyExtParams' has no member named 'blockCnt'\n",
+        encoding="utf-8",
+    )
+    (out / "run.json").write_text(json.dumps({"task": "SampleOp", "agent_exit": 0, "build_gate": 1, "full_exit": 4}))
+
+    env = os.environ.copy()
+    env["SEAM_ASCENDC_KB"] = str(db_path)
+    subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "explain_failure.py"), "--task", str(ws), "--no-notes"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    ev = json.loads((ws / "analysis" / "evidence.json").read_text(encoding="utf-8"))
+    assert ev["class"] == "E0_build"
+    assert ev["kb_hints"]["symbols"]
+    assert ev["kb_hints"]["symbols"][0]["name"] == "DataCopyExtParams"
+    assert "blockCount" in (ws / "analysis" / "failure-card.md").read_text(encoding="utf-8")
+
 
 
 
