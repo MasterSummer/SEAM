@@ -537,47 +537,81 @@ def extract_example_entry(path: Path, raw_examples_dir: Path) -> dict | None:
 
 
 def _collect_headers(cann_root: Path) -> list[tuple[Path, str]]:
-    """Collect operator-relevant CANN 8.3.RC1 headers across tools/tikcpp, ascendc/include, and include/*."""
-    candidate_roots = [
-        cann_root / "tools" / "tikcpp" / "tikcfw",
-        cann_root / "tools" / "tikcpp",
-        cann_root / "ascendc" / "include",
-        cann_root / "aarch64-linux" / "tikcpp" / "tikcfw",
-        cann_root / "x86_64-linux" / "tikcpp" / "tikcfw",
-        cann_root / "include" / "tikcpp",
-        cann_root / "include" / "register",
-        cann_root / "include" / "tiling",
-        cann_root / "include" / "aclnn",
-    ]
-    # Also support passing `<cann_root>/include` directly
-    for sub in TARGET_HEADER_SUBDIRS:
-        candidate_roots.append(cann_root / sub)
+    """Collect CANN host + Ascend C kernel headers.
+
+    Accepts either the toolkit root (``.../latest``) or an include directory
+    (``.../latest/include``).  The Ascend C kernel API lives under
+    ``aarch64-linux/tikcpp/tikcfw`` (and ``tools/tikcpp/tikcfw``), not only
+    under ``include``; scan both and follow directory symlinks.
+    """
+    candidates: list[Path] = []
+
+    def add(path: Path) -> None:
+        try:
+            if path.is_dir():
+                candidates.append(path.resolve())
+        except OSError:
+            pass
+
+    add(cann_root)
+    if cann_root.name == "include":
+        # .../latest/include -> .../latest
+        add(cann_root.parent.parent)
+        add(cann_root.parent.parent.parent)
+
+    for root in list(candidates):
+        for sub in (
+            "aarch64-linux/tikcpp/tikcfw",
+            "x86_64-linux/tikcpp/tikcfw",
+            "tools/tikcpp/tikcfw",
+            "tools/tikcpp",
+            "ascendc/include",
+            "include",
+            "include/tikcpp",
+            "include/register",
+            "include/tiling",
+            "include/aclnn",
+            "tikcpp/tikcfw",
+        ):
+            add(root / sub)
 
     existing_roots: list[Path] = []
     seen_roots: set[Path] = set()
-    for r in candidate_roots:
-        if r.is_dir():
-            rr = r.resolve()
-            if rr not in seen_roots:
-                seen_roots.add(rr)
-                existing_roots.append(rr)
+    for r in candidates:
+        rr = r.resolve()
+        if rr not in seen_roots:
+            seen_roots.add(rr)
+            existing_roots.append(rr)
 
     if not existing_roots:
         existing_roots = [cann_root.resolve()]
 
     found: list[tuple[Path, str]] = []
     seen_files: set[Path] = set()
+    seen_dirs: set[Path] = set()
     cann_resolved = cann_root.resolve()
     for root in existing_roots:
-        for ext in ("*.h", "*.hpp"):
-            for p in sorted(root.rglob(ext)):
-                if not p.is_file():
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+            real_dir = Path(os.path.realpath(dirpath))
+            if real_dir in seen_dirs:
+                dirnames[:] = []
+                continue
+            seen_dirs.add(real_dir)
+            for filename in filenames:
+                if not filename.endswith((".h", ".hpp")):
                     continue
-                rp = p.resolve()
-                if rp in seen_files:
+                p = Path(dirpath) / filename
+                try:
+                    rp = p.resolve()
+                except OSError:
+                    continue
+                if not rp.is_file() or rp in seen_files:
                     continue
                 seen_files.add(rp)
-                rel = str(rp.relative_to(cann_resolved)) if rp.is_relative_to(cann_resolved) else str(p.relative_to(root))
+                try:
+                    rel = str(rp.relative_to(cann_resolved))
+                except ValueError:
+                    rel = str(p)
                 found.append((rp, rel))
     return found
 
