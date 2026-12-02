@@ -106,7 +106,18 @@ def _deterministic_diagnosis(evidence: dict) -> dict:
         confirmed.append(f"build error at {build_err['file']}:{build_err.get('line')}: {build_err.get('message', '')[:160]}")
     rt = evidence.get("runtime_info") or {}
     if rt.get("fault_kernel"):
-        confirmed.append(f"fault_kernel={rt['fault_kernel']} (candidate={rt.get('is_candidate_kernel')}, codes={rt.get('ascend_codes')})")
+        confirmed.append(
+            f"fault_kernel={rt['fault_kernel']} (candidate={rt.get('is_candidate_kernel')}, "
+            f"codes={rt.get('ascend_codes')}, hw_units={rt.get('hw_units')})"
+        )
+    if rt.get("exception_reasons"):
+        confirmed.append(f"plog exception_reasons: {', '.join(rt['exception_reasons'])}")
+    san = evidence.get("sanitizer") or {}
+    if san.get("available") and san.get("error_count"):
+        confirmed.append(
+            f"mssanitizer ({san.get('tool')}): {san.get('error_count')} error(s), "
+            f"spaces={san.get('mem_spaces')}, locs={san.get('file_lines')}, first={san.get('first_error', '')[:120]}"
+        )
     tiny_bi = evidence.get("tiny_bisection") or {}
     if tiny_bi.get("tiny_status"):
         confirmed.append(f"tiny bisection ({tiny_bi.get('tiny_uuid')}): {tiny_bi['tiny_status']} ({tiny_bi.get('interpretation')})")
@@ -115,10 +126,12 @@ def _deterministic_diagnosis(evidence: dict) -> dict:
 
     next_exp = str(evidence.get("next_discriminating_experiment") or "")
     next_act = str(evidence.get("next_single_check") or next_exp or "inspect analysis/failure-card.md")
+    if san.get("file_lines"):
+        next_act = f"inspect mssanitizer location {san['file_lines'][0]}: {san.get('first_error', '')[:160]}"
     return {
         "fault_stage": fault_stage,
-        "root_cause": str(evidence.get("reason") or "insufficient evidence"),
-        "confirmed_evidence": confirmed[:6],
+        "root_cause": str(san.get("first_error") or evidence.get("reason") or "insufficient evidence"),
+        "confirmed_evidence": confirmed[:8],
         "known": list(evidence.get("known") or []),
         "unknown": list(evidence.get("unknown") or []),
         "rejected_hypotheses": list(evidence.get("rejected") or []),
@@ -241,8 +254,10 @@ Time budget: {timeout_s} seconds (be fast and focused!)
 Start by reading these lab-sheet artifacts:
 - {out_dir / 'failure-card.md'}
 - {out_dir / 'evidence.json'}
+- {out_dir / 'sanitizer.json'} (if exists — contains mssanitizer memcheck/synccheck findings)
 - {task / 'task_card' / 'boundary_profile.json'} (if exists)
 - {task / 'task_card' / 'reference_audit.md'} (if exists)
+- {task / 'fast_eval' / 'plog'} (isolated CANN hardware error logs, if present)
 
 Troubleshooting reference checklists (read only the relevant section if needed):
 - Runtime/timeout/deadlock: {sync_skill}
@@ -251,9 +266,12 @@ Troubleshooting reference checklists (read only the relevant section if needed):
 Rules (STRICT):
 1. NEVER modify op_host/, op_kernel/, main.py, solution.json, definition.json, or workload.jsonl.
 2. NEVER run `kernel_eval.py full`.
-3. You MAY read source/log files and run fast isolated diagnostic commands via bash:
-   - e.g. `python {HERE / 'fast_iter.py'} run --task {task} --workloads <uuid> --limit 1 --device {device} --timeout 90 --isolate`
-   - or tiny vs failing case comparison, or inspecting stderr/plog/source lines.
+3. You MAY read source/log/plog files and run fast isolated diagnostic commands via bash:
+   - isolated single-case probe (outputs stage, bad_dims, error_pattern, and dedicated plog):
+     `python {HERE / 'fast_iter.py'} run --task {task} --workloads <uuid> --limit 1 --device {device} --timeout 90 --isolate`
+   - on-demand Ascend mssanitizer (memcheck for GM/UB OOB & alignment; synccheck/racecheck for deadlocks/races):
+     `python {HERE / 'run_sanitizer.py'} --task {task} --uuid <uuid> --tool memcheck|synccheck|racecheck --device {device} --timeout 180`
+   - tiny vs failing case comparison, or inspecting stderr/plog/source lines.
 4. Separate KNOWN facts, UNKNOWN hypotheses, and REJECTED hypotheses. Do not guess without evidence.
 5. Write valid JSON to `{diag_json}` matching this exact schema:
 {{
@@ -315,6 +333,7 @@ def main() -> int:
     parser.add_argument("--uuid", default="")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--probe", action="store_true", help="run isolated probe + tiny bisection in explain_failure")
+    parser.add_argument("--no-sanitize", action="store_true", help="disable conditional mssanitizer on E1_runtime failures")
     parser.add_argument("--no-notes", action="store_true", help="do not append failure-card to notes.md")
     parser.add_argument("--no-dsh", action="store_true", help="skip autonomous dsh session and use deterministic report")
     parser.add_argument("--timeout", type=int, default=240)
@@ -340,6 +359,8 @@ def main() -> int:
         explain_cmd += ["--uuid", args.uuid]
     if args.probe:
         explain_cmd.append("--probe")
+        if not args.no_sanitize:
+            explain_cmd.append("--sanitize")
     if args.no_notes:
         explain_cmd.append("--no-notes")
     subprocess.run(explain_cmd, cwd=str(task), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

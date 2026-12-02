@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -111,8 +112,15 @@ def copy_source(task: Path, staged: Path) -> None:
 def sync_eval_dir(task: Path, staged: Path, selected: list[dict], device: int) -> Path:
     fast = task / "fast_eval"
     if fast.exists():
-        shutil.rmtree(fast)
-    fast.mkdir(parents=True)
+        # Preserve fast_eval/plog/ across runs so earlier isolated UUID plogs (e.g. before tiny bisection) are not wiped.
+        for child in list(fast.iterdir()):
+            if child.name == "plog":
+                continue
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+    fast.mkdir(parents=True, exist_ok=True)
     for name in ("eval.py", "solution.json", "definition.json", "kernel.so"):
         src = staged / name
         if not src.is_file():
@@ -314,6 +322,116 @@ def _parse_probe_output(stdout_text: str, is_fast_build: bool) -> tuple[list[dic
     return traces, records
 
 
+def _safe_dirname(raw: str) -> str:
+    cleaned = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in (raw or "unknown"))
+    return cleaned[:80] or "unknown"
+
+
+def _run_with_pg_timeout(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    timeout: int,
+) -> tuple[int, str, str, bool]:
+    """Run subprocess in its own process group so timeouts kill all child NPU processes cleanly."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out or "", err or "", False
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            out, err = proc.communicate(timeout=10)
+        except Exception:  # noqa: BLE001
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                out, err = proc.communicate(timeout=5)
+            except Exception:  # noqa: BLE001
+                out, err = "", ""
+        return 124, out or "", err or "", True
+
+
+def _run_isolated_one(
+    fast: Path,
+    item: dict,
+    device: int,
+    base_env: dict[str, str],
+    per_case_timeout: int,
+) -> tuple[list[dict], list[dict], str, str, int, Path]:
+    uid = str(item.get("uuid") or "unknown")
+    plog_dir = fast / "plog" / _safe_dirname(uid)
+    if plog_dir.exists():
+        shutil.rmtree(plog_dir)
+    plog_dir.mkdir(parents=True, exist_ok=True)
+    case_env = dict(base_env)
+    case_env["ASCEND_LAUNCH_BLOCKING"] = "1"
+    case_env["ASCEND_PROCESS_LOG_PATH"] = str(plog_dir)
+    case_env["ASCEND_GLOBAL_LOG_LEVEL"] = "3"
+    case_env["ASCEND_SLOG_PRINT_TO_STDOUT"] = "0"
+    (fast / "workload.jsonl").write_text(json.dumps(item, ensure_ascii=False) + "\n", encoding="utf-8")
+    rc, out_s, err_s, timed_out = _run_with_pg_timeout(
+        [PYTHON, str(PROBE), str(fast), str(device)],
+        cwd=fast,
+        env=case_env,
+        timeout=per_case_timeout,
+    )
+    if timed_out:
+        msg = f"isolated probe timed out after {per_case_timeout}s"
+        t_one = [{
+            "workload": {"uuid": uid},
+            "evaluation": {
+                "status": "TIMEOUT",
+                "stage": "candidate",
+                "correctness": {},
+                "plog_dir": str(plog_dir),
+                "log": msg,
+            },
+        }]
+        r_one = [{
+            "workload": uid,
+            "status": "TIMEOUT",
+            "stage": "candidate",
+            "plog_dir": str(plog_dir),
+            "error": msg,
+        }]
+        return t_one, r_one, out_s, err_s, 124, plog_dir
+
+    t_one, r_one = _parse_probe_output(out_s, True)
+    if not t_one:
+        err_msg = (err_s or out_s or f"probe exited {rc}")[-500:]
+        t_one = [{
+            "workload": {"uuid": uid},
+            "evaluation": {
+                "status": "RUNTIME_ERROR",
+                "stage": "candidate",
+                "correctness": {},
+                "log": err_msg,
+            },
+        }]
+        r_one = [{
+            "workload": uid,
+            "status": "RUNTIME_ERROR",
+            "stage": "candidate",
+            "error": err_msg,
+        }]
+    for rec in r_one:
+        rec["plog_dir"] = str(plog_dir)
+    for tr in t_one:
+        (tr.setdefault("evaluation", {}))["plog_dir"] = str(plog_dir)
+    return t_one, r_one, out_s, err_s, rc, plog_dir
+
+
 def run(
     task: Path,
     staged: Path,
@@ -323,6 +441,7 @@ def run(
     timeout: int,
     suite: str = "first",
     isolate: bool = False,
+    auto_isolate: bool = True,
 ) -> dict:
     all_workloads = [
         json.loads(line) for line in (task / "workload.jsonl").read_text(encoding="utf-8").splitlines()
@@ -332,6 +451,8 @@ def run(
     if not selected:
         raise SystemExit("no workloads selected")
     fast = sync_eval_dir(task, staged, selected, device)
+    plog_root = fast / "plog"
+    plog_root.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["ASCEND_RT_VISIBLE_DEVICES"] = str(device)
     env["PYTHONUNBUFFERED"] = "1"
@@ -343,93 +464,88 @@ def run(
     traces: list[dict] = []
     records: list[dict] = []
     exit_code = 0
+    isolated_repro: dict | None = None
 
     if isolate and is_fast_build:
-        env["ASCEND_LAUNCH_BLOCKING"] = "1"
         per_case_timeout = max(30, int(timeout))
         for item in selected:
-            uid = str(item.get("uuid") or "unknown")
-            (fast / "workload.jsonl").write_text(json.dumps(item, ensure_ascii=False) + "\n", encoding="utf-8")
-            try:
-                proc = subprocess.run(
-                    [PYTHON, str(PROBE), str(fast), str(device)],
-                    cwd=fast,
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=per_case_timeout,
-                )
-                stdout_chunks.append(proc.stdout)
-                stderr_chunks.append(proc.stderr)
-                if proc.returncode != 0:
-                    exit_code = proc.returncode
-                t_one, r_one = _parse_probe_output(proc.stdout, True)
-                if not t_one:
-                    t_one = [{
-                        "workload": {"uuid": uid},
-                        "evaluation": {
-                            "status": "RUNTIME_ERROR",
-                            "stage": "candidate",
-                            "correctness": {},
-                            "log": (proc.stderr or proc.stdout or f"probe exited {proc.returncode}")[-500:],
-                        },
-                    }]
-                    r_one = [{"workload": uid, "status": "RUNTIME_ERROR", "stage": "candidate",
-                              "error": (proc.stderr or proc.stdout or f"probe exited {proc.returncode}")[-500:]}]
-                traces.extend(t_one)
-                records.extend(r_one)
-            except subprocess.TimeoutExpired as exc:
-                exit_code = 124
-                out_s = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-                err_s = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
-                stdout_chunks.append(out_s)
-                stderr_chunks.append(err_s)
-                traces.append({
-                    "workload": {"uuid": uid},
-                    "evaluation": {
-                        "status": "TIMEOUT",
-                        "stage": "candidate",
-                        "correctness": {},
-                        "log": f"isolated probe timed out after {per_case_timeout}s",
-                    },
-                })
-                records.append({
-                    "workload": uid,
-                    "status": "TIMEOUT",
-                    "stage": "candidate",
-                    "error": f"isolated probe timed out after {per_case_timeout}s",
-                })
+            t_one, r_one, out_s, err_s, rc_one, _ = _run_isolated_one(fast, item, device, env, per_case_timeout)
+            stdout_chunks.append(out_s)
+            stderr_chunks.append(err_s)
+            if rc_one != 0:
+                exit_code = rc_one
+            traces.extend(t_one)
+            records.extend(r_one)
         # restore full selected workload.jsonl for inspection
         with (fast / "workload.jsonl").open("w", encoding="utf-8") as stream:
             for item in selected:
                 stream.write(json.dumps(item, ensure_ascii=False) + "\n")
     else:
+        batch_plog = plog_root / "batch"
+        if batch_plog.exists():
+            shutil.rmtree(batch_plog)
+        batch_plog.mkdir(parents=True, exist_ok=True)
+        batch_env = dict(env)
+        batch_env["ASCEND_PROCESS_LOG_PATH"] = str(batch_plog)
+        batch_env["ASCEND_GLOBAL_LOG_LEVEL"] = "3"
+        batch_env["ASCEND_SLOG_PRINT_TO_STDOUT"] = "0"
         if is_fast_build:
             command = [PYTHON, str(PROBE), str(fast), str(device)]
         else:
             command = [PYTHON, "eval.py"]
-        try:
-            proc = subprocess.run(
-                command,
-                cwd=fast,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout,
-            )
-            stdout_chunks.append(proc.stdout)
-            stderr_chunks.append(proc.stderr)
-            exit_code = proc.returncode
-            traces, records = _parse_probe_output(proc.stdout, is_fast_build)
-        except subprocess.TimeoutExpired as exc:
-            exit_code = 124
-            out_s = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-            err_s = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
-            stdout_chunks.append(out_s)
-            stderr_chunks.append(err_s)
-            traces, records = _parse_probe_output(out_s, is_fast_build)
+        exit_code, out_s, err_s, _ = _run_with_pg_timeout(command, cwd=fast, env=batch_env, timeout=timeout)
+        stdout_chunks.append(out_s)
+        stderr_chunks.append(err_s)
+        traces, records = _parse_probe_output(out_s, is_fast_build)
+
+        # Auto-isolate escalation: if batch mode hit RUNTIME_ERROR / TIMEOUT / mid-run crash,
+        # automatically replay ONLY the first culprit UUID in isolated blocking mode with its own plog!
+        if auto_isolate and is_fast_build:
+            tested_now = {str((t.get("workload") or {}).get("uuid")) for t in traces if t.get("workload")}
+            missing_now = [item for item in selected if str(item.get("uuid")) not in tested_now]
+            culprit_item = None
+            for t in traces:
+                st = str((t.get("evaluation") or {}).get("status") or "")
+                if st in {"RUNTIME_ERROR", "TIMEOUT", "LAUNCH_ERROR"}:
+                    uid = str((t.get("workload") or {}).get("uuid") or "")
+                    culprit_item = next((w for w in selected if str(w.get("uuid")) == uid), None)
+                    if culprit_item is not None:
+                        break
+            if culprit_item is None and missing_now:
+                culprit_item = missing_now[0]
+            if culprit_item is not None:
+                iso_timeout = max(30, min(int(timeout), 120))
+                t_iso, r_iso, out_iso, err_iso, rc_iso, iso_plog = _run_isolated_one(
+                    fast, culprit_item, device, env, iso_timeout
+                )
+                stdout_chunks.append("\n--- [auto-isolate repro] ---\n" + out_iso)
+                stderr_chunks.append("\n--- [auto-isolate repro] ---\n" + err_iso)
+                # Restore full selected workload.jsonl after single-case repro
+                with (fast / "workload.jsonl").open("w", encoding="utf-8") as stream:
+                    for item in selected:
+                        stream.write(json.dumps(item, ensure_ascii=False) + "\n")
+                iso_rec = r_iso[0] if r_iso else {}
+                isolated_repro = {
+                    "uuid": str(culprit_item.get("uuid")),
+                    "status": iso_rec.get("status"),
+                    "stage": iso_rec.get("stage"),
+                    "exit_code": rc_iso,
+                    "plog_dir": str(iso_plog),
+                    "error": iso_rec.get("error") or iso_rec.get("candidate_error") or "",
+                }
+                # Backfill isolated trace if culprit crashed before printing in batch mode
+                if str(culprit_item.get("uuid")) not in tested_now and t_iso:
+                    traces.extend(t_iso)
+                    records.extend(r_iso)
+                elif t_iso:
+                    # Enrich existing trace with clean isolated stage & plog_dir
+                    for tr in traces:
+                        if str((tr.get("workload") or {}).get("uuid")) == str(culprit_item.get("uuid")):
+                            ev_d = tr.setdefault("evaluation", {})
+                            if iso_rec.get("stage"):
+                                ev_d["stage"] = iso_rec["stage"]
+                            ev_d["plog_dir"] = str(iso_plog)
+                            break
 
     (fast / "stdout.log").write_text("\n".join(stdout_chunks), encoding="utf-8")
     (fast / "stderr.log").write_text("\n".join(stderr_chunks), encoding="utf-8")
@@ -452,6 +568,7 @@ def run(
                 "workload": (trace.get("workload") or {}).get("uuid"),
                 "status": status,
                 "stage": evaluation.get("stage"),
+                "plog_dir": evaluation.get("plog_dir"),
                 "max_abs": correctness.get("max_absolute_error"),
                 "max_rel": correctness.get("max_relative_error"),
                 "has_nan": correctness.get("has_nan"),
@@ -476,6 +593,8 @@ def run(
         "max_rel": max_rel if max_rel else None,
         "failures": failures,
         "records": records,
+        "isolated_repro": isolated_repro,
+        "plog_dir": str(plog_root),
         "stdout": str(fast / "stdout.log"),
         "stderr": str(fast / "stderr.log"),
         "exit_code": exit_code,
@@ -497,6 +616,7 @@ def main() -> int:
         cmd.add_argument("--feedback", default="")
         cmd.add_argument("--suite", choices=["auto", "gate", "first", "matrix", "edge", "all"], default="first")
         cmd.add_argument("--isolate", action="store_true", help="run each workload in an isolated blocking subprocess")
+        cmd.add_argument("--no-auto-isolate", action="store_true", help="disable automatic single-case isolated repro on runtime/timeout failures")
     args = parser.parse_args()
     task = Path(args.task).expanduser().resolve()
     if args.command == "bootstrap":
@@ -507,7 +627,10 @@ def main() -> int:
         build_res = build(task, staged, args.jobs)
         print(json.dumps(build_res, ensure_ascii=False))
         return 0 if build_res["status"] == "success" else 1
-    result = run(task, staged, args.limit, args.workloads, args.device, args.timeout, args.suite, isolate=args.isolate)
+    result = run(
+        task, staged, args.limit, args.workloads, args.device, args.timeout, args.suite,
+        isolate=args.isolate, auto_isolate=not args.no_auto_isolate,
+    )
     (task / "fast_eval" / "result.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -530,7 +653,13 @@ def main() -> int:
                 "missing_uuids": result.get("missing_uuids", []),
             },
             "failures": result["failures"],
-            "artifacts": {"stdout": result["stdout"], "stderr": result["stderr"], "result": str(task / "fast_eval" / "result.json")},
+            "isolated_repro": result.get("isolated_repro"),
+            "artifacts": {
+                "stdout": result["stdout"],
+                "stderr": result["stderr"],
+                "plog_dir": result["plog_dir"],
+                "result": str(task / "fast_eval" / "result.json"),
+            },
             "attribution": "local",
             "failure_category": "local_smoke",
         }

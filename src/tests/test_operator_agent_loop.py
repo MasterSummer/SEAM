@@ -481,3 +481,210 @@ def test_run_operator_agent_early_stop_on_reference_audit_all_failed(tmp_path: P
     assert run_meta["triage_decision"] == "stop"
     assert run_meta["agent_attempts"] == 0
 
+
+def test_fast_probe_summarize_tensor_error_bad_dims_and_pattern():
+    torch = pytest.importorskip("torch")
+    fp = _load_script("fast_probe")
+
+    # Case 1: tail-only zeroed columns [16..19] across all 4 rows
+    ref = torch.ones((4, 20), dtype=torch.float32) * 2.0
+    cand = ref.clone()
+    cand[:, 16:] = 0.0
+    details = fp.summarize_tensor_error([cand], [ref], atol=1e-4, rtol=1e-4)
+    assert len(details) == 1
+    d0 = details[0]
+    assert d0["mismatch_count"] == 16
+    assert d0["error_pattern"]["cand_all_zero_at_bad"] is True
+    assert d0["error_pattern"]["p50_abs"] == 0.0
+    bad_dims = {b["dim"]: b for b in d0["bad_dims"]}
+    assert bad_dims[0]["all_bad"] is True
+    assert bad_dims[1]["tail_only"] is True
+    assert bad_dims[1]["min_idx"] == 16 and bad_dims[1]["max_idx"] == 19
+
+    # Case 2: single row (row 2) all NaN
+    cand2 = ref.clone()
+    cand2[2, :] = float("nan")
+    details2 = fp.summarize_tensor_error([cand2], [ref], atol=1e-4, rtol=1e-4)
+    d2 = details2[0]
+    assert d2["error_pattern"]["cand_all_nan_at_bad"] is True
+    bad_dims2 = {b["dim"]: b for b in d2["bad_dims"]}
+    assert bad_dims2[0]["bad_count"] == 1
+    assert bad_dims2[0]["sample_indices"] == [2]
+
+
+def test_fast_iter_auto_isolate_and_plog_env(tmp_path: Path, monkeypatch):
+    task = tmp_path / "SampleOp"
+    _make_sample_task(task)
+    (task / "solution.json").write_text(json.dumps({"sources": []}), encoding="utf-8")
+    staged = task / "fast_build"
+    (staged / "sources").mkdir(parents=True)
+    (staged / "kernel.so").write_bytes(b"FAKE")
+
+    # Pre-create an earlier plog dir for another UUID and ensure sync_eval_dir preserves it
+    prev_plog = task / "fast_eval" / "plog" / "u-prev"
+    prev_plog.mkdir(parents=True)
+    (prev_plog / "plog-old.log").write_text("keep me\n", encoding="utf-8")
+
+    fi = _load_script("fast_iter")
+    calls = []
+
+    def fake_pg_run(cmd, cwd=None, env=None, timeout=60):
+        calls.append({"cmd": cmd, "env": dict(env or {})})
+        if len(calls) == 1:
+            # Batch run: u-tiny passes, u-empty hits RUNTIME_ERROR
+            out = "\n".join([
+                json.dumps({"workload": "u-tiny", "status": "PASSED", "stage": "candidate"}),
+                json.dumps({"workload": "u-empty", "status": "RUNTIME_ERROR", "stage": "candidate", "error": "507015"}),
+            ]) + "\n"
+            return 0, out, "stderr batch", False
+        # Auto-isolate single-case repro for u-empty
+        out = json.dumps({"workload": "u-empty", "status": "RUNTIME_ERROR", "stage": "candidate", "error": "507015 isolated"}) + "\n"
+        return 0, out, "stderr isolated", False
+
+    monkeypatch.setattr(fi, "_run_with_pg_timeout", fake_pg_run)
+    res = fi.run(task, staged, limit=2, workloads="", device=3, timeout=60, suite="first", isolate=False, auto_isolate=True)
+    assert len(calls) == 2
+    # Earlier UUID's plog must survive sync_eval_dir!
+    assert (prev_plog / "plog-old.log").is_file()
+    # Batch call must set isolated batch plog path & level 3
+    assert calls[0]["env"]["ASCEND_GLOBAL_LOG_LEVEL"] == "3"
+    assert calls[0]["env"]["ASCEND_PROCESS_LOG_PATH"].endswith("/plog/batch")
+    # Auto-isolate call must set blocking mode & dedicated UUID plog path
+    assert calls[1]["env"]["ASCEND_LAUNCH_BLOCKING"] == "1"
+    assert calls[1]["env"]["ASCEND_PROCESS_LOG_PATH"].endswith("/plog/u-empty")
+    assert res["isolated_repro"]["uuid"] == "u-empty"
+    assert res["isolated_repro"]["plog_dir"].endswith("/plog/u-empty")
+
+    # Numerical-only failure must NOT trigger auto-isolate
+    calls.clear()
+
+    def fake_num_run(cmd, cwd=None, env=None, timeout=60):
+        calls.append({"cmd": cmd, "env": dict(env or {})})
+        out = json.dumps({"workload": "u-tiny", "status": "INCORRECT_NUMERICAL", "stage": "candidate", "max_abs": 0.1}) + "\n"
+        return 0, out, "", False
+
+    monkeypatch.setattr(fi, "_run_with_pg_timeout", fake_num_run)
+    res_num = fi.run(task, staged, limit=1, workloads="u-tiny", device=3, timeout=60, suite="first", isolate=False, auto_isolate=True)
+    assert len(calls) == 1
+    assert res_num["isolated_repro"] is None
+
+
+def test_run_sanitizer_parser_and_graceful_unavailable(tmp_path: Path, monkeypatch):
+    rs = _load_script("run_sanitizer")
+    sample_output = (
+        "====== ERROR: illegal write of size 16 bytes in UB at 0x100040\n"
+        "======     at op_kernel/sample.cpp:142 in sample_kernel\n"
+        "======     out of bounds of UB buffer size 16384\n"
+        "====== ERROR: unaligned GM access in DataCopy\n"
+        "======     at op_kernel/sample.cpp:155\n"
+        "====== ERROR SUMMARY: 2 errors\n"
+    )
+    parsed = rs.parse_sanitizer_output(sample_output, "memcheck")
+    assert parsed["error_count"] == 2
+    assert "op_kernel/sample.cpp:142" in parsed["file_lines"]
+    assert "UB" in parsed["mem_spaces"]
+    assert "illegal write" in parsed["first_error"].lower()
+
+    # Graceful unavailable behavior when mssanitizer binary is not present
+    monkeypatch.setattr(rs, "find_mssanitizer", lambda: (None, None))
+    task = tmp_path / "SampleOp"
+    _make_sample_task(task)
+    res = rs.run_sanitizer(task, "u-tiny", tool="memcheck", device=0)
+    assert res["available"] is False
+    assert res["status"] == "unavailable"
+
+
+def test_explain_failure_plog_parsing_and_sanitizer_tool_selection(tmp_path: Path):
+    out = tmp_path / "run_plog"
+    task = out / "workspace"
+    _make_sample_task(task)
+    _load_script("make_task_card").make_card(task, task / "task_card")
+    (out / "run.json").write_text(json.dumps({"task": "SampleOp", "agent_exit": 0, "build_gate": 0, "full_exit": 1}))
+
+    # Create isolated plog for u-large with MTE2 UB out of bounds + 507015
+    plog_dir = task / "fast_eval" / "plog" / "u-large"
+    plog_dir.mkdir(parents=True)
+    (plog_dir / "plog-999.log").write_text(
+        "[ERROR] RUNTIME(999): fault kernel_name=sample_op_0_mix_aiv MTE2 UB out of bounds error code 507015\n",
+        encoding="utf-8",
+    )
+    (task / "final-feedback.jsonl").write_text(
+        json.dumps({
+            "kind": "full",
+            "status": "completed",
+            "summary": "full 5/6 passed (complete)",
+            "attribution": "environment",
+            "metrics": {"operator_passed": False, "statuses": {"PASSED": 5, "RUNTIME_ERROR": 1}},
+            "failures": [{"workload": "u-large", "status": "RUNTIME_ERROR", "message": "507015 aicore exception"}],
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    ef = _load_script("explain_failure")
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "explain_failure.py"), "--task", str(task), "--no-notes"],
+        capture_output=True, text=True, check=True,
+    )
+    ev = json.loads((task / "analysis" / "evidence.json").read_text(encoding="utf-8"))
+    # Candidate fault kernel from plog MUST override 'environment' -> E1_runtime!
+    assert ev["class"] == "E1_runtime"
+    rt = ev["runtime_info"]
+    assert rt["fault_kernel"] == "sample_op_0_mix_aiv"
+    assert "MTE2" in rt["hw_units"]
+    assert "UB out of bounds" in rt["exception_reasons"]
+    assert "507015" in rt["ascend_code_meanings"]
+    assert ef.choose_sanitizer_tool(rt, {"status": "RUNTIME_ERROR"}) == "memcheck"
+    assert ef.choose_sanitizer_tool({"ascend_codes": ["507014"], "exception_reasons": []}, {"status": "TIMEOUT"}) == "synccheck"
+
+
+def test_explain_failure_promotes_ambiguous_env_to_candidate_runtime_on_probe(tmp_path: Path, monkeypatch):
+    """When full attributed generic 507014 to 'environment', isolated --probe failing in candidate
+    stage MUST promote class to E1_runtime so tiny bisection & mssanitizer run."""
+    out = tmp_path / "run_promo"
+    task = out / "workspace"
+    _make_sample_task(task)
+    _load_script("make_task_card").make_card(task, task / "task_card")
+    (out / "run.json").write_text(json.dumps({"task": "SampleOp", "agent_exit": 0, "build_gate": 0, "full_exit": 1}))
+    (task / "final-feedback.jsonl").write_text(
+        json.dumps({
+            "kind": "full",
+            "status": "completed",
+            "summary": "full 5/6 passed (complete)",
+            "attribution": "environment",
+            "metrics": {"operator_passed": False, "statuses": {"PASSED": 5, "TIMEOUT": 1}},
+            "failures": [{"workload": "u-large", "status": "TIMEOUT", "message": "507014 aicore timeout"}],
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    ef = _load_script("explain_failure")
+    probed_uuids = []
+    sanitized = []
+
+    def fake_probe(t, uid, dev, timeout=120):
+        probed_uuids.append(uid)
+        if uid == "u-large":
+            return {"uuid": uid, "status": "TIMEOUT", "stage": "candidate", "candidate_error": "507014"}
+        return {"uuid": uid, "status": "PASSED", "stage": "candidate"}
+
+    def fake_san(task, uuid, tool, device, out_dir, timeout=180):
+        sanitized.append((uuid, tool))
+        return {"available": True, "status": "errors_found", "tool": tool, "uuid": uuid, "error_count": 1,
+                "first_error": "unmatched WaitFlag", "file_lines": ["op_kernel/k.cpp:88"], "mem_spaces": [], "summary_lines": []}
+
+    monkeypatch.setattr(ef, "probe_one", fake_probe)
+    monkeypatch.setattr(ef, "run_conditional_sanitizer", fake_san)
+    monkeypatch.setattr(sys, "argv", ["explain_failure.py", "--task", str(task), "--probe", "--sanitize", "--no-notes"])
+    assert ef.main() == 0
+
+    ev = json.loads((task / "analysis" / "evidence.json").read_text(encoding="utf-8"))
+    assert ev["class"] == "E1_runtime"
+    assert probed_uuids == ["u-large", "u-tiny"]
+    assert ev["tiny_bisection"]["interpretation"] == "tiny_passed_so_large_shape_or_branch_issue"
+    assert sanitized == [("u-large", "synccheck")]
+    card_md = (task / "analysis" / "failure-card.md").read_text(encoding="utf-8")
+    assert "Sanitizer Report (mssanitizer)" in card_md
+    assert "op_kernel/k.cpp:88" in card_md
+
+
+

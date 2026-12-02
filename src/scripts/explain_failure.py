@@ -14,6 +14,25 @@ from pathlib import Path
 ERROR_RE = re.compile(r"(?P<file>[^\s:]+\.(?:cpp|cc|cxx|h|hpp)):(?P<line>\d+)(?::(?P<col>\d+))?:\s*(?P<msg>.+)")
 FAULT_KERNEL_RE = re.compile(r"(?:fault\s+)?kernel_name\s*=\s*([A-Za-z0-9_.-]+)", re.IGNORECASE)
 ASCEND_ERR_RE = re.compile(r"\b(507014|507015|507033|507034|500002|107020)\b")
+HW_UNIT_RE = re.compile(r"\b(MTE2|MTE3|MTE1|VEC|VECTOR|CUBE|FIXP|SCALAR|AICPU)\b", re.IGNORECASE)
+ASCEND_CODE_MEANINGS = {
+    "507014": "AICore execution timeout (deadlock/sync mismatch or huge slow kernel)",
+    "507015": "AICore exception (GM/UB out-of-bounds, alignment, or illegal instruction)",
+    "507033": "Vector core exception (UB/GM out-of-bounds or invalid vector instruction)",
+    "507034": "Vector core execution timeout",
+    "500002": "ACL/CANN internal execution error",
+    "107020": "Runtime stream synchronization timeout/error",
+}
+EXCEPTION_REASON_PATTERNS = (
+    (re.compile(r"ub\s+out\s+of\s+bounds|ub\s+address\s+out\s+of\s+range", re.IGNORECASE), "UB out of bounds"),
+    (re.compile(r"gm\s+address|out\s+of\s+bounds|address\s+invalid|illegal\s+address", re.IGNORECASE), "GM/address out of bounds"),
+    (re.compile(r"illegal\s+instruction|invalid\s+instruction", re.IGNORECASE), "illegal instruction"),
+    (re.compile(r"unaligned|alignment\s+error|not\s+32\s*b", re.IGNORECASE), "32B alignment error"),
+    (re.compile(r"vector\s+core\s+execution\s+timed\s+out", re.IGNORECASE), "vector core execution timeout"),
+    (re.compile(r"aicore\s+timeout|aicore\s+execution\s+timed\s+out", re.IGNORECASE), "AICore execution timeout"),
+    (re.compile(r"aicore\s+exception", re.IGNORECASE), "AICore hardware exception"),
+    (re.compile(r"rtstreamsynchronizewithtimeout", re.IGNORECASE), "stream synchronize timeout"),
+)
 DEFAULT_VENV_PYTHON = "/home/yiding/npu-kernelbench/.venv/bin/python"
 
 
@@ -150,12 +169,46 @@ def parse_build_error(task: Path) -> dict:
     return {}
 
 
+def _collect_plog_files(task: Path, failure: dict) -> list[Path]:
+    """Collect isolated CANN plog files for the failing UUID (or batch fallback)."""
+    plog_files: list[Path] = []
+    seen: set[Path] = set()
+    search_dirs: list[Path] = []
+    if failure.get("plog_dir"):
+        search_dirs.append(Path(str(failure["plog_dir"])))
+    uid = str(failure.get("workload") or "")
+    if uid:
+        safe_uid = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in uid)[:80]
+        search_dirs.append(task / "fast_eval" / "plog" / safe_uid)
+    search_dirs.append(task / "fast_eval" / "plog" / "batch")
+    search_dirs.append(task / "fast_eval" / "plog")
+
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        found = sorted(
+            (p for p in d.rglob("*.log") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for p in found[:4]:
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                plog_files.append(rp)
+                if len(plog_files) >= 4:
+                    return plog_files
+    return plog_files
+
+
 def parse_runtime_error(task: Path, failure: dict) -> dict:
-    """Extract Ascend error codes, fault kernel name, and failing stage from logs."""
+    """Extract Ascend error codes, hardware unit, exception reason, fault kernel, and stage from logs & plogs."""
     candidates = [
         task / "fast_eval" / "stderr.log",
         task / "fast_eval" / "stdout.log",
     ]
+    plog_files = _collect_plog_files(task, failure)
+    candidates.extend(plog_files)
     candidates += sorted(task.glob("evaluations/*/stderr.log"), reverse=True)[:2]
     candidates += sorted(task.glob("evaluations/*/stdout.log"), reverse=True)[:2]
 
@@ -164,13 +217,17 @@ def parse_runtime_error(task: Path, failure: dict) -> dict:
         "fault_kernel": failure.get("fault_kernel") or "",
         "is_candidate_kernel": False,
         "ascend_codes": [],
+        "ascend_code_meanings": {},
+        "hw_units": [],
+        "exception_reasons": [],
+        "plog_files": [str(p) for p in plog_files],
         "matched_lines": [],
     }
     blob_parts = [str(failure.get("message") or ""), str(failure.get("log") or "")]
     for path in candidates:
         if path.is_file():
             text = path.read_text(encoding="utf-8", errors="replace")
-            blob_parts.append(text[-12000:])
+            blob_parts.append(text[-16000:])
     combined = "\n".join(blob_parts)
 
     if not info["fault_kernel"]:
@@ -183,6 +240,11 @@ def parse_runtime_error(task: Path, failure: dict) -> dict:
 
     codes = sorted(set(ASCEND_ERR_RE.findall(combined)))
     info["ascend_codes"] = codes
+    info["ascend_code_meanings"] = {c: ASCEND_CODE_MEANINGS.get(c, "") for c in codes if c in ASCEND_CODE_MEANINGS}
+
+    for pat, label in EXCEPTION_REASON_PATTERNS:
+        if pat.search(combined) and label not in info["exception_reasons"]:
+            info["exception_reasons"].append(label)
 
     if not info["stage"]:
         low = combined.lower()
@@ -193,15 +255,65 @@ def parse_runtime_error(task: Path, failure: dict) -> dict:
         elif any(k in low for k in ("reference run() failed", "aclnnsub", "aclnnreplicationpad", "build_baseline")):
             info["stage"] = "reference"
 
+    hw_units: list[str] = []
     for line in combined.splitlines():
         low = line.lower()
-        if any(k in low for k in ("fault kernel", "kernel_name=", "507014", "507015", "507033", "507034", "aicore exception", "out of bounds")):
+        if any(k in low for k in (
+            "[error]", "fault kernel", "kernel_name=", "507014", "507015", "507033", "507034",
+            "aicore exception", "out of bounds", "illegal instruction", "unaligned",
+        )):
+            for m_u in HW_UNIT_RE.finditer(line):
+                unit = m_u.group(1).upper()
+                if unit == "VECTOR":
+                    unit = "VEC"
+                if unit not in hw_units:
+                    hw_units.append(unit)
             trimmed = line.strip()[:260]
             if trimmed and trimmed not in info["matched_lines"]:
                 info["matched_lines"].append(trimmed)
-                if len(info["matched_lines"]) >= 6:
+                if len(info["matched_lines"]) >= 8:
                     break
+    info["hw_units"] = hw_units[:6]
     return info
+
+
+def choose_sanitizer_tool(runtime_info: dict, failure: dict) -> str:
+    codes = set(runtime_info.get("ascend_codes") or [])
+    reasons = " ".join(runtime_info.get("exception_reasons") or []).lower()
+    msg = (str(failure.get("message") or "") + " " + str(failure.get("log") or "")).lower()
+    if codes & {"507015", "507033"} or any(k in (reasons + " " + msg) for k in ("out of bounds", "address", "alignment", "illegal")):
+        return "memcheck"
+    if codes & {"507014", "507034"} or "timeout" in (reasons + " " + msg) or str(failure.get("status")) == "TIMEOUT":
+        return "synccheck"
+    return "memcheck"
+
+
+def run_conditional_sanitizer(
+    task: Path,
+    uuid: str,
+    tool: str,
+    device: int,
+    out_dir: Path,
+    timeout: int = 180,
+) -> dict:
+    script = Path(__file__).with_name("run_sanitizer.py")
+    if not script.is_file() or not uuid:
+        return {}
+    out_json = out_dir / "sanitizer.json"
+    cmd = [
+        sys.executable, str(script),
+        "--task", str(task),
+        "--uuid", uuid,
+        "--tool", tool,
+        "--device", str(device),
+        "--timeout", str(timeout),
+        "--output", str(out_json),
+    ]
+    try:
+        subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 30)
+    except Exception as exc:  # noqa: BLE001
+        return {"available": False, "status": "error", "error": f"{type(exc).__name__}: {exc}"}
+    return read_json(out_json)
 
 
 def pass_vs_fail_diff(task: Path, ev: dict) -> dict:
@@ -489,6 +601,8 @@ def main() -> int:
     parser.add_argument("--uuid", default="")
     parser.add_argument("--no-notes", action="store_true")
     parser.add_argument("--probe", action="store_true")
+    parser.add_argument("--sanitize", action="store_true", help="conditionally run mssanitizer on E1_runtime failures")
+    parser.add_argument("--sanitizer-timeout", type=int, default=180)
     parser.add_argument("--device", type=int, default=0)
     args = parser.parse_args()
     task = Path(args.task).resolve()
@@ -502,14 +616,42 @@ def main() -> int:
     flags = process_flags(task, ev)
     attr_diff = pass_vs_fail_diff(task, ev)
 
+    out_dir = Path(args.output).resolve() if args.output else task / "analysis"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
     shape_evidence = {}
     tiny_bisection = {}
+    sanitizer_info = {}
     fail_uuid = str(failure.get("workload") or args.uuid or "")
-    if args.probe and klass not in ("E0_build", "E4_environment", "E5_reference") and fail_uuid:
+    # Allow isolated probe on ambiguous E4_environment too (unless already known to be input_gen)
+    # so 507014/507015/507033/507034 candidate crashes get isolated plog, promoted to E1_runtime,
+    # and run tiny bisection + mssanitizer!
+    can_probe = (
+        args.probe
+        and bool(fail_uuid)
+        and klass not in ("E0_build", "E5_reference")
+        and runtime_info.get("stage") != "input_gen"
+    )
+    if can_probe:
         shape_evidence = probe_one(task, fail_uuid, args.device)
-        if shape_evidence.get("stage") in ("input_gen", "reference"):
-            runtime_info["stage"] = shape_evidence["stage"]
-            klass, reason = classify(ev, build_error, runtime_info)
+        # Re-parse runtime logs & freshly captured isolated plog after probe_one
+        runtime_info = parse_runtime_error(
+            task,
+            {**failure, "workload": fail_uuid, "stage": shape_evidence.get("stage") or failure.get("stage")},
+        )
+        probe_stage = str(shape_evidence.get("stage") or "")
+        probe_status = str(shape_evidence.get("status") or "")
+        if probe_stage in ("input_gen", "reference"):
+            runtime_info["stage"] = probe_stage
+        klass, reason = classify(ev, build_error, runtime_info)
+        # If ambiguous E4_environment reproduced in candidate stage during isolated probe -> promote to E1_runtime!
+        if klass == "E4_environment" and probe_stage == "candidate" and probe_status in ("RUNTIME_ERROR", "TIMEOUT", "LAUNCH_ERROR"):
+            klass = "E1_runtime"
+            reason = f"candidate runtime/timeout reproduced in isolated probe ({probe_status})"
+        elif klass == "E4_environment" and probe_status == "PASSED":
+            shape_evidence["isolated_probe_passed"] = True
+            reason = "device/stream environment failure (isolated probe PASSED on clean single run)"
+
         if klass == "E1_runtime":
             t_uid = _tiny_uuid(task)
             if t_uid and t_uid != fail_uuid:
@@ -528,11 +670,27 @@ def main() -> int:
                     "interpretation": interp,
                 }
 
+    # Layer 3: conditional mssanitizer ONLY on candidate runtime/timeout (E1_runtime)
+    if args.sanitize and klass == "E1_runtime" and fail_uuid:
+        san_tool = choose_sanitizer_tool(runtime_info, failure)
+        # Prefer tiny UUID if tiny also reproduced the runtime failure (much faster!)
+        san_uuid = (
+            str(tiny_bisection["tiny_uuid"])
+            if tiny_bisection.get("tiny_uuid") and tiny_bisection.get("tiny_status") != "PASSED"
+            else fail_uuid
+        )
+        sanitizer_info = run_conditional_sanitizer(
+            task=task,
+            uuid=san_uuid,
+            tool=san_tool,
+            device=args.device,
+            out_dir=out_dir,
+            timeout=args.sanitizer_timeout,
+        )
+
     ref_flagged = bool(fail_uuid and fail_uuid in set(ev.get("reference_flagged_uuids") or []))
     questions = build_questions(klass, build_error, failure, runtime_info)
     unknowns = build_unknowns(klass, failure, tiny_bisection)
-    out_dir = Path(args.output).resolve() if args.output else task / "analysis"
-    out_dir.mkdir(parents=True, exist_ok=True)
     payload = {
         "class": klass,
         "reason": reason,
@@ -549,6 +707,7 @@ def main() -> int:
         "runtime_info": runtime_info,
         "shape_evidence": shape_evidence,
         "tiny_bisection": tiny_bisection,
+        "sanitizer": sanitizer_info,
         "pass_vs_fail_diff": attr_diff,
         "evidence": ev,
         "process_flags": flags,
@@ -572,7 +731,8 @@ def main() -> int:
         f"- first_error: {failure.get('status')} (stage={payload['first_failure']['stage'] or 'unknown'})",
         f"- reference_audit_flagged: {ref_flagged} (overall={ev.get('reference_audit_status')})",
         f"- first_message: {failure.get('message') or failure.get('log') or ''}",
-        f"- fault_kernel: {runtime_info.get('fault_kernel') or ''} (candidate={runtime_info.get('is_candidate_kernel')}, codes={runtime_info.get('ascend_codes')})",
+        f"- fault_kernel: {runtime_info.get('fault_kernel') or ''} (candidate={runtime_info.get('is_candidate_kernel')}, codes={runtime_info.get('ascend_codes')}, hw_units={runtime_info.get('hw_units')})",
+        f"- exception_reasons: {', '.join(runtime_info.get('exception_reasons') or []) or 'none'}",
         f"- build_file_line: {build_error.get('file', '')}:{build_error.get('line', '')}",
         f"- build_message: {build_error.get('message', '')}",
         f"- candidate_output: {json.dumps((shape_evidence.get('candidate_outputs') if shape_evidence else None), ensure_ascii=False)}",
@@ -583,6 +743,10 @@ def main() -> int:
         f"- next_single_check: {payload['next_single_check']}",
         f"- next_discriminating_experiment: {payload['next_discriminating_experiment']}",
     ]
+    if runtime_info.get("ascend_code_meanings"):
+        card += ["", "#### Ascend Error Code Meanings", ""] + [
+            f"- `{code}`: {meaning}" for code, meaning in runtime_info["ascend_code_meanings"].items()
+        ]
     if tiny_bisection:
         card += [
             "",
@@ -590,15 +754,46 @@ def main() -> int:
             "",
             f"- tiny_uuid: `{tiny_bisection.get('tiny_uuid')}` -> `{tiny_bisection.get('tiny_status')}` ({tiny_bisection.get('interpretation')})",
         ]
+    if sanitizer_info:
+        card += [
+            "",
+            "#### Sanitizer Report (mssanitizer)",
+            "",
+            f"- available: `{sanitizer_info.get('available')}` | status: `{sanitizer_info.get('status')}` | tool: `{sanitizer_info.get('tool')}` | uuid: `{sanitizer_info.get('uuid')}`",
+            f"- error_count: {sanitizer_info.get('error_count', 0)} | mem_spaces: {sanitizer_info.get('mem_spaces')} | file_lines: {sanitizer_info.get('file_lines')}",
+            f"- first_error: {sanitizer_info.get('first_error') or sanitizer_info.get('reason') or ''}",
+        ]
+        if sanitizer_info.get("summary_lines"):
+            card += ["", "```text", *sanitizer_info["summary_lines"][:10], "```"]
     if attr_diff.get("patterns"):
         card += ["", "#### Pass vs Fail Attribute Diff", ""] + [f"- {p}" for p in attr_diff["patterns"]]
     if err_details:
+        spatial_lines = []
+        for entry in (err_details if isinstance(err_details, list) else []):
+            if not isinstance(entry, dict):
+                continue
+            out_i = entry.get("output_index", 0)
+            pat = entry.get("error_pattern") or {}
+            if pat:
+                spatial_lines.append(
+                    f"- out[{out_i}] pattern: mismatch={entry.get('mismatch_count')}/{entry.get('total_elements')} "
+                    f"({entry.get('mismatch_ratio')}), all_zero={pat.get('cand_all_zero_at_bad')}, "
+                    f"all_nan={pat.get('cand_all_nan_at_bad')}, p50_rel={pat.get('p50_rel')}, p99_rel={pat.get('p99_rel')}"
+                )
+            for bd in entry.get("bad_dims") or []:
+                tag = " TAIL_ONLY" if bd.get("tail_only") else (" HEAD_ONLY" if bd.get("head_only") else (" ALL" if bd.get("all_bad") else ""))
+                spatial_lines.append(
+                    f"- out[{out_i}] dim {bd.get('dim')} (size={bd.get('size')}): bad={bd.get('bad_count')}/{bd.get('size')} "
+                    f"range=[{bd.get('min_idx')}..{bd.get('max_idx')}]{tag} sample={bd.get('sample_indices')}"
+                )
+        if spatial_lines:
+            card += ["", "#### Spatial Error Distribution (bad_dims & pattern)", ""] + spatial_lines
         card += [
             "",
             "#### Tensor Error Coordinates",
             "",
             "```json",
-            json.dumps(err_details, ensure_ascii=False, indent=2)[:2000],
+            json.dumps(err_details, ensure_ascii=False, indent=2)[:2500],
             "```",
         ]
     card += [
@@ -616,7 +811,7 @@ def main() -> int:
         if build_error.get("source_context"):
             card += ["", "```cpp", *build_error["source_context"], "```"]
     if runtime_info.get("matched_lines"):
-        card += ["", "#### Runtime log lines", "", "```text", *runtime_info["matched_lines"], "```"]
+        card += ["", "#### Runtime / plog Error Lines", "", "```text", *runtime_info["matched_lines"], "```"]
     card += ["", "#### Questions", ""] + [f"- {q}" for q in questions]
     (out_dir / "failure-card.md").write_text("\n".join(card) + "\n", encoding="utf-8")
     if not args.no_notes:
@@ -629,6 +824,7 @@ def main() -> int:
         "card": str(out_dir / "failure-card.md"),
         "flags": flags,
         "patterns": attr_diff.get("patterns", []),
+        "sanitizer_status": sanitizer_info.get("status") if sanitizer_info else None,
     }, ensure_ascii=False))
     return 0
 

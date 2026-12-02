@@ -35,6 +35,7 @@ Options:
   --skip-ref-audit           Skip pre-flight reference_audit.py
   --no-diagnose-agent        Disable autonomous dsh inside post-run diagnose_agent.py
   --no-triage-agent          Disable autonomous dsh inside post-run triage_agent.py
+  --no-sanitize              Disable conditional mssanitizer inside post-run diagnosis
   -h, --help
 USAGE
 }
@@ -56,6 +57,7 @@ EVAL_ONLY=0
 SKIP_REF_AUDIT=0
 NO_DIAGNOSE_AGENT=0
 NO_TRIAGE_AGENT=0
+NO_SANITIZE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -76,6 +78,7 @@ while [[ $# -gt 0 ]]; do
     --skip-ref-audit) SKIP_REF_AUDIT=1; shift ;;
     --no-diagnose-agent) NO_DIAGNOSE_AGENT=1; shift ;;
     --no-triage-agent) NO_TRIAGE_AGENT=1; shift ;;
+    --no-sanitize) NO_SANITIZE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -299,9 +302,11 @@ Tools:
   python $REPO_ROOT/src/scripts/fast_iter.py bootstrap --task $WORKSPACE
   python $REPO_ROOT/src/scripts/fast_iter.py build --task $WORKSPACE
   python $REPO_ROOT/src/scripts/fast_iter.py run --task $WORKSPACE --suite gate --limit 8 --device $DEVICE --feedback $WORKSPACE/feedback.jsonl
-  (Add '--isolate' for blocking single-case subprocess isolation on runtime/large-shape failures.)
-- diagnostic subagent CLI (autonomous read-only diagnosis; run when stuck or on runtime/NaN/numerical failure):
+  (Captures isolated CANN plog under fast_eval/plog/ and auto-isolates the first RUNTIME_ERROR/TIMEOUT UUID; add '--isolate' to isolate every case.)
+- diagnostic subagent CLI (autonomous read-only diagnosis with plog + conditional mssanitizer; run when stuck or on runtime/NaN/numerical failure):
   python $REPO_ROOT/src/scripts/diagnose_agent.py --task $WORKSPACE --device $DEVICE --probe --no-notes --provider $PROVIDER --model $MODEL --base-url $BASE_URL --api-key-env $API_KEY_ENV
+- Ascend sanitizer CLI (on-demand memcheck/synccheck/racecheck for a single runtime-crashing UUID):
+  python $REPO_ROOT/src/scripts/run_sanitizer.py --task $WORKSPACE --uuid <uuid> --tool memcheck --device $DEVICE --timeout 180
 - official smoke (optional; only to stage a build tree or for integration):
   python $REPO_ROOT/src/scripts/kernel_eval.py smoke \\
     --task $WORKSPACE --solution $WORKSPACE/solution.json \\
@@ -557,6 +562,7 @@ if [[ "$IS_PASS" != "1" ]]; then
   )
   [[ "$BUILD_GATE" -eq 0 && -n "$FINAL_SOLUTION" ]] && DIAG_ARGS+=(--probe)
   [[ "$NO_DIAGNOSE_AGENT" == "1" ]] && DIAG_ARGS+=(--no-dsh)
+  [[ "$NO_SANITIZE" == "1" ]] && DIAG_ARGS+=(--no-sanitize)
   python3 "$REPO_ROOT/src/scripts/diagnose_agent.py" "${DIAG_ARGS[@]}" >> "$OUT/agent.log" 2>&1 || true
 fi
 
