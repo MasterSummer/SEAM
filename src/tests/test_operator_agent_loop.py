@@ -891,14 +891,138 @@ def test_raw_docs_auto_index_md_rst_and_sync_pruning(tmp_path: Path):
     assert res_rst["docs"]
     assert res_rst["docs"][0]["abs_path"] == str(rst_doc.resolve())
 
-    # 3. Verify dry-run CLI succeeds cleanly
-    proc = subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "sync_ascendc_docs.py"), "--dry-run", "--raw-dir", str(raw_dir)],
+    # 3. Verify dry-run CLI succeeds cleanly across --group all / docs / ops
+    examples_dir = tmp_path / "raw_examples"
+    for grp, expected_count in [("all", 14), ("docs", 8), ("ops", 6)]:
+        proc = subprocess.run(
+            [
+                sys.executable, str(SCRIPTS_DIR / "sync_ascendc_docs.py"),
+                "--dry-run", "--group", grp,
+                "--raw-dir", str(raw_dir),
+                "--examples-dir", str(examples_dir),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        dry = json.loads(proc.stdout)
+        assert len(dry["sources"]) == expected_count
+        assert all(s["status"] == "dry_run" for s in dry["sources"])
+
+
+def test_raw_examples_indexing_query_and_code_pruning(tmp_path: Path):
+    build_mod = _load_script("build_ascendc_kb")
+    query_mod = _load_script("query_kb")
+    sync_mod = _load_script("sync_ascendc_docs")
+
+    # 1. Verify code_and_docs pruning keeps source/docs/CMakeLists and strips .git, binaries, and oversized files
+    ops_repo = tmp_path / "ops_repo"
+    (ops_repo / ".git").mkdir(parents=True)
+    (ops_repo / ".git" / "HEAD").write_text("ref: refs/heads/master\n", encoding="utf-8")
+    (ops_repo / "grouped_matmul" / "op_kernel").mkdir(parents=True)
+    (ops_repo / "grouped_matmul" / "op_kernel" / "grouped_matmul.cpp").write_text(
+        "// Ascend C kernel\n__aicore__ void kernel() { DataCopyPad(a, b, p, pad); }\n",
+        encoding="utf-8",
+    )
+    (ops_repo / "grouped_matmul" / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.16)\n", encoding="utf-8")
+    (ops_repo / "grouped_matmul" / "README.md").write_text("# GroupedMatmul\n", encoding="utf-8")
+    (ops_repo / "grouped_matmul" / "artifact.so").write_bytes(b"\x7fELF" + b"\x00" * 64)
+    (ops_repo / "grouped_matmul" / "huge.cpp").write_text("x" * 2048, encoding="utf-8")
+
+    pstats = sync_mod.prune_files(ops_repo, mode="code_and_docs", max_file_bytes=1024)
+    assert pstats["kept_files"] == 3
+    assert pstats["removed_files"] == 2
+    assert not (ops_repo / ".git").exists()
+    assert not (ops_repo / "grouped_matmul" / "artifact.so").exists()
+    assert not (ops_repo / "grouped_matmul" / "huge.cpp").exists()
+    assert (ops_repo / "grouped_matmul" / "op_kernel" / "grouped_matmul.cpp").is_file()
+    assert (ops_repo / "grouped_matmul" / "CMakeLists.txt").is_file()
+
+    # 2. Build KB with raw_examples/ and verify examples table isolation & querying
+    raw_examples = tmp_path / "raw_examples"
+    raw_examples.mkdir(parents=True)
+    (raw_examples / "README.md").write_text("# Raw examples dir README (should be skipped)\n", encoding="utf-8")
+    gm_kernel = raw_examples / "ops-math" / "grouped_matmul" / "op_kernel" / "grouped_matmul.cpp"
+    gm_tiling = raw_examples / "ops-math" / "grouped_matmul" / "op_host" / "grouped_matmul_tiling.cpp"
+    gm_readme = raw_examples / "ops-math" / "grouped_matmul" / "README.md"
+    add_sample = raw_examples / "cann-samples" / "operator" / "ascendc" / "add_custom" / "add_custom.cpp"
+    for p in (gm_kernel, gm_tiling, gm_readme, add_sample):
+        p.parent.mkdir(parents=True, exist_ok=True)
+
+    gm_kernel.write_text(
+        "// Copyright (c) Huawei\n"
+        "#include \"kernel_operator.h\"\n"
+        "using namespace AscendC;\n"
+        "class KernelGroupedMatmul {\n"
+        "public:\n"
+        "  __aicore__ inline void Process() {\n"
+        "    DataCopyPad(ubLocal, gmSrc, copyParams, padParams);\n"
+        "    SetFlag<HardEvent::MTE2_V>(0);\n"
+        "    WaitFlag<HardEvent::MTE2_V>(0);\n"
+        "    Matmul<aType, bType, cType, biasType> mm;\n"
+        "  }\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    gm_tiling.write_text(
+        "#include \"register/op_def_registry.h\"\n"
+        "ge::graphStatus TilingGroupedMatmul(gert::TilingContext* context) {\n"
+        "  auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());\n"
+        "  return ge::GRAPH_SUCCESS;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    gm_readme.write_text("# GroupedMatmul Operator\nSupports dynamic grouped GEMM on Atlas A2.\n", encoding="utf-8")
+    add_sample.write_text(
+        "// Sample add_custom kernel using ZxqwyExampleMarker999\n"
+        "__aicore__ inline void AddCompute() { Add(zLocal, xLocal, yLocal, tileLen); }\n",
+        encoding="utf-8",
+    )
+
+    db_path = tmp_path / "kb_examples.sqlite"
+    manifest = build_mod.build_kb(
+        output_db=db_path,
+        cards_dir=REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "cards",
+        raw_docs_dir=tmp_path / "empty_raw_docs",
+        raw_examples_dir=raw_examples,
+        cann_include=None,
+    )
+    assert manifest["example_file_count"] == 4
+
+    # Exact op_name lookup returns grouped_matmul files with kernel/tiling/readme roles & abs_path
+    res_op = query_mod.query_example(db_path, "grouped_matmul")
+    assert res_op["db_ready"] is True
+    assert len(res_op["results"]) == 3
+    roles = {r["role"] for r in res_op["results"]}
+    assert roles == {"kernel", "tiling", "readme"}
+    kernel_row = [r for r in res_op["results"] if r["role"] == "kernel"][0]
+    assert kernel_row["repo"] == "ops-math"
+    assert kernel_row["abs_path"] == str(gm_kernel.resolve())
+    assert "DataCopyPad" in kernel_row["api_calls"]
+    assert "SetFlag" in kernel_row["api_calls"]
+
+    # Role & repo filtering work cleanly
+    res_tiling = query_mod.query_example(db_path, "grouped_matmul", repo="ops-math", role="tiling")
+    assert len(res_tiling["results"]) == 1
+    assert res_tiling["results"][0]["abs_path"] == str(gm_tiling.resolve())
+
+    # FTS lookup by API call finds the example
+    res_api = query_mod.query_example(db_path, "DataCopyPad SetFlag")
+    assert any(r["op_name"] == "grouped_matmul" for r in res_api["results"])
+
+    # Examples MUST NOT pollute docs search, while example search finds it
+    doc_search = query_mod.query_search(db_path, "ZxqwyExampleMarker999")
+    assert doc_search["docs"] == []
+    ex_marker = query_mod.query_example(db_path, "ZxqwyExampleMarker999")
+    assert any(r["op_name"] == "add_custom" for r in ex_marker["results"])
+
+    # CLI end-to-end check
+    cli = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "query_kb.py"), "--db", str(db_path), "example", "GroupedMatmul", "--json"],
         capture_output=True, text=True, check=True,
     )
-    dry = json.loads(proc.stdout)
-    assert len(dry["sources"]) == 3
-    assert all(s["status"] == "dry_run" for s in dry["sources"])
+    cli_data = json.loads(cli.stdout)
+    assert cli_data["results"]
+    assert cli_data["results"][0]["op_name"] == "grouped_matmul"
+
 
 
 

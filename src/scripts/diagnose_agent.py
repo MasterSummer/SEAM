@@ -271,10 +271,11 @@ Rules (STRICT):
      `python {HERE / 'fast_iter.py'} run --task {task} --workloads <uuid> --limit 1 --device {device} --timeout 90 --isolate`
    - on-demand Ascend mssanitizer (memcheck for GM/UB OOB & alignment; synccheck/racecheck for deadlocks/races):
      `python {HERE / 'run_sanitizer.py'} --task {task} --uuid <uuid> --tool memcheck|synccheck|racecheck --device {device} --timeout 180`
-   - local CANN 8.3.RC1 Knowledge Base lookup (exact local header signatures, error codes, T0/T1 cards — use instead of grepping the whole include tree):
+   - local CANN 8.3.RC1 Knowledge Base lookup (exact local header signatures, error codes, T0/T1 cards, official CANN docs & operator examples — use instead of grepping the whole include tree):
      `python {HERE / 'query_kb.py'} symbol <StructOrAPI>`
      `python {HERE / 'query_kb.py'} error <CodeOrMsg>`
      `python {HERE / 'query_kb.py'} search "<keywords>"`
+     `python {HERE / 'query_kb.py'} example "<op_or_api>"`
    - tiny vs failing case comparison, or inspecting stderr/plog/source lines.
 4. Separate KNOWN facts, UNKNOWN hypotheses, and REJECTED hypotheses. Do not guess without evidence.
 5. Write valid JSON to `{diag_json}` matching this exact schema:

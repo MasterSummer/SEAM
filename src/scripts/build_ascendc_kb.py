@@ -22,8 +22,26 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent.parent
 DEFAULT_CARDS_DIR = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "cards"
 DEFAULT_RAW_DOCS_DIR = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "raw_docs"
+DEFAULT_RAW_EXAMPLES_DIR = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "raw_examples"
 DEFAULT_OUTPUT_DB = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "index" / "kb.sqlite"
 RAW_DOC_EXTS = {".md", ".markdown", ".rst", ".txt"}
+EXAMPLE_EXTS = {".cpp", ".cc", ".c", ".h", ".hpp", ".md", ".rst"}
+EXAMPLE_SKIP_DIRS = {
+    "op_host", "op_kernel", "src", "inc", "include", "docs", "examples", "operator",
+    "ascendc", "kernel", "host", "tiling", "common", "framework", "cmake",
+    "01_simd_cpp_api", "00_introduction", "05_best_practices", "00_vector_compute",
+    "01_matrix_compute", "03_fusion_compute",
+}
+ASCENDC_API_RE = re.compile(
+    r"\b("
+    r"DataCopyPadExtParams|DataCopyExtParams|DataCopyPad|DataCopy|"
+    r"MatmulImpl|MatmulConfig|MatmulApiTiling|MultiCoreMatmulTiling|TCubeTiling|Matmul|"
+    r"SetHF32TransMode|SetHF32Mode|SetHF32|"
+    r"CrossCoreSetFlag|CrossCoreWaitFlag|SyncAll|FetchEventID|ReleaseEventID|SetFlag|WaitFlag|PipeBarrier|"
+    r"ReduceMax|ReduceSum|ReduceMin|SoftMax|Cast|Sort|TopK|Gather|Scatter|SetAtomicAdd|"
+    r"TQue|TPipe|TBuf|OpDef|BEGIN_TILING_DATA_DEF|GET_TILING_DATA|PlatformAscendC"
+    r")\b"
+)
 DEFAULT_SKILLS = (
     REPO_ROOT / ".skills" / "ascendc-event-sync" / "SKILL.md",
     REPO_ROOT / ".skills" / "npu-kernelbench-numerics" / "SKILL.md",
@@ -457,6 +475,67 @@ def chunk_doc_file(path: Path, tier: str, weight: float, base_dir: Path | None =
     return chunk_rst_or_text(path, tier=tier, weight=weight, base_dir=base_dir)
 
 
+def _strip_license_header(text: str) -> str:
+    lines = text.splitlines()
+    start = 0
+    while start < len(lines) and start < 40:
+        s = lines[start].strip()
+        if not s or s.startswith(("//", "/*", "*", "*/", "#!")):
+            start += 1
+        else:
+            break
+    if start > 0:
+        head_low = "\n".join(lines[:start]).lower()
+        if any(k in head_low for k in ("copyright", "license", "spdx", "apache", "huawei", "mulan")):
+            return "\n".join(lines[start:]).strip()
+    return text.strip()
+
+
+def extract_example_entry(path: Path, raw_examples_dir: Path) -> dict | None:
+    """Summarize one official operator/example file for the dedicated `examples` table."""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rel = str(path.relative_to(raw_examples_dir))
+    parts = Path(rel).parts
+    repo = parts[0] if parts else "examples"
+    low_rel = rel.lower()
+
+    if path.suffix.lower() in (".md", ".rst"):
+        role = "readme"
+    elif "tiling" in low_rel:
+        role = "tiling"
+    elif "op_kernel" in low_rel or "/kernel/" in low_rel or "__aicore__" in raw[:3000]:
+        role = "kernel"
+    elif "op_host" in low_rel or "/host/" in low_rel or "OpDef" in raw[:3000]:
+        role = "host"
+    else:
+        role = "other"
+
+    # Infer operator name from nearest meaningful parent folder (falling back to filename stem)
+    op_name = ""
+    for part in reversed(parts[1:-1]):
+        if part.lower() not in EXAMPLE_SKIP_DIRS:
+            op_name = part
+            break
+    if not op_name:
+        op_name = path.stem
+
+    apis = sorted(set(ASCENDC_API_RE.findall(raw)))[:20]
+    cleaned = _strip_license_header(raw) if path.suffix.lower() not in (".md", ".rst") else raw.strip()
+    preview = cleaned[:550]
+    return {
+        "repo": repo,
+        "op_name": op_name,
+        "role": role,
+        "rel_path": rel,
+        "abs_path": str(path.resolve()),
+        "api_calls": ",".join(apis),
+        "preview": preview,
+    }
+
+
 def _collect_headers(cann_root: Path) -> list[tuple[Path, str]]:
     """Collect operator-relevant CANN 8.3.RC1 headers across tools/tikcpp, ascendc/include, and include/*."""
     candidate_roots = [
@@ -507,6 +586,7 @@ def build_kb(
     output_db: Path,
     cards_dir: Path = DEFAULT_CARDS_DIR,
     raw_docs_dir: Path | None = DEFAULT_RAW_DOCS_DIR,
+    raw_examples_dir: Path | None = DEFAULT_RAW_EXAMPLES_DIR,
     cann_include: Path | None = None,
     extra_docs: list[Path] | None = None,
     include_skills: bool = False,
@@ -519,6 +599,7 @@ def build_kb(
     cann_version = detect_cann_version(cann_include)
     all_docs: list[dict] = []
     all_symbols: list[dict] = []
+    all_examples: list[dict] = []
     indexed_sources: list[str] = []
 
     # 1. Distilled T0/T1 reference cards
@@ -562,7 +643,20 @@ def build_kb(
                     all_docs.extend(chunk_doc_file(doc_file, tier="official_doc", weight=1.15, base_dir=extra))
                     extra_doc_files += 1
 
-    # 4. Local CANN 8.3.RC1 C++ headers
+    # 5. Official operator libraries & examples under knowledge/ascendc_8.3rc1/raw_examples/
+    if raw_examples_dir and raw_examples_dir.is_dir():
+        for ex_file in sorted(raw_examples_dir.rglob("*")):
+            if not ex_file.is_file():
+                continue
+            if ex_file.parent == raw_examples_dir and ex_file.name == "README.md":
+                continue
+            if ex_file.suffix.lower() not in EXAMPLE_EXTS:
+                continue
+            entry = extract_example_entry(ex_file, raw_examples_dir)
+            if entry is not None:
+                all_examples.append(entry)
+
+    # 6. Local CANN 8.3.RC1 C++ headers
     header_files = 0
     if cann_include and cann_include.is_dir():
         headers = _collect_headers(cann_include)
@@ -615,6 +709,24 @@ def build_kb(
             CREATE VIRTUAL TABLE docs_fts USING fts5(
                 title, section, error_codes, body, tokens, content='docs', content_rowid='id'
             );
+
+            CREATE TABLE examples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                repo TEXT NOT NULL,
+                op_name TEXT NOT NULL,
+                op_name_lower TEXT NOT NULL,
+                role TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                abs_path TEXT NOT NULL,
+                api_calls TEXT NOT NULL,
+                preview TEXT NOT NULL,
+                tokens TEXT NOT NULL
+            );
+            CREATE INDEX idx_examples_op_lower ON examples(op_name_lower);
+            CREATE INDEX idx_examples_repo ON examples(repo);
+            CREATE VIRTUAL TABLE examples_fts USING fts5(
+                repo, op_name, role, rel_path, api_calls, preview, tokens, content='examples', content_rowid='id'
+            );
             """
         )
 
@@ -647,6 +759,20 @@ def build_kb(
             )
         cur.execute("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')")
 
+        for ex in all_examples:
+            tokens = expand_tokens(f"{ex['repo']} {ex['op_name']} {ex['role']} {ex['rel_path']} {ex['api_calls']} {ex['preview']}")
+            cur.execute(
+                """
+                INSERT INTO examples(repo, op_name, op_name_lower, role, rel_path, abs_path, api_calls, preview, tokens)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ex["repo"], ex["op_name"], ex["op_name"].lower(), ex["role"],
+                    ex["rel_path"], ex["abs_path"], ex["api_calls"], ex["preview"], tokens,
+                ),
+            )
+        cur.execute("INSERT INTO examples_fts(examples_fts) VALUES('rebuild')")
+
         built_at = dt.datetime.now().isoformat(timespec="seconds")
         # Cross-check symbols referenced in cards (`query_kb.py symbol <Name>`) against indexed local headers
         referenced_syms: list[str] = []
@@ -666,6 +792,7 @@ def build_kb(
             "header_files": header_files,
             "symbol_count": len(all_symbols),
             "doc_chunk_count": len(all_docs),
+            "example_file_count": len(all_examples),
             "raw_doc_files": raw_doc_files,
             "extra_doc_files": extra_doc_files,
             "card_sources": indexed_sources,
@@ -699,6 +826,7 @@ def main() -> int:
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT_DB), help="output kb.sqlite path")
     parser.add_argument("--cards-dir", default=str(DEFAULT_CARDS_DIR), help="directory of distilled Markdown cards")
     parser.add_argument("--raw-docs-dir", default=str(DEFAULT_RAW_DOCS_DIR), help="directory of official raw docs (.md/.rst/.txt)")
+    parser.add_argument("--raw-examples-dir", default=str(DEFAULT_RAW_EXAMPLES_DIR), help="directory of official operator libraries & examples")
     parser.add_argument("--cann-include", default="", help="local CANN toolkit root or include directory (auto-detected if omitted)")
     parser.add_argument("--no-headers", action="store_true", help="skip CANN C++ header indexing")
     parser.add_argument("--include-skills", action="store_true", help="also index legacy .skills markdown files (off by default to avoid duplicating cards 04/07)")
@@ -712,10 +840,12 @@ def main() -> int:
 
     cann_include = None if args.no_headers else detect_cann_root(args.cann_include)
     raw_dir = Path(args.raw_docs_dir).expanduser().resolve() if args.raw_docs_dir else None
+    ex_dir = Path(args.raw_examples_dir).expanduser().resolve() if args.raw_examples_dir else None
     manifest = build_kb(
         output_db=Path(args.output).expanduser().resolve(),
         cards_dir=Path(args.cards_dir).expanduser().resolve(),
         raw_docs_dir=raw_dir,
+        raw_examples_dir=ex_dir,
         cann_include=cann_include,
         extra_docs=[Path(p) for p in args.extra_docs],
         include_skills=args.include_skills,

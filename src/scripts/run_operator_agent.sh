@@ -317,10 +317,11 @@ Core tools (primary loop):
   python $REPO_ROOT/src/scripts/fast_iter.py bootstrap --task $WORKSPACE
   python $REPO_ROOT/src/scripts/fast_iter.py build --task $WORKSPACE
   python $REPO_ROOT/src/scripts/fast_iter.py run --task $WORKSPACE --suite gate --limit 8 --device $DEVICE --feedback $WORKSPACE/feedback.jsonl
-- local CANN 8.3.RC1 KB lookup (exact local header signatures, error codes, T0/T1 cards — use instead of scanning /usr/local/Ascend/.../include):
+- local CANN 8.3.RC1 KB lookup (exact local header signatures, error codes, T0/T1 cards, official CANN docs & ops-nn/ops-math/ops-transformer/ops-cv/cann-samples examples — use instead of scanning /usr/local/Ascend/.../include):
   python $REPO_ROOT/src/scripts/query_kb.py symbol <StructOrAPI>
   python $REPO_ROOT/src/scripts/query_kb.py error <507015|507014|msg>
   python $REPO_ROOT/src/scripts/query_kb.py search "<keywords>"
+  python $REPO_ROOT/src/scripts/query_kb.py example "<op_or_api>"
 - diagnostic subagent CLI (autonomous read-only diagnosis with plog + conditional mssanitizer; run when stuck or on runtime/NaN/numerical failure):
   python $REPO_ROOT/src/scripts/diagnose_agent.py --task $WORKSPACE --device $DEVICE --probe --no-notes --provider $PROVIDER --model $MODEL --base-url $BASE_URL --api-key-env $API_KEY_ENV
 - implementation review (before full):
@@ -359,7 +360,7 @@ Rules:
    - Before final full: run `review_solution.py` (fix every critical item), verify workspace/blockDim/UB sizes, and pass tiny + largest without RUNTIME_ERROR.
    - After a failed full, read `replay.json` and fix those UUIDs locally before re-running full.
 5. Research & KB discipline:
-   - Prefer `query_kb.py symbol/error/search` over scanning CANN headers or guessing CANN 7.x/8.0 APIs.
+   - Prefer `query_kb.py symbol/error/search/example` over scanning CANN headers or guessing CANN 7.x/8.0 APIs.
    - Avoid broad multi-file scanning; if 3+ consecutive read/grep calls occur, move to write/build/test.
    - Use `diagnose_agent.py` for failure root-cause diagnosis; use `subagent` only for narrow read-only lookups (<=10 lines, parent owns all edits).
 6. Read full feedback JSON (all failures, stage, bad_dims/error_pattern, build status, coverage, diff_from_best). Performance is not required.

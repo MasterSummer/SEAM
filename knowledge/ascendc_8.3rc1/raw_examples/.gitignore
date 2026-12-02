@@ -1,0 +1,4 @@
+# Downloaded official Ascend C operator libraries & examples stay local (not committed to SEAM)
+*
+!.gitignore
+!README.md

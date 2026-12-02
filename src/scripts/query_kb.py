@@ -355,6 +355,115 @@ def query_search(
         conn.close()
 
 
+def query_example(
+    db_path: Path,
+    query: str,
+    repo: str = "",
+    role: str = "",
+    limit: int = 8,
+    max_preview_chars: int = 350,
+) -> dict:
+    conn = _open_ro(db_path)
+    if conn is None:
+        return {
+            "mode": "example",
+            "query": query,
+            "db_ready": False,
+            "note": "kb.sqlite not built yet; run `python3 src/scripts/sync_ascendc_docs.py --group all` on the NPU host.",
+            "results": [],
+        }
+    try:
+        cur = conn.cursor()
+        has_table = cur.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='examples'"
+        ).fetchone()
+        if not has_table:
+            return {
+                "mode": "example",
+                "query": query,
+                "db_ready": True,
+                "note": "No `examples` table in kb.sqlite yet; run `python3 src/scripts/sync_ascendc_docs.py --group ops`.",
+                "results": [],
+            }
+
+        filters = []
+        filter_args: list[str] = []
+        if repo:
+            filters.append("repo = ?")
+            filter_args.append(repo)
+        if role:
+            filters.append("role = ?")
+            filter_args.append(role)
+        where_extra = (" AND " + " AND ".join(filters)) if filters else ""
+
+        rows: list[sqlite3.Row] = []
+        seen_ids: set[int] = set()
+
+        def _add(fetched: list[sqlite3.Row]) -> None:
+            for r in fetched:
+                if r["id"] not in seen_ids:
+                    seen_ids.add(r["id"])
+                    rows.append(r)
+
+        q_clean = re.sub(r"[\s_-]+", "", (query or "").strip().lower())
+        q_low = (query or "").strip().lower()
+        if q_low and " " not in q_low:
+            _add(cur.execute(
+                f"SELECT * FROM examples WHERE (op_name_lower = ? OR replace(replace(op_name_lower, '_', ''), '-', '') = ?){where_extra} LIMIT ?",
+                (q_low, q_clean, *filter_args, limit * 3),
+            ).fetchall())
+            if len(rows) < limit:
+                _add(cur.execute(
+                    f"SELECT * FROM examples WHERE op_name_lower LIKE ?{where_extra} LIMIT ?",
+                    (f"%{q_low}%", *filter_args, limit * 3),
+                ).fetchall())
+
+        if len(rows) < limit:
+            fts = _fts_query(query)
+            if fts:
+                extra_e = (" AND " + " AND ".join(f"e.{f}" for f in filters)) if filters else ""
+                try:
+                    _add(cur.execute(
+                        f"""
+                        SELECT e.* FROM examples_fts f
+                        JOIN examples e ON e.id = f.rowid
+                        WHERE examples_fts MATCH ?{extra_e}
+                        ORDER BY bm25(examples_fts)
+                        LIMIT ?
+                        """,
+                        (fts, *filter_args, limit * 3),
+                    ).fetchall())
+                except sqlite3.OperationalError:
+                    pass
+
+        role_rank = {"kernel": 0, "host": 1, "tiling": 2, "readme": 3, "other": 4}
+        rows.sort(key=lambda r: (
+            0 if (q_low and r["op_name_lower"] == q_low) else 1,
+            role_rank.get(r["role"], 9),
+            len(r["rel_path"]),
+        ))
+        results = [
+            {
+                "repo": r["repo"],
+                "op_name": r["op_name"],
+                "role": r["role"],
+                "rel_path": r["rel_path"],
+                "abs_path": r["abs_path"],
+                "api_calls": r["api_calls"],
+                "preview": r["preview"][:max_preview_chars],
+            }
+            for r in rows[:limit]
+        ]
+        return {
+            "mode": "example",
+            "query": query,
+            "db_ready": True,
+            "results": results,
+        }
+    finally:
+        conn.close()
+
+
 def list_cards(cards_dir: Path = DEFAULT_CARDS_DIR) -> dict:
     cards = []
     if cards_dir.is_dir():
@@ -405,6 +514,20 @@ def _format_text(payload: dict) -> str:
             lines.append(f"- {d['rel_path']} ({d['abs_path']})")
         return "\n".join(lines)
 
+    if mode == "example":
+        results = payload.get("results") or []
+        if not results:
+            lines.append(f"No official operator example matched '{payload.get('query')}'.")
+            return "\n".join(lines)
+        for idx, r in enumerate(results, 1):
+            apis = f" | apis: {r['api_calls']}" if r.get("api_calls") else ""
+            lines.append(f"[{idx}] [{r['repo']}/{r['role']}] {r['op_name']} -> {r['abs_path']}{apis}")
+            if r.get("preview"):
+                lines.append("```cpp")
+                lines.append(r["preview"])
+                lines.append("```")
+        return "\n".join(lines)
+
     if mode == "symbol":
         results = payload.get("results") or []
         if not results:
@@ -453,29 +576,39 @@ def _format_text(payload: dict) -> str:
 
 
 def main() -> int:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--db", default=argparse.SUPPRESS)
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit raw JSON instead of compact text")
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", default=os.environ.get("SEAM_ASCENDC_KB", str(DEFAULT_DB)))
     parser.add_argument("--json", action="store_true", help="emit raw JSON instead of compact text")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_sym = sub.add_parser("symbol", help="exact/prefix lookup of CANN 8.3.RC1 C++ header symbol")
+    p_sym = sub.add_parser("symbol", parents=[common], help="exact/prefix lookup of CANN 8.3.RC1 C++ header symbol")
     p_sym.add_argument("name")
     p_sym.add_argument("--kind", choices=["", "struct", "class", "func", "macro", "enum"], default="")
     p_sym.add_argument("--limit", type=int, default=5)
 
-    p_err = sub.add_parser("error", help="lookup CANN error code or mssanitizer message")
+    p_err = sub.add_parser("error", parents=[common], help="lookup CANN error code or mssanitizer message")
     p_err.add_argument("query")
     p_err.add_argument("--limit", type=int, default=3)
 
-    p_sea = sub.add_parser("search", help="keyword search over T0/T1 cards, official raw docs, and header symbols")
+    p_sea = sub.add_parser("search", parents=[common], help="keyword search over T0/T1 cards, official raw docs, and header symbols")
     p_sea.add_argument("query")
     p_sea.add_argument("--kind", choices=["all", "docs", "symbols"], default="all")
     p_sea.add_argument("--tier", default="")
     p_sea.add_argument("--limit", type=int, default=5)
 
-    sub.add_parser("cards", help="list all distilled T0/T1 reference cards")
-    p_raw = sub.add_parser("raw-docs", help="list locally synced official raw doc files")
+    sub.add_parser("cards", parents=[common], help="list all distilled T0/T1 reference cards")
+    p_raw = sub.add_parser("raw-docs", parents=[common], help="list locally synced official raw doc files")
     p_raw.add_argument("--limit", type=int, default=80)
+
+    p_ex = sub.add_parser("example", parents=[common], help="search official Ascend C operator libraries & examples (ops-nn/math/transformer/cv, cann-samples)")
+    p_ex.add_argument("query")
+    p_ex.add_argument("--repo", default="", help="filter by repo (e.g. ops-math, ops-nn, ops-transformer, cann-samples)")
+    p_ex.add_argument("--role", choices=["", "kernel", "host", "tiling", "readme", "other"], default="")
+    p_ex.add_argument("--limit", type=int, default=8)
 
     args = parser.parse_args()
     db_path = Path(args.db).expanduser().resolve()
@@ -484,6 +617,8 @@ def main() -> int:
         payload = list_cards()
     elif args.command == "raw-docs":
         payload = list_raw_docs(limit=args.limit)
+    elif args.command == "example":
+        payload = query_example(db_path, args.query, repo=args.repo, role=args.role, limit=args.limit)
     elif args.command == "symbol":
         payload = query_symbol(db_path, args.name, kind=args.kind, limit=args.limit)
     elif args.command == "error":
