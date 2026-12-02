@@ -829,5 +829,78 @@ def test_explain_failure_auto_attaches_kb_hints_for_build_and_runtime(tmp_path: 
     assert "blockCount" in (ws / "analysis" / "failure-card.md").read_text(encoding="utf-8")
 
 
+def test_raw_docs_auto_index_md_rst_and_sync_pruning(tmp_path: Path):
+    build_mod = _load_script("build_ascendc_kb")
+    query_mod = _load_script("query_kb")
+    sync_mod = _load_script("sync_ascendc_docs")
+
+    # 1. Verify strict doc-only pruning removes .cpp/.py/.git and unrelated skills
+    repo_copy = tmp_path / "agent-skills"
+    (repo_copy / ".git").mkdir(parents=True)
+    (repo_copy / ".git" / "config").write_text("x", encoding="utf-8")
+    (repo_copy / "skills" / "ascendc-operator-design").mkdir(parents=True)
+    (repo_copy / "skills" / "ascendc-operator-design" / "SKILL.md").write_text("# AscendC Design\n", encoding="utf-8")
+    (repo_copy / "skills" / "ascendc-operator-design" / "leak.cpp").write_text("void secret(){}", encoding="utf-8")
+    (repo_copy / "skills" / "ascendc-operator-design" / "helper.py").write_text("print(1)", encoding="utf-8")
+    (repo_copy / "skills" / "mindspeed-unrelated").mkdir(parents=True)
+    (repo_copy / "skills" / "mindspeed-unrelated" / "SKILL.md").write_text("# Unrelated\n", encoding="utf-8")
+
+    stats = sync_mod.prune_non_doc_files(repo_copy, ("ascendc", "catlass"))
+    assert stats["kept_docs"] == 1
+    assert stats["removed_non_docs"] == 2
+    assert not (repo_copy / ".git").exists()
+    assert not (repo_copy / "skills" / "mindspeed-unrelated").exists()
+    assert not (repo_copy / "skills" / "ascendc-operator-design" / "leak.cpp").exists()
+    assert (repo_copy / "skills" / "ascendc-operator-design" / "SKILL.md").is_file()
+
+    # 2. Verify raw_docs/ auto-indexing of both .md and Sphinx .rst files with abs_path preserved
+    raw_dir = tmp_path / "raw_docs"
+    (raw_dir / "ascendc-api-adv" / "docs").mkdir(parents=True)
+    (raw_dir / "README.md").write_text("# Dir README (should be skipped)\n", encoding="utf-8")
+    md_doc = raw_dir / "ascendc-api-adv" / "docs" / "matmul_api.md"
+    md_doc.write_text(
+        "# Matmul High-Level API Reference\n\n"
+        "## SetHF32Mode Specification\n\n"
+        "Use `SetHF32Mode` to toggle 11-bit mantissa HF32 rounding in L0A/L0B.\n",
+        encoding="utf-8",
+    )
+    rst_doc = raw_dir / "official_rst_guide.rst"
+    rst_doc.write_text(
+        "Ascend C Tiling Guide\n"
+        "=====================\n\n"
+        "Tail Core Balancing\n"
+        "-------------------\n\n"
+        "Distribute remainder tiles across formerNum cores for balanced Atlas A2 throughput.\n",
+        encoding="utf-8",
+    )
+
+    db_path = tmp_path / "kb_raw.sqlite"
+    manifest = build_mod.build_kb(
+        output_db=db_path,
+        cards_dir=REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "cards",
+        raw_docs_dir=raw_dir,
+        cann_include=None,
+    )
+    assert manifest["raw_doc_files"] == 2
+
+    res_md = query_mod.query_search(db_path, "SetHF32Mode 11-bit L0A", tier="official_doc")
+    assert res_md["docs"]
+    assert res_md["docs"][0]["abs_path"] == str(md_doc.resolve())
+
+    res_rst = query_mod.query_search(db_path, "formerNum Atlas A2 Tail Core", tier="official_doc")
+    assert res_rst["docs"]
+    assert res_rst["docs"][0]["abs_path"] == str(rst_doc.resolve())
+
+    # 3. Verify dry-run CLI succeeds cleanly
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "sync_ascendc_docs.py"), "--dry-run", "--raw-dir", str(raw_dir)],
+        capture_output=True, text=True, check=True,
+    )
+    dry = json.loads(proc.stdout)
+    assert len(dry["sources"]) == 3
+    assert all(s["status"] == "dry_run" for s in dry["sources"])
+
+
+
 
 

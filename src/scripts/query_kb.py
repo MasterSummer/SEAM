@@ -24,6 +24,8 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent.parent
 DEFAULT_DB = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "index" / "kb.sqlite"
 DEFAULT_CARDS_DIR = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "cards"
+DEFAULT_RAW_DOCS_DIR = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "raw_docs"
+RAW_DOC_EXTS = {".md", ".markdown", ".rst", ".txt"}
 ERROR_CODE_RE = re.compile(r"\b(507014|507015|507033|507034|500002|107020)\b")
 CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
 KIND_RANK = {"struct": 0, "class": 1, "enum": 2, "macro": 3, "func": 4}
@@ -244,6 +246,7 @@ def query_error(db_path: Path, query: str, limit: int = 3, max_body_chars: int =
                 "section": r["section"],
                 "tier": r["tier"],
                 "source_path": r["source_path"],
+                "abs_path": r["abs_path"] if "abs_path" in r.keys() else r["source_path"],
                 "line_no": r["line_no"],
                 "error_codes": r["error_codes"],
                 "body": r["body"][:max_body_chars],
@@ -304,6 +307,7 @@ def query_search(
                         "section": r["section"],
                         "tier": r["tier"],
                         "source_path": r["source_path"],
+                        "abs_path": r["abs_path"] if "abs_path" in r.keys() else r["source_path"],
                         "line_no": r["line_no"],
                         "error_codes": r["error_codes"],
                         "body": r["body"][:max_body_chars],
@@ -365,6 +369,21 @@ def list_cards(cards_dir: Path = DEFAULT_CARDS_DIR) -> dict:
     return {"mode": "cards", "cards": cards}
 
 
+def list_raw_docs(raw_dir: Path = DEFAULT_RAW_DOCS_DIR, limit: int = 80) -> dict:
+    docs = []
+    if raw_dir.is_dir():
+        for p in sorted(raw_dir.rglob("*")):
+            if not p.is_file() or p.suffix.lower() not in RAW_DOC_EXTS:
+                continue
+            if p.parent == raw_dir and p.name == "README.md":
+                continue
+            docs.append({
+                "rel_path": str(p.relative_to(raw_dir)),
+                "abs_path": str(p.resolve()),
+            })
+    return {"mode": "raw-docs", "raw_dir": str(raw_dir), "total": len(docs), "docs": docs[:limit]}
+
+
 def _format_text(payload: dict) -> str:
     mode = payload.get("mode")
     lines: list[str] = []
@@ -374,6 +393,16 @@ def _format_text(payload: dict) -> str:
     if mode == "cards":
         for c in payload.get("cards") or []:
             lines.append(f"- {c['name']}: {c['title']} ({c['path']})")
+        return "\n".join(lines)
+
+    if mode == "raw-docs":
+        docs = payload.get("docs") or []
+        if not docs:
+            lines.append("No official raw docs synced yet. Run `python3 src/scripts/sync_ascendc_docs.py`.")
+            return "\n".join(lines)
+        lines.append(f"Official raw docs ({len(docs)}/{payload.get('total', len(docs))}):")
+        for d in docs:
+            lines.append(f"- {d['rel_path']} ({d['abs_path']})")
         return "\n".join(lines)
 
     if mode == "symbol":
@@ -394,7 +423,8 @@ def _format_text(payload: dict) -> str:
             lines.append(f"No troubleshooting card matched '{payload.get('query')}'.")
             return "\n".join(lines)
         for idx, r in enumerate(results, 1):
-            lines.append(f"[{idx}] {r['title']} > {r['section']} ({r['source_path']}:{r['line_no']})")
+            loc = r.get("abs_path") or r["source_path"]
+            lines.append(f"[{idx}] {r['title']} > {r['section']} ({loc}:{r['line_no']})")
             lines.append(r["body"])
             lines.append("")
         return "\n".join(lines).strip()
@@ -406,9 +436,10 @@ def _format_text(payload: dict) -> str:
         lines.append(f"No KB matches for '{payload.get('query')}'.")
         return "\n".join(lines)
     if docs:
-        lines.append("## Cards & Docs")
+        lines.append("## Cards & Official Docs")
         for idx, r in enumerate(docs, 1):
-            lines.append(f"[{idx}] [{r['tier']}] {r['title']} > {r['section']} ({r['source_path']}:{r['line_no']})")
+            loc = r.get("abs_path") or r["source_path"]
+            lines.append(f"[{idx}] [{r['tier']}] {r['title']} > {r['section']} ({loc}:{r['line_no']})")
             lines.append(r["body"])
             lines.append("")
     if syms:
@@ -436,19 +467,23 @@ def main() -> int:
     p_err.add_argument("query")
     p_err.add_argument("--limit", type=int, default=3)
 
-    p_sea = sub.add_parser("search", help="keyword search over T0/T1 cards, docs, and header symbols")
+    p_sea = sub.add_parser("search", help="keyword search over T0/T1 cards, official raw docs, and header symbols")
     p_sea.add_argument("query")
     p_sea.add_argument("--kind", choices=["all", "docs", "symbols"], default="all")
     p_sea.add_argument("--tier", default="")
     p_sea.add_argument("--limit", type=int, default=5)
 
     sub.add_parser("cards", help="list all distilled T0/T1 reference cards")
+    p_raw = sub.add_parser("raw-docs", help="list locally synced official raw doc files")
+    p_raw.add_argument("--limit", type=int, default=80)
 
     args = parser.parse_args()
     db_path = Path(args.db).expanduser().resolve()
 
     if args.command == "cards":
         payload = list_cards()
+    elif args.command == "raw-docs":
+        payload = list_raw_docs(limit=args.limit)
     elif args.command == "symbol":
         payload = query_symbol(db_path, args.name, kind=args.kind, limit=args.limit)
     elif args.command == "error":

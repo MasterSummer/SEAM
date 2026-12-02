@@ -21,7 +21,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent.parent
 DEFAULT_CARDS_DIR = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "cards"
+DEFAULT_RAW_DOCS_DIR = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "raw_docs"
 DEFAULT_OUTPUT_DB = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "index" / "kb.sqlite"
+RAW_DOC_EXTS = {".md", ".markdown", ".rst", ".txt"}
 DEFAULT_SKILLS = (
     REPO_ROOT / ".skills" / "ascendc-event-sync" / "SKILL.md",
     REPO_ROOT / ".skills" / "npu-kernelbench-numerics" / "SKILL.md",
@@ -361,6 +363,7 @@ def chunk_markdown(path: Path, tier: str, weight: float, base_dir: Path | None =
         sections.append((cur_section, cur_line, cur_lines))
 
     rel = str(path.relative_to(base_dir)) if base_dir and path.is_relative_to(base_dir) else str(path)
+    abs_p = str(path.resolve())
     docs: list[dict] = []
     for sec_title, start_line, sec_lines in sections:
         body = re.sub(r"\n{3,}", "\n\n", "\n".join(sec_lines)).strip()
@@ -376,11 +379,82 @@ def chunk_markdown(path: Path, tier: str, weight: float, base_dir: Path | None =
                 "tier": tier,
                 "weight": weight,
                 "source_path": rel,
+                "abs_path": abs_p,
                 "line_no": start_line,
                 "error_codes": ",".join(codes),
                 "body": part,
             })
     return docs
+
+
+def chunk_rst_or_text(path: Path, tier: str, weight: float, base_dir: Path | None = None) -> list[dict]:
+    """Chunk Sphinx .rst or plain .txt official docs by underlined headings."""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    lines = raw.splitlines()
+    doc_title = path.stem
+    sections: list[tuple[str, int, list[str]]] = []
+    cur_section = "Overview"
+    cur_line = 1
+    cur_lines: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        # RST heading: non-empty title line followed by === / --- / ~~~ / ^^^ underline of >=3 chars
+        if (
+            i + 1 < n
+            and line.strip()
+            and not line.startswith(" ")
+            and re.match(r"^[=\-~^+#*]{3,}\s*$", lines[i + 1].strip())
+            and len(lines[i + 1].strip()) >= min(3, len(line.strip()))
+        ):
+            if any(l.strip() for l in cur_lines):
+                sections.append((cur_section, cur_line, cur_lines))
+            heading = line.strip()
+            if cur_section == "Overview" and not sections and lines[i + 1].strip().startswith("="):
+                doc_title = heading
+            cur_section = heading
+            cur_line = i + 1
+            cur_lines = []
+            i += 2
+            continue
+        cur_lines.append(line)
+        i += 1
+    if any(l.strip() for l in cur_lines):
+        sections.append((cur_section, cur_line, cur_lines))
+
+    rel = str(path.relative_to(base_dir)) if base_dir and path.is_relative_to(base_dir) else str(path)
+    abs_p = str(path.resolve())
+    docs: list[dict] = []
+    for sec_title, start_line, sec_lines in sections:
+        body = re.sub(r"\n{3,}", "\n\n", "\n".join(sec_lines)).strip()
+        if not body:
+            continue
+        for part_i, part in enumerate(_split_long_markdown(body), start=1):
+            sec_label = sec_title if part_i == 1 else f"{sec_title} (part {part_i})"
+            codes = sorted(set(ERROR_CODE_RE.findall(sec_title + "\n" + part)))
+            docs.append({
+                "doc_id": f"{path.stem}#{sec_label}",
+                "title": doc_title,
+                "section": sec_label,
+                "tier": tier,
+                "weight": weight,
+                "source_path": rel,
+                "abs_path": abs_p,
+                "line_no": start_line,
+                "error_codes": ",".join(codes),
+                "body": part,
+            })
+    return docs
+
+
+def chunk_doc_file(path: Path, tier: str, weight: float, base_dir: Path | None = None) -> list[dict]:
+    if path.suffix.lower() in (".md", ".markdown"):
+        return chunk_markdown(path, tier=tier, weight=weight, base_dir=base_dir)
+    return chunk_rst_or_text(path, tier=tier, weight=weight, base_dir=base_dir)
 
 
 def _collect_headers(cann_root: Path) -> list[tuple[Path, str]]:
@@ -432,6 +506,7 @@ def _collect_headers(cann_root: Path) -> list[tuple[Path, str]]:
 def build_kb(
     output_db: Path,
     cards_dir: Path = DEFAULT_CARDS_DIR,
+    raw_docs_dir: Path | None = DEFAULT_RAW_DOCS_DIR,
     cann_include: Path | None = None,
     extra_docs: list[Path] | None = None,
     include_skills: bool = False,
@@ -454,24 +529,37 @@ def build_kb(
             all_docs.extend(chunk_markdown(md, tier=tier, weight=weight, base_dir=REPO_ROOT))
             indexed_sources.append(str(md.relative_to(REPO_ROOT)) if md.is_relative_to(REPO_ROOT) else str(md))
 
-    # 2. Existing repo .skills
+    # 2. Existing repo .skills (opt-in)
     if include_skills:
         for skill in DEFAULT_SKILLS:
             if skill.is_file():
                 all_docs.extend(chunk_markdown(skill, tier="T0_skill", weight=1.45, base_dir=REPO_ROOT))
                 indexed_sources.append(str(skill.relative_to(REPO_ROOT)))
 
-    # 3. Optional official Markdown docs (--extra-docs)
+    # 3. Auto-discovered official raw docs under knowledge/ascendc_8.3rc1/raw_docs/
+    raw_doc_files = 0
+    if raw_docs_dir and raw_docs_dir.is_dir():
+        for doc_file in sorted(raw_docs_dir.rglob("*")):
+            if not doc_file.is_file():
+                continue
+            if doc_file.parent == raw_docs_dir and doc_file.name == "README.md":
+                continue
+            if doc_file.suffix.lower() not in RAW_DOC_EXTS:
+                continue
+            all_docs.extend(chunk_doc_file(doc_file, tier="official_doc", weight=1.2, base_dir=raw_docs_dir))
+            raw_doc_files += 1
+
+    # 4. Optional additional official Markdown/RST docs (--extra-docs)
     extra_doc_files = 0
     for extra in extra_docs or []:
         extra = extra.expanduser().resolve()
-        if extra.is_file() and extra.suffix.lower() in (".md", ".markdown", ".txt"):
-            all_docs.extend(chunk_markdown(extra, tier="official_doc", weight=1.15))
+        if extra.is_file() and extra.suffix.lower() in RAW_DOC_EXTS:
+            all_docs.extend(chunk_doc_file(extra, tier="official_doc", weight=1.15))
             extra_doc_files += 1
         elif extra.is_dir():
-            for md in sorted(extra.rglob("*.md")):
-                if md.is_file():
-                    all_docs.extend(chunk_markdown(md, tier="official_doc", weight=1.15, base_dir=extra))
+            for doc_file in sorted(extra.rglob("*")):
+                if doc_file.is_file() and doc_file.suffix.lower() in RAW_DOC_EXTS:
+                    all_docs.extend(chunk_doc_file(doc_file, tier="official_doc", weight=1.15, base_dir=extra))
                     extra_doc_files += 1
 
     # 4. Local CANN 8.3.RC1 C++ headers
@@ -516,6 +604,7 @@ def build_kb(
                 tier TEXT NOT NULL,
                 weight REAL NOT NULL,
                 source_path TEXT NOT NULL,
+                abs_path TEXT NOT NULL,
                 line_no INTEGER NOT NULL,
                 error_codes TEXT NOT NULL,
                 body TEXT NOT NULL,
@@ -547,12 +636,13 @@ def build_kb(
             tokens = expand_tokens(f"{doc['title']} {doc['section']} {doc['error_codes']} {doc['body']}")
             cur.execute(
                 """
-                INSERT INTO docs(doc_id, title, section, tier, weight, source_path, line_no, error_codes, body, tokens)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO docs(doc_id, title, section, tier, weight, source_path, abs_path, line_no, error_codes, body, tokens)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     doc["doc_id"], doc["title"], doc["section"], doc["tier"], doc["weight"],
-                    doc["source_path"], doc["line_no"], doc["error_codes"], doc["body"], tokens,
+                    doc["source_path"], doc.get("abs_path") or doc["source_path"], doc["line_no"],
+                    doc["error_codes"], doc["body"], tokens,
                 ),
             )
         cur.execute("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')")
@@ -576,6 +666,7 @@ def build_kb(
             "header_files": header_files,
             "symbol_count": len(all_symbols),
             "doc_chunk_count": len(all_docs),
+            "raw_doc_files": raw_doc_files,
             "extra_doc_files": extra_doc_files,
             "card_sources": indexed_sources,
             "card_symbol_check": {
@@ -607,6 +698,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT_DB), help="output kb.sqlite path")
     parser.add_argument("--cards-dir", default=str(DEFAULT_CARDS_DIR), help="directory of distilled Markdown cards")
+    parser.add_argument("--raw-docs-dir", default=str(DEFAULT_RAW_DOCS_DIR), help="directory of official raw docs (.md/.rst/.txt)")
     parser.add_argument("--cann-include", default="", help="local CANN toolkit root or include directory (auto-detected if omitted)")
     parser.add_argument("--no-headers", action="store_true", help="skip CANN C++ header indexing")
     parser.add_argument("--include-skills", action="store_true", help="also index legacy .skills markdown files (off by default to avoid duplicating cards 04/07)")
@@ -614,14 +706,16 @@ def main() -> int:
         "--extra-docs",
         action="append",
         default=[],
-        help="extra official Markdown doc file or directory (repeatable)",
+        help="extra official Markdown/RST doc file or directory (repeatable)",
     )
     args = parser.parse_args()
 
     cann_include = None if args.no_headers else detect_cann_root(args.cann_include)
+    raw_dir = Path(args.raw_docs_dir).expanduser().resolve() if args.raw_docs_dir else None
     manifest = build_kb(
         output_db=Path(args.output).expanduser().resolve(),
         cards_dir=Path(args.cards_dir).expanduser().resolve(),
+        raw_docs_dir=raw_dir,
         cann_include=cann_include,
         extra_docs=[Path(p) for p in args.extra_docs],
         include_skills=args.include_skills,

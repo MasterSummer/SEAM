@@ -1,0 +1,4 @@
+# Downloaded official Ascend / CANN documentation stays local (not committed to SEAM)
+*
+!.gitignore
+!README.md
