@@ -212,18 +212,40 @@ def deterministic_triage(ev: dict) -> dict:
     diag_stage = str(ev.get("diagnosis_fault_stage") or "")
     attribution = str(ev.get("attribution") or "")
 
-    # Candidate fault explicitly confirmed -> do NOT misclassify as environment
+    # Candidate or reference fault explicitly confirmed -> do NOT misclassify as environment
     candidate_confirmed = (
         diag_stage in {"build", "candidate_runtime", "candidate_shape", "candidate_numerical"}
         or attribution in {"build", "candidate"}
     )
+    reference_confirmed = (
+        diag_stage == "reference"
+        or (attribution == "reference" and not candidate_confirmed)
+    )
+
+    if reference_confirmed and card_healthy is not False:
+        return {
+            "decision": "stop",
+            "reason": "reference implementation failure confirmed; switching cards or retrying will not fix reference",
+            "resume_recommended": False,
+            "extra_budget_s": 0,
+            "resume_goal": "",
+        }
+    if diag_stage == "input_gen" and card_healthy is True:
+        return {
+            "decision": "stop",
+            "reason": "input_gen failure reproduced on a healthy card (benchmark/input generator defect)",
+            "resume_recommended": False,
+            "extra_budget_s": 0,
+            "resume_goal": "",
+        }
 
     api_hit = (agent_exit not in (0, None)) and any(marker in log_tail for marker in API_MARKERS)
     env_hit = (
         card_healthy is False
-        or diag_stage in {"environment", "input_gen"}
-        or (attribution == "environment" and not candidate_confirmed)
-        or (not candidate_confirmed and any(marker in log_tail for marker in ENV_MARKERS))
+        or diag_stage == "environment"
+        or (diag_stage == "input_gen" and card_healthy is not True)
+        or (attribution == "environment" and not candidate_confirmed and not reference_confirmed)
+        or (not candidate_confirmed and not reference_confirmed and any(marker in log_tail for marker in ENV_MARKERS))
     )
 
     progress = bool(
@@ -391,9 +413,10 @@ Rules (STRICT):
 1. NEVER edit any operator source files (op_host/, op_kernel/, main.py, solution.json, definition.json, workload.jsonl).
 2. You MAY inspect `notes.md`, `feedback.jsonl`, `analysis/diagnosis.md`, `analysis/failure-card.md`, `replay.json`, `checkpoints/`, and run `python {HERE / 'device_probe.py'} --card <id> --retries 1` (or 1-UUID isolated `fast_iter.py` on a clean card if provided).
 3. Decide carefully:
+   - If `diagnosis_fault_stage` is `reference` (and the card is not unhealthy) -> `stop` (NEVER `retry_clean_card`).
    - If the task is spinning with no real progress and no promising trajectory -> `stop`.
-   - If device/stream is wedged or clean card passes where original card failed -> `retry_clean_card`.
-   - If progress is real (e.g. partial pass / close to closing / clear diagnosed bug) -> `resume` with `extra_budget_s` (3600 or 7200) and a sharp one-sentence `resume_goal`.
+   - If device/stream is wedged or clean card passes where original card failed -> `retry_clean_card` (ONLY for device/environment faults, NEVER for `candidate_*` or `reference`).
+   - If progress is real (e.g. partial pass / close to closing / clear diagnosed candidate bug) -> `resume` with `extra_budget_s` (3600 or 7200) and a sharp one-sentence `resume_goal`.
    - If exit was caused by API transport/429 outage -> `retry_api`.
 4. Write valid JSON to `{agent_out}`:
 {{
@@ -500,6 +523,24 @@ def main() -> int:
         reverted = _enforce_readonly(task, snap)
         if agent_res is not None:
             chosen = agent_res
+            # Post-LLM invariant guards: keep diagnosis_fault_stage and triage decision consistent
+            diag_stage = str(ev.get("diagnosis_fault_stage") or "")
+            card_healthy = (ev.get("card_probe") or {}).get("healthy")
+            if diag_stage == "reference" and card_healthy is not False and chosen["decision"] == "retry_clean_card":
+                chosen["decision"] = "stop"
+                chosen["resume_recommended"] = False
+                chosen["extra_budget_s"] = 0
+                chosen["resume_goal"] = ""
+                chosen["reason"] = f"guarded reference defect to stop (was retry_clean_card): {chosen['reason']}"
+            elif (
+                diag_stage in {"build", "candidate_runtime", "candidate_shape", "candidate_numerical"}
+                and card_healthy is not False
+                and chosen["decision"] == "retry_clean_card"
+            ):
+                chosen["decision"] = "resume"
+                chosen["resume_recommended"] = True
+                chosen["extra_budget_s"] = max(3600, int(chosen.get("extra_budget_s") or 3600))
+                chosen["reason"] = f"guarded candidate {diag_stage} to resume (was retry_clean_card): {chosen['reason']}"
 
     result = {
         **chosen,

@@ -35,6 +35,7 @@ class TaskState:
     bad_cards: set[int] = field(default_factory=set)
     resume: bool = False
     eval_only: bool = False
+    eval_only_retries: int = 0
     next_budget_s: int = 10800
     status: str = "queued"
     last_triage: str = ""
@@ -57,9 +58,14 @@ def decide_followup(
     max_resumes: int,
     max_total_budget: int,
     default_extra_budget: int,
+    min_repair_budget: int = 1800,
+    full_timeout: int = 2400,
 ) -> tuple[str, TaskState | None]:
     """Pure state transition from triage.json -> ('done'|'requeue'|'stop', updated_state)."""
     decision = str(triage.get("decision") or "stop")
+    ev = triage.get("evidence") or {}
+    diag_stage = str(ev.get("diagnosis_fault_stage") or "")
+    card_healthy = (ev.get("card_probe") or {}).get("healthy")
     state.last_triage = decision
 
     if decision == "done":
@@ -70,39 +76,64 @@ def decide_followup(
         state.status = "stopped"
         return "stop", None
 
+    # Guard against diagnosis/triage conflicts before scheduling another attempt
+    if diag_stage == "reference" and card_healthy is not False:
+        state.status = "stopped_reference"
+        return "stop", None
+    if (
+        decision == "retry_clean_card"
+        and diag_stage in {"build", "candidate_runtime", "candidate_shape", "candidate_numerical"}
+        and card_healthy is not False
+    ):
+        decision = "resume"
+
     if state.attempts > max_resumes:
         state.status = "stopped_max_resumes"
         return "stop", None
 
     remaining_cap = max_total_budget - state.total_budget_used
+    reserve = max(0, int(full_timeout))
+    usable_budget = remaining_cap - reserve
+    min_budget = max(600, int(min_repair_budget))
+
     if decision == "retry_clean_card":
         state.bad_cards.add(card)
-        ev = triage.get("evidence") or {}
         has_solution = bool(ev.get("solution") or ev.get("has_best"))
         build_ok = ev.get("build_gate") in (None, 0)
-        if has_solution and build_ok and ev.get("full_exit") not in (2, 4):
+        can_eval_only = (
+            has_solution
+            and build_ok
+            and ev.get("full_exit") not in (2, 4)
+            and state.eval_only_retries < 1
+            and (diag_stage in {"", "environment"} or card_healthy is False)
+        )
+        if can_eval_only:
+            if remaining_cap < reserve and remaining_cap < 600:
+                state.status = "stopped_budget_cap"
+                return "stop", None
             state.eval_only = True
+            state.eval_only_retries += 1
             state.resume = True
             state.next_budget_s = 0
         else:
-            if remaining_cap < 600:
+            if usable_budget < min_budget:
                 state.status = "stopped_budget_cap"
                 return "stop", None
             state.eval_only = False
             state.resume = True
             req = int(triage.get("extra_budget_s") or default_extra_budget)
-            state.next_budget_s = min(remaining_cap, max(600, req))
+            state.next_budget_s = min(usable_budget, max(min_budget, req))
         state.status = "requeued_clean_card"
         return "requeue", state
 
     if decision in {"resume", "retry_api"}:
-        if remaining_cap < 600:
+        if usable_budget < min_budget:
             state.status = "stopped_budget_cap"
             return "stop", None
         req = int(triage.get("extra_budget_s") or default_extra_budget)
         state.eval_only = False
         state.resume = True
-        state.next_budget_s = min(remaining_cap, max(600, req))
+        state.next_budget_s = min(usable_budget, max(min_budget, req))
         state.status = f"requeued_{decision}"
         return "requeue", state
 
@@ -148,6 +179,7 @@ def main() -> int:
     parser.add_argument("--api-key-env", default=os.environ.get("SEAM_API_KEY_ENV", "CHUANGZHI_KEY"))
     parser.add_argument("--initial-budget", type=int, default=10800)
     parser.add_argument("--extra-budget", type=int, default=3600)
+    parser.add_argument("--min-repair-budget", type=int, default=1800)
     parser.add_argument("--max-total-budget", type=int, default=21600)
     parser.add_argument("--full-timeout", type=int, default=2400)
     parser.add_argument("--max-resumes", type=int, default=2)
@@ -256,8 +288,7 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 code = 124
             dur = int(time.time() - started)
-            if not task_state.eval_only:
-                task_state.total_budget_used += dur
+            task_state.total_budget_used += dur
 
             triage = read_json(task_state.out_dir / "workspace" / "triage.json")
             action, next_state = decide_followup(
@@ -267,6 +298,8 @@ def main() -> int:
                 max_resumes=args.max_resumes,
                 max_total_budget=args.max_total_budget,
                 default_extra_budget=args.extra_budget,
+                min_repair_budget=args.min_repair_budget,
+                full_timeout=args.full_timeout,
             )
             emit("END", card, task_state.level, task_state.name, f"attempt={task_state.attempts}",
                  f"exit={code}", f"dur={dur}s", f"triage={task_state.last_triage}",

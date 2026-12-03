@@ -1231,6 +1231,90 @@ def test_run_operator_agent_in_budget_repair_loop_triggers_once_and_records_roun
     assert len(calls) == 3
 
 
+def test_triage_and_scheduler_unified_contract_eval_only_cap_and_budget_reserve(tmp_path: Path):
+    ta = _load_script("triage_agent")
+    sched = _load_script("schedule_operator_runs")
+
+    # 1. TopKTopP regression: diagnosis_fault_stage='reference' must STOP even if log_tail has ENV_MARKERS
+    ev_ref = {
+        "operator_passed": False,
+        "diagnosis_fault_stage": "reference",
+        "attribution": "environment",
+        "solution": True,
+        "full_passed": 1,
+        "full_total": 50,
+        "card_probe": {"probed": True, "healthy": True},
+        "_log_tail": "rtstreamsynchronizewithtimeout device fault",
+    }
+    res_ref = ta.deterministic_triage(ev_ref)
+    assert res_ref["decision"] == "stop"
+
+    # input_gen on healthy card -> stop (not infinite retry_clean_card)
+    ev_ig = {**ev_ref, "diagnosis_fault_stage": "input_gen", "attribution": "environment"}
+    assert ta.deterministic_triage(ev_ig)["decision"] == "stop"
+
+    # Scheduler also guards reference defect even if stale/LLM triage emitted retry_clean_card
+    st_ref = sched.TaskState(level="level2", name="TopKTopP", out_dir=tmp_path / "topk", attempts=1, total_budget_used=3600)
+    act_ref, nxt_ref = sched.decide_followup(
+        st_ref,
+        {"decision": "retry_clean_card", "evidence": {"solution": True, "build_gate": 0, "full_exit": 1, "diagnosis_fault_stage": "reference"}},
+        card=0, max_resumes=2, max_total_budget=21600, default_extra_budget=3600,
+    )
+    assert act_ref == "stop" and nxt_ref is None
+    assert st_ref.status == "stopped_reference"
+
+    # 2. Candidate numerical + retry_clean_card -> coerced to resume with real budget (NEVER eval_only)
+    st_cand = sched.TaskState(level="level3", name="BatchMatmul", out_dir=tmp_path / "bmm", attempts=1, total_budget_used=3600)
+    act_c, nxt_c = sched.decide_followup(
+        st_cand,
+        {"decision": "retry_clean_card", "extra_budget_s": 3600,
+         "evidence": {"solution": True, "build_gate": 0, "full_exit": 1, "diagnosis_fault_stage": "candidate_numerical"}},
+        card=1, max_resumes=2, max_total_budget=21600, default_extra_budget=3600,
+        min_repair_budget=1800, full_timeout=2400,
+    )
+    assert act_c == "requeue" and nxt_c is not None
+    assert nxt_c.eval_only is False
+    assert nxt_c.next_budget_s == 3600
+
+    # True environment retry_clean_card allows eval_only at most ONCE
+    st_env = sched.TaskState(level="level1", name="Adain", out_dir=tmp_path / "adain", attempts=1, total_budget_used=3600)
+    env_triage = {"decision": "retry_clean_card", "extra_budget_s": 3600,
+                  "evidence": {"solution": True, "build_gate": 0, "full_exit": 1, "diagnosis_fault_stage": "environment"}}
+    act_e1, nxt_e1 = sched.decide_followup(
+        st_env, env_triage, card=0, max_resumes=3, max_total_budget=21600, default_extra_budget=3600,
+    )
+    assert act_e1 == "requeue" and nxt_e1 is not None and nxt_e1.eval_only is True and nxt_e1.eval_only_retries == 1
+    nxt_e1.attempts += 1
+    act_e2, nxt_e2 = sched.decide_followup(
+        nxt_e1, env_triage, card=1, max_resumes=3, max_total_budget=21600, default_extra_budget=3600,
+    )
+    assert act_e2 == "requeue" and nxt_e2 is not None and nxt_e2.eval_only is False and nxt_e2.next_budget_s >= 1800
+
+    # 3. Interpolate regression: remaining_cap=2209s with full_timeout=2400s -> stop_budget_cap!
+    st_interp = sched.TaskState(level="level1", name="Interpolate", out_dir=tmp_path / "interp", attempts=2, total_budget_used=19391)
+    act_i, nxt_i = sched.decide_followup(
+        st_interp,
+        {"decision": "resume", "extra_budget_s": 3600, "evidence": {"diagnosis_fault_stage": "candidate_numerical"}},
+        card=5, max_resumes=3, max_total_budget=21600, default_extra_budget=3600,
+        min_repair_budget=1800, full_timeout=2400,
+    )
+    assert act_i == "stop" and nxt_i is None
+    assert st_interp.status == "stopped_budget_cap"
+
+    # Budget cap reserves full_timeout so next_budget_s + full_timeout <= remaining_cap
+    st_cap = sched.TaskState(level="level1", name="Gather", out_dir=tmp_path / "gather", attempts=1, total_budget_used=15000)
+    act_g, nxt_g = sched.decide_followup(
+        st_cap,
+        {"decision": "resume", "extra_budget_s": 7200, "evidence": {"diagnosis_fault_stage": "candidate_numerical"}},
+        card=2, max_resumes=2, max_total_budget=21600, default_extra_budget=3600,
+        min_repair_budget=1800, full_timeout=2400,
+    )
+    assert act_g == "requeue" and nxt_g is not None
+    assert nxt_g.next_budget_s == 4200
+    assert nxt_g.next_budget_s + 2400 <= (21600 - 15000)
+
+
+
 
 
 
