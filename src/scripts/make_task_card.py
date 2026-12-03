@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import importlib.util
 import json
+import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -87,7 +90,183 @@ def classify(workload: dict) -> dict:
     }
 
 
-def make_card(task: Path, output: Path) -> dict:
+def _split_op_tokens(op_name: str) -> list[str]:
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", op_name or "")
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
+    spaced = re.sub(r"[_\-]+", " ", spaced)
+    return [tok for tok in spaced.split() if tok]
+
+
+def _load_query_kb():
+    qpath = Path(__file__).resolve().with_name("query_kb.py")
+    if not qpath.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("_seam_query_kb", qpath)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def build_kb_context(
+    op_name: str,
+    boundary_profile: dict,
+    output: Path,
+    db_path: Path | None = None,
+) -> dict:
+    """Preload task-specific CANN 8.3.RC1 KB context (cards + manifest + matched examples & docs)."""
+    repo_root = Path(__file__).resolve().parents[2]
+    kb_root = repo_root / "knowledge" / "ascendc_8.3rc1"
+    cards_dir = kb_root / "cards"
+    query_script = Path(__file__).resolve().with_name("query_kb.py")
+    lowered = (op_name or "").lower()
+
+    has_tail_any = bool(boundary_profile.get("has_tail"))
+    has_non_last_any = bool(boundary_profile.get("has_non_last"))
+    int32_risk = bool(boundary_profile.get("int32_risk"))
+    ub_row_risk = bool(boundary_profile.get("ub_row_risk"))
+
+    # 1. Select relevant T0/T1 distilled cards
+    relevant_cards: list[tuple[str, Path]] = [
+        ("Registration & Tiling", cards_dir / "03_tiling_and_registration.md"),
+    ]
+    if has_tail_any or has_non_last_any:
+        relevant_cards.append(("32B Alignment, DataCopyPad & Non-last Dim", cards_dir / "02_datacopy_tail_alignment.md"))
+    if int32_risk or ub_row_risk:
+        relevant_cards.append(("910B UB Budget, int64 Addressing & Workspace", cards_dir / "01_hardware_910b_specs.md"))
+    if any(tok in lowered for tok in ("matmul", "gemm", "linear", "attn", "attention", "ffn", "mamba", "conv")):
+        relevant_cards.append(("Matmul API, HF32 vs FP32 & Split-K", cards_dir / "05_matmul_hf32_fp32_splitk.md"))
+        relevant_cards.append(("Sync, EventID & Mix-Core (AIC+AIV)", cards_dir / "04_sync_and_mix_core.md"))
+    relevant_cards.append(("General Numerics & Edge Patterns", cards_dir / "07_general_coding_patterns.md"))
+    relevant_cards.append(("Error Codes (507014/507015/507033/507034) & mssanitizer", cards_dir / "06_error_codes_and_sanitizer.md"))
+
+    # 2. Pre-query local kb.sqlite (examples + official docs)
+    resolved_db = db_path or Path(os.environ.get("SEAM_ASCENDC_KB", str(kb_root / "index" / "kb.sqlite"))).expanduser()
+    manifest_path = resolved_db.parent / "manifest.json"
+    manifest: dict = {}
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            manifest = {}
+
+    matched_examples: list[dict] = []
+    matched_docs: list[dict] = []
+    tokens = _split_op_tokens(op_name)
+    snake_name = "_".join(t.lower() for t in tokens) if tokens else lowered
+    spaced_name = " ".join(tokens) if tokens else op_name
+
+    qmod = _load_query_kb()
+    if qmod is not None and resolved_db.is_file():
+        seen_ex: set[str] = set()
+        ex_queries = [op_name, snake_name, spaced_name]
+        # Also try meaningful suffix/core tokens (e.g. BatchMatmul -> matmul, MoeFinalizeRouting -> moe_finalize)
+        if len(tokens) >= 2:
+            ex_queries.append("_".join(t.lower() for t in tokens[:2]))
+            ex_queries.append(tokens[-1].lower())
+        for q in ex_queries:
+            if not q or len(matched_examples) >= 6:
+                break
+            try:
+                res = qmod.query_example(resolved_db, q, limit=6)
+            except Exception:  # noqa: BLE001
+                continue
+            for item in res.get("results") or []:
+                ap = str(item.get("abs_path") or "")
+                if ap and ap not in seen_ex:
+                    seen_ex.add(ap)
+                    matched_examples.append(item)
+                    if len(matched_examples) >= 6:
+                        break
+        try:
+            doc_res = qmod.query_search(resolved_db, f"{spaced_name} Ascend C", kind="docs", limit=4)
+            matched_docs = list(doc_res.get("docs") or [])[:4]
+        except Exception:  # noqa: BLE001
+            matched_docs = []
+
+    # 3. Render task_card/kb_context.md (hierarchy: cards -> manifest -> preloaded examples/docs -> query_kb CLI)
+    ctx: list[str] = [
+        f"# Preloaded Ascend C 8.3.RC1 KB Context ({op_name})",
+        "",
+        "Lookup hierarchy: **T0/T1 cards -> manifest -> `query_kb.py` -> official raw_docs / raw_examples**.",
+        "",
+        "## 1. Relevant T0/T1 Reference Cards (read before coding)",
+        "",
+    ]
+    for label, cpath in relevant_cards:
+        ctx.append(f"- {label}: `{cpath}`")
+
+    ctx += ["", "## 2. Local KB Index Status (manifest)", ""]
+    if resolved_db.is_file():
+        ctx.append(
+            f"- db: `{resolved_db}` | CANN: `{manifest.get('cann_version', 'unknown')}` | "
+            f"headers: `{manifest.get('header_files', '?')}` (`{manifest.get('symbol_count', '?')}` symbols) | "
+            f"docs: `{manifest.get('doc_chunk_count', '?')}` chunks (`{manifest.get('raw_doc_files', '?')}` raw files) | "
+            f"examples: `{manifest.get('example_file_count', '?')}` files"
+        )
+    else:
+        ctx.append(f"- db not built yet (`{resolved_db}`); use the cards above or build via `build_ascendc_kb.py`.")
+
+    ctx += ["", "## 3. Preloaded Official Operator Library & Example Matches", ""]
+    if matched_examples:
+        for ex in matched_examples:
+            apis = f" | APIs: `{ex['api_calls']}`" if ex.get("api_calls") else ""
+            ctx.append(f"- **[{ex.get('repo')}] `{ex.get('op_name')}` ({ex.get('role')})** -> `{ex.get('abs_path')}`{apis}")
+    else:
+        ctx.append(
+            f"- No direct operator-name hit for `{op_name}` in `examples` table. "
+            f"Run `python3 {query_script} example \"<related_op_or_api>\"` before coding."
+        )
+
+    if matched_docs:
+        ctx += ["", "## 4. Preloaded Official Docs & Card Hits", ""]
+        for d in matched_docs:
+            loc = d.get("abs_path") or d.get("source_path") or ""
+            snippet = " ".join(str(d.get("body") or "").split())[:220]
+            ctx.append(f"- **[{d.get('tier')}] {d.get('title')} > {d.get('section')}** (`{loc}:{d.get('line_no')}`): {snippet}")
+
+    ctx += [
+        "",
+        "## 5. Required `query_kb.py` Commands (log queries + key findings in `research.md`)",
+        "",
+        "```bash",
+        f"python3 {query_script} example \"{op_name}\" --limit 6",
+        f"python3 {query_script} symbol <StructOrAPI>      # verify exact CANN 8.3.RC1 header signature before using or on compile error",
+        f"python3 {query_script} error <507015|507014|msg> # run immediately on runtime/timeout/sanitizer failure",
+        f"python3 {query_script} search \"{spaced_name}\"   # search cards & official CANN raw docs",
+        "```",
+        "",
+    ]
+    output.mkdir(parents=True, exist_ok=True)
+    ctx_path = output / "kb_context.md"
+    ctx_path.write_text("\n".join(ctx), encoding="utf-8")
+
+    # Keep kb_hints.md synchronized and pointing to kb_context.md for backward compatibility
+    hints_lines = [
+        f"# Ascend C 8.3.RC1 KB Pointers ({op_name})",
+        "",
+        f"Read full preloaded context first: `{ctx_path}`",
+        "",
+        "Use `query_kb.py symbol/error/search/example` (do NOT guess CANN 7.x/8.0 APIs or grep the entire include tree).",
+        "",
+        "Relevant reference cards:",
+        *[f"- {label}: `{cpath}`" for label, cpath in relevant_cards],
+    ]
+    if matched_examples:
+        hints_lines += ["", "Top preloaded official examples:"]
+        for ex in matched_examples[:3]:
+            hints_lines.append(f"- [{ex.get('repo')}] `{ex.get('op_name')}` ({ex.get('role')}): `{ex.get('abs_path')}`")
+    (output / "kb_hints.md").write_text("\n".join(hints_lines) + "\n", encoding="utf-8")
+    return {
+        "kb_context": str(ctx_path),
+        "kb_ready": resolved_db.is_file(),
+        "matched_examples": len(matched_examples),
+        "matched_docs": len(matched_docs),
+    }
+
+
+def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
     definition = json.loads((task / "definition.json").read_text(encoding="utf-8"))
     workloads = load_workloads(task)
     output.mkdir(parents=True, exist_ok=True)
@@ -285,27 +464,8 @@ def make_card(task: Path, output: Path) -> dict:
     checklist += ["", "Run `review_solution.py --task <workspace>` before final full.", ""]
     (output / "checklist.md").write_text("\n".join(checklist), encoding="utf-8")
 
-    # Compact KB card pointers tailored to this task's boundary profile (no prompt bloat)
-    kb_dir = Path(__file__).resolve().parents[2] / "knowledge" / "ascendc_8.3rc1" / "cards"
-    kb_lines = [
-        "# Ascend C 8.3.RC1 KB Pointers",
-        "",
-        "Use `python3 <repo>/src/scripts/query_kb.py symbol <Name>` to inspect exact local CANN 8.3.RC1",
-        "header definitions (do NOT guess CANN 7.x/8.0 APIs or grep the entire include tree).",
-        "",
-        "Relevant reference cards for this task:",
-        f"- Registration & Tiling: `{kb_dir / '03_tiling_and_registration.md'}`",
-    ]
-    if has_tail_any or has_non_last_any:
-        kb_lines.append(f"- 32B Alignment, DataCopyPad & Non-last Dim: `{kb_dir / '02_datacopy_tail_alignment.md'}`")
-    if int32_risk or ub_row_risk:
-        kb_lines.append(f"- 910B UB Budget, int64 Addressing & Workspace: `{kb_dir / '01_hardware_910b_specs.md'}`")
-    if any(tok in lowered for tok in ("matmul", "gemm", "linear", "attn", "attention", "ffn", "mamba", "conv")):
-        kb_lines.append(f"- Matmul API, HF32 vs FP32 & Split-K: `{kb_dir / '05_matmul_hf32_fp32_splitk.md'}`")
-        kb_lines.append(f"- Sync, EventID & Mix-Core (AIC+AIV): `{kb_dir / '04_sync_and_mix_core.md'}`")
-    kb_lines.append(f"- General Numerics & Edge Patterns: `{kb_dir / '07_general_coding_patterns.md'}`")
-    kb_lines.append(f"- Error Codes (507014/507015/507033/507034) & mssanitizer: `{kb_dir / '06_error_codes_and_sanitizer.md'}`")
-    (output / "kb_hints.md").write_text("\n".join(kb_lines) + "\n", encoding="utf-8")
+    # Preload task-specific KB context (cards + manifest + matched official examples & docs)
+    build_kb_context(op_name, boundary_profile, output, db_path=db_path)
 
     # Required local cases ordered in 4 tiers (smallest-to-largest):
     # Tier 1: tiny; Tier 2: small edge (empty/tail/non_last/dtype/scalar);
@@ -460,10 +620,21 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", required=True)
     parser.add_argument("--output", default="")
+    parser.add_argument("--kb-db", default="")
+    parser.add_argument("--refresh-kb-only", action="store_true", help="only refresh task_card/kb_context.md and kb_hints.md")
     args = parser.parse_args()
     task = Path(args.task).expanduser().resolve()
     output = Path(args.output).expanduser().resolve() if args.output else task / "task_card"
-    metadata = make_card(task, output)
+    db_path = Path(args.kb_db).expanduser().resolve() if args.kb_db else None
+    if args.refresh_kb_only:
+        definition = json.loads((task / "definition.json").read_text(encoding="utf-8"))
+        op_name = str(definition.get("name") or task.name)
+        bp_path = output / "boundary_profile.json"
+        boundary_profile = json.loads(bp_path.read_text(encoding="utf-8")) if bp_path.is_file() else {}
+        info = build_kb_context(op_name, boundary_profile, output, db_path=db_path)
+        print(json.dumps({"status": "success", "output": str(output), **info}, ensure_ascii=False))
+        return 0
+    metadata = make_card(task, output, db_path=db_path)
     print(json.dumps({"status": "success", "output": str(output), **metadata}, ensure_ascii=False))
     return 0
 

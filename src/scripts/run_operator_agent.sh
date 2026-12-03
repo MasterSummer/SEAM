@@ -36,6 +36,8 @@ Options:
   --no-diagnose-agent        Disable autonomous dsh inside post-run diagnose_agent.py
   --no-triage-agent          Disable autonomous dsh inside post-run triage_agent.py
   --no-sanitize              Disable conditional mssanitizer inside post-run diagnosis
+  --repair-rounds N          In-budget diagnose->repair->full closed-loop rounds (default 1)
+  --min-repair-budget SEC    Minimum remaining budget to start a repair round (default 900)
   -h, --help
 USAGE
 }
@@ -58,6 +60,8 @@ SKIP_REF_AUDIT=0
 NO_DIAGNOSE_AGENT=0
 NO_TRIAGE_AGENT=0
 NO_SANITIZE=0
+REPAIR_ROUNDS="${SEAM_REPAIR_ROUNDS:-1}"
+MIN_REPAIR_BUDGET="${SEAM_MIN_REPAIR_BUDGET:-900}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -79,6 +83,8 @@ while [[ $# -gt 0 ]]; do
     --no-diagnose-agent) NO_DIAGNOSE_AGENT=1; shift ;;
     --no-triage-agent) NO_TRIAGE_AGENT=1; shift ;;
     --no-sanitize) NO_SANITIZE=1; shift ;;
+    --repair-rounds) REPAIR_ROUNDS="$2"; shift 2 ;;
+    --min-repair-budget) MIN_REPAIR_BUDGET="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -160,12 +166,8 @@ open(path, 'w').write(json.dumps({"failed_uuids": items}, ensure_ascii=False) + 
 PY
 fi
 
-if [[ ! -d "$WORKSPACE/task_card" || ! -f "$WORKSPACE/task_card/boundary_profile.json" ]]; then
-  python3 "$REPO_ROOT/src/scripts/make_task_card.py" \
-    --task "$TASK_DIR" --output "$WORKSPACE/task_card" >> "$OUT/agent.log" 2>&1
-fi
-
-# Auto-build local CANN 8.3.RC1 KB index once with file lock (safe for 8 concurrent cards).
+# Auto-build local CANN 8.3.RC1 KB index once with file lock (safe for 8 concurrent cards),
+# BEFORE make_task_card.py so task_card/kb_context.md can preload matched official examples & docs.
 KB_DB_PATH="${SEAM_ASCENDC_KB:-$REPO_ROOT/knowledge/ascendc_8.3rc1/index/kb.sqlite}"
 if [[ "${SEAM_SKIP_KB_BUILD:-0}" != "1" && ! -f "$KB_DB_PATH" ]]; then
   python3 - "$REPO_ROOT/src/scripts/build_ascendc_kb.py" "$KB_DB_PATH" >> "$OUT/agent.log" 2>&1 <<'PY' || true
@@ -178,6 +180,15 @@ with open(db_path.parent / ".build.lock", "w") as lf:
     if not db_path.is_file():
         subprocess.run([sys.executable, script, "--output", str(db_path)], check=False)
 PY
+fi
+
+if [[ ! -d "$WORKSPACE/task_card" || ! -f "$WORKSPACE/task_card/boundary_profile.json" ]]; then
+  python3 "$REPO_ROOT/src/scripts/make_task_card.py" \
+    --task "$TASK_DIR" --output "$WORKSPACE/task_card" --kb-db "$KB_DB_PATH" >> "$OUT/agent.log" 2>&1
+else
+  # Always refresh task_card/kb_context.md and kb_hints.md (critical for --resume workspaces!)
+  python3 "$REPO_ROOT/src/scripts/make_task_card.py" \
+    --task "$WORKSPACE" --output "$WORKSPACE/task_card" --kb-db "$KB_DB_PATH" --refresh-kb-only >> "$OUT/agent.log" 2>&1 || true
 fi
 
 if [[ "$ENSURE_KEY" == "1" && -z "${!API_KEY_ENV:-}" ]]; then
@@ -193,11 +204,11 @@ write_run_json() {
   local ref_status="${2:-}"
   python3 - "$OUT/run.json" "$RUN_ID" "$TASK_NAME" "$ATTEMPTS" "$RC" "$DUR" \
     "$REVIEW_RC" "$BUILD_GATE" "$triage_dec" "$FULL_RC" "$FULL_DUR" \
-    "$WORKSPACE" "$ref_status" "$RESUME" "$EVAL_ONLY" <<'PY'
+    "$WORKSPACE" "$ref_status" "$RESUME" "$EVAL_ONLY" "$REPAIR_ROUNDS_USED" <<'PY'
 import json, sys
 (
     path, run_id, task, attempts, rc, dur, review_rc, build_gate,
-    triage_dec, full_rc, full_dur, workspace, ref_status, resume, eval_only,
+    triage_dec, full_rc, full_dur, workspace, ref_status, resume, eval_only, repair_rounds_used,
 ) = sys.argv[1:]
 data = {
     "run_id": run_id,
@@ -211,6 +222,7 @@ data = {
     "triage_decision": triage_dec,
     "full_exit": int(full_rc),
     "full_duration_s": int(full_dur),
+    "repair_rounds_used": int(repair_rounds_used),
     "resume": bool(int(resume)),
     "eval_only": bool(int(eval_only)),
     "workspace": workspace,
@@ -242,6 +254,7 @@ REVIEW_RC=0
 BUILD_GATE=0
 FULL_RC=2
 FULL_DUR=0
+REPAIR_ROUNDS_USED=0
 
 if [[ "$REF_AUDIT_RC" -eq 2 || "$REF_AUDIT_STATUS" == "all_failed" ]]; then
   echo "early stop: pre-flight reference audit failed on all sampled cases" >> "$OUT/agent.log"
@@ -292,8 +305,9 @@ if [[ "$RESUME" == "1" && "$EVAL_ONLY" != "1" ]]; then
   RESUME_GOAL=$(python3 -c "import json; print(json.load(open('$WORKSPACE/triage.json')).get('resume_goal',''))" 2>/dev/null || true)
   RESUME_SECTION="
 RESUME MODE (continue from existing workspace — DO NOT restart from scratch):
-- Read notes.md, experiments.md, triage.json, replay.json, analysis/diagnosis.md, analysis/failure-card.md, and existing checkpoints/ or best/ FIRST.
+- Read analysis/diagnosis.md, analysis/failure-card.md, replay.json, triage.json, task_card/kb_context.md, notes.md, and existing checkpoints/ or best/ FIRST.
 - Resume goal from triage: ${RESUME_GOAL:-close remaining failures in replay.json}
+- Before editing op_host/op_kernel, run at least one query_kb.py (example/symbol/error) relevant to the diagnosed failure and record the query + takeaway in research.md.
 - Preserve passing cases; fix only the diagnosed root cause and verify on failing + passing cases before full.
 "
 fi
@@ -341,7 +355,7 @@ Rules:
 0. Preflight first: run 'ls -l /dev/davinci$DEVICE' and a tiny
    'python -c "import torch,torch_npu; print(torch.npu.is_available(), torch.npu.device_count())"'.
    If the device is not visible, stop and report an environment blocker immediately.
-1. Read task_card/checklist.md, task_card/boundary_profile.json, task_card/kb_hints.md, task_card/reference_audit.md (if present),
+1. Read task_card/checklist.md, task_card/boundary_profile.json, task_card/kb_context.md (preloaded CANN 8.3.RC1 cards, manifest & official operator examples), task_card/reference_audit.md (if present),
    invalid_rules.md, api_desc.md, cases.csv, and required_cases.csv first, then definition.json and workload.jsonl.
    If task_card/reference_audit.md flags UUIDs as reference_nan_inf/reference_error, do NOT distort candidate math to match a broken reference.
 2. Write a valid KernelBench solution.json plus main.py / op_host / op_kernel.
@@ -359,9 +373,10 @@ Rules:
    - If two consecutive iterations yield no new evidence, invoke `diagnose_agent.py` or escalate with the unknown list.
    - Before final full: run `review_solution.py` (fix every critical item), verify workspace/blockDim/UB sizes, and pass tiny + largest without RUNTIME_ERROR.
    - After a failed full, read `replay.json` and fix those UUIDs locally before re-running full.
-5. Research & KB discipline:
-   - Prefer `query_kb.py symbol/error/search/example` over scanning CANN headers or guessing CANN 7.x/8.0 APIs.
-   - Avoid broad multi-file scanning; if 3+ consecutive read/grep calls occur, move to write/build/test.
+5. Research & KB discipline (REQUIRED triggers — follow cards -> manifest -> query_kb.py -> raw_docs/raw_examples):
+   - BEFORE writing or rewriting op_host/op_kernel: read task_card/kb_context.md and run at least ONE `query_kb.py example "<op_or_api>"` or `query_kb.py symbol <StructOrAPI>` lookup; record the query and takeaway in `research.md` (`review_solution.py` checks this).
+   - ON ANY compile error (missing member/overload) or runtime/timeout code (`507xxx`): inspect `kb_hints` returned by `fast_iter.py` and run `query_kb.py symbol <Name>` or `query_kb.py error <Code>` BEFORE guessing or editing.
+   - `query_kb.py` and reading `task_card/kb_context.md` / `cards/*.md` do NOT count toward the anti-wandering limit; only avoid blind scanning of `/usr/local/Ascend/...` (if 3+ consecutive unfocused greps occur, move to write/build/test).
    - Use `diagnose_agent.py` for failure root-cause diagnosis; use `subagent` only for narrow read-only lookups (<=10 lines, parent owns all edits).
 6. Read full feedback JSON (all failures, stage, bad_dims/error_pattern, build status, coverage, diff_from_best). Performance is not required.
 7. Budget pacing: 50% buildable candidate; 75% gate pass; 90% run full or preserve best candidate. Do not modify definition.json or workload.jsonl.
@@ -385,6 +400,7 @@ if [[ "$EVAL_ONLY" != "1" ]]; then
     cd "$WORKSPACE"
     export TMPDIR="$RUNTIME_TMP" SEAM_AGENT_TMPDIR="$RUNTIME_TMP"
     export ASCEND_RT_VISIBLE_DEVICES="$DEVICE"
+    export SEAM_ASCENDC_KB="$KB_DB_PATH"
     export SEAM_PROVIDER="$PROVIDER" SEAM_MODEL="$MODEL" SEAM_BASE_URL="$BASE_URL" SEAM_API_KEY_ENV="$API_KEY_ENV" SEAM_DSH_PROFILE="$PROFILE"
     # bwrap's fresh /dev hides davinci nodes; this profile is trusted and needs NPU access.
     export DSH_PERMISSION_MODE="${SEAM_DSH_PERMISSION_MODE:-danger-full-access}"
@@ -414,6 +430,7 @@ RETRY
         cd "$WORKSPACE"
         export TMPDIR="$RUNTIME_TMP" SEAM_AGENT_TMPDIR="$RUNTIME_TMP"
         export ASCEND_RT_VISIBLE_DEVICES="$DEVICE"
+        export SEAM_ASCENDC_KB="$KB_DB_PATH"
         export SEAM_PROVIDER="$PROVIDER" SEAM_MODEL="$MODEL" SEAM_BASE_URL="$BASE_URL" SEAM_API_KEY_ENV="$API_KEY_ENV" SEAM_DSH_PROFILE="$PROFILE"
         export DSH_PERMISSION_MODE="${SEAM_DSH_PERMISSION_MODE:-danger-full-access}"
         export NO_PROXY='127.0.0.1,localhost,::1' no_proxy='127.0.0.1,localhost,::1'
@@ -427,101 +444,188 @@ RETRY
 fi
 DUR=$(( $(date +%s) - START ))
 
-# Review workspace solution if present.
-if [[ -f "$WORKSPACE/solution.json" ]]; then
-  echo "implementation review..." >> "$OUT/agent.log"
-  python3 "$REPO_ROOT/src/scripts/review_solution.py" \
-    --task "$WORKSPACE" --output "$WORKSPACE/review.json" >> "$OUT/agent.log" 2>&1 || REVIEW_RC=$?
-fi
+run_final_eval_and_diagnose() {
+  REVIEW_RC=0
+  BUILD_GATE=0
+  FULL_RC=2
+  FULL_DUR=0
+  IS_PASS=0
 
-# Choose FINAL_SOLUTION and validate IT in the final build gate so a broken late edit
-# to workspace/solution.json never blocks an already-valid best/solution.json.
-BEST_IS_PERFECT=0
-if [[ -f "$WORKSPACE/best/score.json" && -f "$WORKSPACE/best/solution.json" ]]; then
-  BEST_IS_PERFECT=$(python3 -c "import json; d=json.load(open('$WORKSPACE/best/score.json')); print(1 if float(d.get('workload_pass_rate') or 0) >= 1.0 and int(d.get('passed_workloads') or 0) > 0 else 0)" 2>/dev/null || echo 0)
-fi
+  # Review workspace solution if present.
+  if [[ -f "$WORKSPACE/solution.json" ]]; then
+    echo "implementation review..." >> "$OUT/agent.log"
+    python3 "$REPO_ROOT/src/scripts/review_solution.py" \
+      --task "$WORKSPACE" --output "$WORKSPACE/review.json" >> "$OUT/agent.log" 2>&1 || REVIEW_RC=$?
+  fi
 
-FINAL_SOLUTION=""
-BUILD_GATE=0
-if [[ "$BEST_IS_PERFECT" == "1" ]]; then
-  FINAL_SOLUTION="$WORKSPACE/best/solution.json"
-  echo "final build gate (perfect best/solution.json)..." >> "$OUT/agent.log"
-  TMPDIR="$RUNTIME_TMP" python3 "$REPO_ROOT/src/scripts/fast_iter.py" bootstrap \
-    --task "$WORKSPACE" --solution "$FINAL_SOLUTION" --timeout 600 \
-    >> "$OUT/agent.log" 2>&1 || BUILD_GATE=$?
-elif [[ -f "$WORKSPACE/solution.json" ]]; then
-  FINAL_SOLUTION="$WORKSPACE/solution.json"
-  echo "final build gate (workspace/solution.json)..." >> "$OUT/agent.log"
-  TMPDIR="$RUNTIME_TMP" python3 "$REPO_ROOT/src/scripts/fast_iter.py" bootstrap \
-    --task "$WORKSPACE" --solution "$FINAL_SOLUTION" --timeout 600 \
-    >> "$OUT/agent.log" 2>&1 || BUILD_GATE=$?
-  if [[ "$BUILD_GATE" -ne 0 && -f "$WORKSPACE/best/solution.json" ]]; then
-    echo "workspace/solution.json failed build gate; falling back to best/solution.json..." >> "$OUT/agent.log"
+  # Choose FINAL_SOLUTION and validate IT in the final build gate so a broken late edit
+  # to workspace/solution.json never blocks an already-valid best/solution.json.
+  BEST_IS_PERFECT=0
+  if [[ -f "$WORKSPACE/best/score.json" && -f "$WORKSPACE/best/solution.json" ]]; then
+    BEST_IS_PERFECT=$(python3 -c "import json; d=json.load(open('$WORKSPACE/best/score.json')); print(1 if float(d.get('workload_pass_rate') or 0) >= 1.0 and int(d.get('passed_workloads') or 0) > 0 else 0)" 2>/dev/null || echo 0)
+  fi
+
+  FINAL_SOLUTION=""
+  if [[ "$BEST_IS_PERFECT" == "1" ]]; then
     FINAL_SOLUTION="$WORKSPACE/best/solution.json"
-    BUILD_GATE=0
+    echo "final build gate (perfect best/solution.json)..." >> "$OUT/agent.log"
+    TMPDIR="$RUNTIME_TMP" python3 "$REPO_ROOT/src/scripts/fast_iter.py" bootstrap \
+      --task "$WORKSPACE" --solution "$FINAL_SOLUTION" --timeout 600 \
+      >> "$OUT/agent.log" 2>&1 || BUILD_GATE=$?
+  elif [[ -f "$WORKSPACE/solution.json" ]]; then
+    FINAL_SOLUTION="$WORKSPACE/solution.json"
+    echo "final build gate (workspace/solution.json)..." >> "$OUT/agent.log"
+    TMPDIR="$RUNTIME_TMP" python3 "$REPO_ROOT/src/scripts/fast_iter.py" bootstrap \
+      --task "$WORKSPACE" --solution "$FINAL_SOLUTION" --timeout 600 \
+      >> "$OUT/agent.log" 2>&1 || BUILD_GATE=$?
+    if [[ "$BUILD_GATE" -ne 0 && -f "$WORKSPACE/best/solution.json" ]]; then
+      echo "workspace/solution.json failed build gate; falling back to best/solution.json..." >> "$OUT/agent.log"
+      FINAL_SOLUTION="$WORKSPACE/best/solution.json"
+      BUILD_GATE=0
+      TMPDIR="$RUNTIME_TMP" python3 "$REPO_ROOT/src/scripts/fast_iter.py" bootstrap \
+        --task "$WORKSPACE" --solution "$FINAL_SOLUTION" --timeout 600 \
+        >> "$OUT/agent.log" 2>&1 || BUILD_GATE=$?
+    fi
+  elif [[ -f "$WORKSPACE/best/solution.json" ]]; then
+    FINAL_SOLUTION="$WORKSPACE/best/solution.json"
+    echo "final build gate (best/solution.json)..." >> "$OUT/agent.log"
     TMPDIR="$RUNTIME_TMP" python3 "$REPO_ROOT/src/scripts/fast_iter.py" bootstrap \
       --task "$WORKSPACE" --solution "$FINAL_SOLUTION" --timeout 600 \
       >> "$OUT/agent.log" 2>&1 || BUILD_GATE=$?
   fi
-elif [[ -f "$WORKSPACE/best/solution.json" ]]; then
-  FINAL_SOLUTION="$WORKSPACE/best/solution.json"
-  echo "final build gate (best/solution.json)..." >> "$OUT/agent.log"
-  TMPDIR="$RUNTIME_TMP" python3 "$REPO_ROOT/src/scripts/fast_iter.py" bootstrap \
-    --task "$WORKSPACE" --solution "$FINAL_SOLUTION" --timeout 600 \
-    >> "$OUT/agent.log" 2>&1 || BUILD_GATE=$?
-fi
 
-if [[ -z "$FINAL_SOLUTION" ]]; then
-  echo "final full skipped: solution.json missing" >> "$OUT/agent.log"
-  FULL_RC=2
-elif [[ "$BUILD_GATE" -ne 0 ]]; then
-  echo "final full blocked: final build gate failed on $FINAL_SOLUTION" >> "$OUT/agent.log"
-  FULL_RC=4
-else
-  echo "final authoritative full eval (timeout ${FULL_TIMEOUT}s, solution=$FINAL_SOLUTION)..." >> "$OUT/agent.log"
-  FULL_START=$(date +%s)
+  if [[ -z "$FINAL_SOLUTION" ]]; then
+    echo "final full skipped: solution.json missing" >> "$OUT/agent.log"
+    FULL_RC=2
+  elif [[ "$BUILD_GATE" -ne 0 ]]; then
+    echo "final full blocked: final build gate failed on $FINAL_SOLUTION" >> "$OUT/agent.log"
+    FULL_RC=4
+  else
+    echo "final authoritative full eval (timeout ${FULL_TIMEOUT}s, solution=$FINAL_SOLUTION)..." >> "$OUT/agent.log"
+    FULL_START=$(date +%s)
+    set +e
+    python3 "$REPO_ROOT/src/scripts/kernel_eval.py" full \
+      --task "$WORKSPACE" --solution "$FINAL_SOLUTION" \
+      --device "$DEVICE" --timeout "$FULL_TIMEOUT" \
+      --output-dir "$WORKSPACE/evaluations" \
+      --feedback "$WORKSPACE/final-feedback.jsonl" \
+      --kernelbench-root "$KB_ROOT" >> "$OUT/agent.log" 2>&1
+    FULL_RC=$?
+    set -e
+    FULL_DUR=$(( $(date +%s) - FULL_START ))
+  fi
+
+  # Write initial run.json BEFORE post-run diagnosis & triage so they can read agent_exit,
+  # build_gate, duration_s, and full_exit accurately!
+  write_run_json "" "$REF_AUDIT_STATUS"
+
+  if [[ -f "$WORKSPACE/final-feedback.jsonl" ]]; then
+    python3 "$REPO_ROOT/src/scripts/replay_full.py" \
+      --task "$WORKSPACE" \
+      --feedback "$WORKSPACE/final-feedback.jsonl" \
+      --output "$WORKSPACE/replay.json" >> "$OUT/agent.log" 2>&1 || true
+    IS_PASS=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/final-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; print(1 if e.get('metrics',{}).get('operator_passed') else 0)" 2>/dev/null || echo 0)
+  fi
+
+  # Run Diagnostic Subagent on ANY non-passed outcome (including build-gate failure & timeout).
+  if [[ "$IS_PASS" != "1" ]]; then
+    DIAG_ARGS=(
+      --task "$WORKSPACE"
+      --output "$WORKSPACE/analysis"
+      --device "$DEVICE"
+      --provider "$PROVIDER"
+      --model "$MODEL"
+      --base-url "$BASE_URL"
+      --api-key-env "$API_KEY_ENV"
+      --profile "$PROFILE"
+    )
+    [[ "$BUILD_GATE" -eq 0 && -n "$FINAL_SOLUTION" ]] && DIAG_ARGS+=(--probe)
+    [[ "$NO_DIAGNOSE_AGENT" == "1" ]] && DIAG_ARGS+=(--no-dsh)
+    [[ "$NO_SANITIZE" == "1" ]] && DIAG_ARGS+=(--no-sanitize)
+    python3 "$REPO_ROOT/src/scripts/diagnose_agent.py" "${DIAG_ARGS[@]}" >> "$OUT/agent.log" 2>&1 || true
+  fi
+}
+
+run_final_eval_and_diagnose
+
+# In-budget closed-loop diagnose -> repair -> re-full:
+# When final full failed on a candidate bug (not dirty-card environment / broken reference)
+# and enough task budget remains, feed analysis/diagnosis.md + replay.json + kb_context.md
+# back into a focused repair session and re-run authoritative full!
+while [[ "$EVAL_ONLY" != "1" && "$IS_PASS" != "1" && "$REPAIR_ROUNDS_USED" -lt "$REPAIR_ROUNDS" ]]; do
+  REMAIN=$(( DEADLINE - $(date +%s) ))
+  if (( REMAIN < MIN_REPAIR_BUDGET )); then
+    echo "in-budget repair skipped: remaining=${REMAIN}s < min_repair_budget=${MIN_REPAIR_BUDGET}s" >> "$OUT/agent.log"
+    break
+  fi
+  DIAG_STAGE=$(python3 - "$WORKSPACE/analysis/diagnosis.json" "$WORKSPACE/analysis/evidence.json" <<'PY' 2>/dev/null || echo ""
+import json, sys
+stage = ""
+for p in sys.argv[1:]:
+    try:
+        d = json.load(open(p, encoding="utf-8"))
+        stage = str(d.get("fault_stage") or d.get("class") or "")
+        if stage:
+            break
+    except Exception:
+        pass
+print(stage)
+PY
+)
+  if [[ "$DIAG_STAGE" == "environment" || "$DIAG_STAGE" == "input_gen" || "$DIAG_STAGE" == "reference" || "$DIAG_STAGE" == "E4_environment" || "$DIAG_STAGE" == "E5_reference" ]]; then
+    echo "in-budget repair skipped: non-candidate stage=$DIAG_STAGE (deferring to triage)" >> "$OUT/agent.log"
+    break
+  fi
+
+  REPAIR_ROUNDS_USED=$((REPAIR_ROUNDS_USED + 1))
+  ATTEMPTS=$((ATTEMPTS + 1))
+  python3 "$REPO_ROOT/src/scripts/make_task_card.py" \
+    --task "$WORKSPACE" --output "$WORKSPACE/task_card" --kb-db "$KB_DB_PATH" --refresh-kb-only >> "$OUT/agent.log" 2>&1 || true
+
+  REPAIR_PROMPT="$OUT/repair-${REPAIR_ROUNDS_USED}.prompt.txt"
+  cat > "$REPAIR_PROMPT" <<REPAIR_EOF
+CLOSED-LOOP REPAIR ROUND ${REPAIR_ROUNDS_USED}/${REPAIR_ROUNDS} (remaining budget: ${REMAIN}s)
+
+Authoritative full evaluation FAILED and autonomous diagnosis has completed in this workspace.
+DO NOT restart from scratch. Preserve all already-passing cases.
+
+Required steps (in order):
+1. Read these artifacts FIRST:
+   - analysis/diagnosis.md and analysis/diagnosis.json
+   - analysis/failure-card.md
+   - replay.json (exact failing UUIDs)
+   - task_card/kb_context.md (preloaded CANN 8.3.RC1 cards, manifest & official operator examples)
+2. Before editing op_host/op_kernel, run at least one targeted KB lookup relevant to the diagnosed bug and log it in research.md:
+   - python3 $REPO_ROOT/src/scripts/query_kb.py example "$TASK_NAME" --limit 6
+   - python3 $REPO_ROOT/src/scripts/query_kb.py symbol <StructOrAPI>
+   - python3 $REPO_ROOT/src/scripts/query_kb.py error <CodeOrMsg>
+3. Make ONE focused hypothesis-driven fix targeting ONLY the diagnosed root cause.
+4. Rebuild and verify locally on the failing UUIDs from replay.json PLUS passing gate cases:
+   - python3 $REPO_ROOT/src/scripts/fast_iter.py build --task $WORKSPACE
+   - python3 $REPO_ROOT/src/scripts/fast_iter.py run --task $WORKSPACE --suite auto --limit 8 --device $DEVICE --feedback $WORKSPACE/feedback.jsonl
+5. Sync solution.json with workspace sources, run \`python3 $REPO_ROOT/src/scripts/review_solution.py --task $WORKSPACE\`, and finish cleanly so the harness immediately runs authoritative full eval again.
+
+Do not modify definition.json or workload.jsonl. Do not ask questions.
+REPAIR_EOF
+
+  echo "starting in-budget repair round ${REPAIR_ROUNDS_USED}/${REPAIR_ROUNDS} (stage=${DIAG_STAGE:-unknown}, remaining=${REMAIN}s)..." >> "$OUT/agent.log"
   set +e
-  python3 "$REPO_ROOT/src/scripts/kernel_eval.py" full \
-    --task "$WORKSPACE" --solution "$FINAL_SOLUTION" \
-    --device "$DEVICE" --timeout "$FULL_TIMEOUT" \
-    --output-dir "$WORKSPACE/evaluations" \
-    --feedback "$WORKSPACE/final-feedback.jsonl" \
-    --kernelbench-root "$KB_ROOT" >> "$OUT/agent.log" 2>&1
-  FULL_RC=$?
+  (
+    cd "$WORKSPACE"
+    export TMPDIR="$RUNTIME_TMP" SEAM_AGENT_TMPDIR="$RUNTIME_TMP"
+    export ASCEND_RT_VISIBLE_DEVICES="$DEVICE"
+    export SEAM_ASCENDC_KB="$KB_DB_PATH"
+    export SEAM_PROVIDER="$PROVIDER" SEAM_MODEL="$MODEL" SEAM_BASE_URL="$BASE_URL" SEAM_API_KEY_ENV="$API_KEY_ENV" SEAM_DSH_PROFILE="$PROFILE"
+    export DSH_PERMISSION_MODE="${SEAM_DSH_PERMISSION_MODE:-danger-full-access}"
+    export NO_PROXY='127.0.0.1,localhost,::1' no_proxy='127.0.0.1,localhost,::1'
+    timeout --signal=TERM --kill-after=120s "$REMAIN" \
+      dsh --profile "$PROFILE" --patch "$PATCH" "$(cat "$REPAIR_PROMPT")"
+  ) >> "$OUT/agent.log" 2>&1
+  RC=$?
   set -e
-  FULL_DUR=$(( $(date +%s) - FULL_START ))
-fi
-
-# Write initial run.json BEFORE post-run diagnosis & triage so they can read agent_exit,
-# build_gate, duration_s, and full_exit accurately!
-write_run_json "" "$REF_AUDIT_STATUS"
-
-IS_PASS=0
-if [[ -f "$WORKSPACE/final-feedback.jsonl" ]]; then
-  python3 "$REPO_ROOT/src/scripts/replay_full.py" \
-    --task "$WORKSPACE" \
-    --feedback "$WORKSPACE/final-feedback.jsonl" \
-    --output "$WORKSPACE/replay.json" >> "$OUT/agent.log" 2>&1 || true
-  IS_PASS=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/final-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; print(1 if e.get('metrics',{}).get('operator_passed') else 0)" 2>/dev/null || echo 0)
-fi
-
-# Run Diagnostic Subagent on ANY non-passed outcome (including build-gate failure & timeout).
-if [[ "$IS_PASS" != "1" ]]; then
-  DIAG_ARGS=(
-    --task "$WORKSPACE"
-    --output "$WORKSPACE/analysis"
-    --device "$DEVICE"
-    --provider "$PROVIDER"
-    --model "$MODEL"
-    --base-url "$BASE_URL"
-    --api-key-env "$API_KEY_ENV"
-    --profile "$PROFILE"
-  )
-  [[ "$BUILD_GATE" -eq 0 && -n "$FINAL_SOLUTION" ]] && DIAG_ARGS+=(--probe)
-  [[ "$NO_DIAGNOSE_AGENT" == "1" ]] && DIAG_ARGS+=(--no-dsh)
-  [[ "$NO_SANITIZE" == "1" ]] && DIAG_ARGS+=(--no-sanitize)
-  python3 "$REPO_ROOT/src/scripts/diagnose_agent.py" "${DIAG_ARGS[@]}" >> "$OUT/agent.log" 2>&1 || true
-fi
+  DUR=$(( $(date +%s) - START ))
+  run_final_eval_and_diagnose
+done
 
 # Always run Timeout/Failure Triage Subagent (records 'done' if passed; probes & decides if not).
 TRIAGE_ARGS=(
@@ -547,5 +651,5 @@ fi
 
 # Update run.json with final triage_decision.
 write_run_json "$TRIAGE_DECISION" "$REF_AUDIT_STATUS"
-echo "agent exit=$RC duration=${DUR}s full_exit=$FULL_RC full_duration=${FULL_DUR}s triage=$TRIAGE_DECISION log=$OUT/agent.log"
+echo "agent exit=$RC duration=${DUR}s repair_rounds=$REPAIR_ROUNDS_USED full_exit=$FULL_RC full_duration=${FULL_DUR}s triage=$TRIAGE_DECISION log=$OUT/agent.log"
 exit "$RC"

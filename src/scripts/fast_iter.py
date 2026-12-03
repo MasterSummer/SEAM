@@ -14,8 +14,10 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import importlib.util
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -32,6 +34,144 @@ PYTHON = os.environ.get(
 HERE = Path(__file__).resolve().parent
 BOOTSTRAP = HERE / "fast_bootstrap.py"
 PROBE = HERE / "fast_probe.py"
+QUERY_KB = HERE / "query_kb.py"
+
+_BUILD_SYM_RE = re.compile(
+    r"(?:(?:struct|class|enum)\s+([A-Z][A-Za-z0-9_]{2,})|"
+    r"AscendC::([A-Za-z_][A-Za-z0-9_]{2,})|"
+    r"call to ['‘`](?:AscendC::)?([A-Za-z_][A-Za-z0-9_]{2,})|"
+    r"undeclared identifier ['‘`]([A-Za-z_][A-Za-z0-9_]{2,})|"
+    r"no member named ['‘`]([A-Za-z_][A-Za-z0-9_]{2,}))"
+)
+_ASCEND_CODE_RE = re.compile(r"\b(5070\d{2}|5000\d{2}|1070\d{2}|1000\d{2})\b")
+
+
+def _load_query_kb():
+    if not QUERY_KB.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("_seam_fast_query_kb", QUERY_KB)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def lookup_build_kb_hints(build_output: str) -> dict:
+    """Extract failing C++ symbols from build output and attach live CANN 8.3.RC1 signatures."""
+    error_lines = [ln.strip() for ln in (build_output or "").splitlines() if "error:" in ln.lower()][:6]
+    if not error_lines:
+        return {}
+    syms: list[str] = []
+    seen: set[str] = set()
+    for ln in error_lines:
+        for m in _BUILD_SYM_RE.finditer(ln):
+            tok = next((g for g in m.groups() if g), "")
+            if tok and tok not in seen and tok not in {"std", "int", "void", "bool", "float"}:
+                seen.add(tok)
+                syms.append(tok)
+                if len(syms) >= 4:
+                    break
+        if len(syms) >= 4:
+            break
+    hints: dict = {"error_excerpt": error_lines[:4]}
+    qmod = _load_query_kb()
+    db = Path(os.environ.get("SEAM_ASCENDC_KB", str(qmod.DEFAULT_DB))).expanduser() if qmod else None
+    matched_syms = []
+    if qmod and db and db.is_file():
+        for sym in syms:
+            try:
+                res = qmod.query_symbol(db, sym, limit=1)
+            except Exception:  # noqa: BLE001
+                continue
+            for r in (res.get("results") or [])[:1]:
+                matched_syms.append({
+                    "name": r["name"],
+                    "kind": r["kind"],
+                    "header_path": r["header_path"],
+                    "line_no": r["line_no"],
+                    "signature": str(r["signature"])[:500],
+                })
+                if len(matched_syms) >= 3:
+                    break
+            if len(matched_syms) >= 3:
+                break
+    if matched_syms:
+        hints["symbols"] = matched_syms
+    if syms:
+        hints["suggested_commands"] = [f"python3 {QUERY_KB} symbol {s}" for s in syms[:3]]
+    return hints
+
+
+def lookup_run_kb_hints(
+    failures: list[dict],
+    isolated_repro: dict | None,
+    plog_root: Path,
+    stderr_text: str,
+) -> dict:
+    """Attach live CANN 8.3.RC1 troubleshooting card hints on runtime/timeout/NaN failures."""
+    if not failures:
+        return {}
+    blobs = [stderr_text[:4000]]
+    statuses: set[str] = set()
+    has_nan = False
+    for f in failures[:3]:
+        st = str(f.get("status") or "")
+        statuses.add(st)
+        if f.get("has_nan") or f.get("has_inf"):
+            has_nan = True
+        blobs.append(str(f.get("log") or ""))
+    if isolated_repro:
+        blobs.append(str(isolated_repro.get("error") or ""))
+        iso_plog = isolated_repro.get("plog_dir")
+        if iso_plog and Path(iso_plog).is_dir():
+            for p in sorted(Path(iso_plog).rglob("*.log"))[:4]:
+                try:
+                    blobs.append(p.read_text(encoding="utf-8", errors="replace")[-4000:])
+                except OSError:
+                    pass
+    combined = "\n".join(blobs)
+    codes = sorted(set(_ASCEND_CODE_RE.findall(combined)))
+    q_parts = list(codes)
+    if "TIMEOUT" in statuses:
+        q_parts.append("507014 timeout deadlock")
+    if "RUNTIME_ERROR" in statuses or "LAUNCH_ERROR" in statuses:
+        q_parts.append("507015 UB out of bounds")
+    if has_nan:
+        q_parts.append("NaN Inf padding mask")
+    if not q_parts:
+        return {}
+
+    q_str = " ".join(q_parts)
+    hints: dict = {}
+    if codes:
+        hints["ascend_codes"] = codes
+    qmod = _load_query_kb()
+    db = Path(os.environ.get("SEAM_ASCENDC_KB", str(qmod.DEFAULT_DB))).expanduser() if qmod else None
+    if qmod:
+        try:
+            err_res = qmod.query_error(db if db else qmod.DEFAULT_DB, q_str, limit=2)
+            cards = [
+                {
+                    "title": r["title"],
+                    "section": r["section"],
+                    "source_path": r.get("abs_path") or r["source_path"],
+                    "line_no": r["line_no"],
+                    "summary": str(r["body"])[:420],
+                }
+                for r in (err_res.get("results") or [])[:2]
+            ]
+            if cards:
+                hints["cards"] = cards
+        except Exception:  # noqa: BLE001
+            pass
+    cmds = [f"python3 {QUERY_KB} error \"{codes[0] if codes else q_parts[0]}\""]
+    if "TIMEOUT" in statuses:
+        cmds.append(f"python3 {HERE / 'run_sanitizer.py'} --task <workspace> --uuid {failures[0].get('workload')} --tool synccheck")
+    elif "RUNTIME_ERROR" in statuses or "LAUNCH_ERROR" in statuses:
+        cmds.append(f"python3 {HERE / 'run_sanitizer.py'} --task <workspace> --uuid {failures[0].get('workload')} --tool memcheck")
+    hints["suggested_commands"] = cmds
+    return hints
 
 
 def sha256(path: Path) -> str:
@@ -182,13 +322,19 @@ def build(task: Path, staged: Path, jobs: int) -> dict:
         if proc.returncode == 0 and lib.is_file():
             shutil.copy2(lib, staged / "kernel.so")
             kernel_out = str(staged / "kernel.so")
-        return {
-            "status": "success" if proc.returncode == 0 and kernel_out else "failed",
+        ok = proc.returncode == 0 and kernel_out is not None
+        res: dict = {
+            "status": "success" if ok else "failed",
             "exit_code": proc.returncode,
             "duration_s": round(time.time() - started, 1),
             "log": str(log),
             "kernel": kernel_out,
         }
+        if not ok:
+            kb_hints = lookup_build_kb_hints(proc.stdout)
+            if kb_hints:
+                res["kb_hints"] = kb_hints
+        return res
     copy_source(task, staged)
     started = time.time()
     proc = subprocess.run(
@@ -205,13 +351,19 @@ def build(task: Path, staged: Path, jobs: int) -> dict:
     if proc.returncode == 0 and lib.is_file():
         shutil.copy2(lib, staged / "kernel.so")
         kernel_out = str(staged / "kernel.so")
-    return {
-        "status": "success" if proc.returncode == 0 and kernel_out else "failed",
+    ok = proc.returncode == 0 and kernel_out is not None
+    res = {
+        "status": "success" if ok else "failed",
         "exit_code": proc.returncode,
         "duration_s": round(time.time() - started, 1),
         "log": str(log),
         "kernel": kernel_out,
     }
+    if not ok:
+        kb_hints = lookup_build_kb_hints(proc.stdout)
+        if kb_hints:
+            res["kb_hints"] = kb_hints
+    return res
 
 
 def select_suite(task: Path, all_workloads: list[dict], suite: str, limit: int, workloads: str) -> list[dict]:
@@ -313,6 +465,7 @@ def _parse_probe_output(stdout_text: str, is_fast_build: bool) -> tuple[list[dic
                             "has_inf": item.get("has_inf"),
                         },
                         "error_details": item.get("error_details"),
+                        "input_summary": item.get("input_summary"),
                         "log": item.get("error") or item.get("log") or "",
                     },
                 })
@@ -574,14 +727,17 @@ def run(
                 "has_nan": correctness.get("has_nan"),
                 "has_inf": correctness.get("has_inf"),
                 "error_details": evaluation.get("error_details"),
+                "input_summary": evaluation.get("input_summary"),
                 "log": (evaluation.get("log") or "")[:300],
             })
     passed = statuses.get("PASSED", 0)
     tested_uuids = [str(item.get("workload", {}).get("uuid")) for item in traces if item.get("workload")]
     tested_set = set(tested_uuids)
     missing_uuids = [str(item.get("uuid")) for item in selected if str(item.get("uuid")) not in tested_set]
-    return {
-        "status": "passed" if traces and not missing_uuids and passed == len(traces) and exit_code == 0 else "failed",
+    run_status = "passed" if traces and not missing_uuids and passed == len(traces) and exit_code == 0 else "failed"
+    kb_hints = lookup_run_kb_hints(failures, isolated_repro, plog_root, "\n".join(stderr_chunks)) if run_status == "failed" else {}
+    out_payload: dict = {
+        "status": run_status,
         "duration_s": round(time.time() - started, 1),
         "suite": suite,
         "tested": len(traces),
@@ -599,6 +755,9 @@ def run(
         "stderr": str(fast / "stderr.log"),
         "exit_code": exit_code,
     }
+    if kb_hints:
+        out_payload["kb_hints"] = kb_hints
+    return out_payload
 
 
 def main() -> int:

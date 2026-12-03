@@ -64,6 +64,26 @@ def static_boundary_warnings(task: Path) -> list[str]:
     return warnings
 
 
+def has_recorded_kb_lookup(task: Path) -> bool:
+    """Return True if research.md (or notes.md) records at least one concrete KB/API lookup."""
+    research = task / "research.md"
+    if research.is_file():
+        for raw_line in research.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith("Record ") or line.startswith("and experiments"):
+                continue
+            if line.startswith("| Question |") or line.startswith("|---"):
+                continue
+            if len(line) >= 8:
+                return True
+    notes = task / "notes.md"
+    if notes.is_file():
+        txt = notes.read_text(encoding="utf-8", errors="replace")
+        if any(tok in txt for tok in ("query_kb.py", "kb_context.md", "raw_examples/", "raw_docs/", "cards/0")):
+            return True
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", required=True)
@@ -143,12 +163,21 @@ def main() -> int:
     else:
         warnings.append("task_card/required_cases.csv missing")
 
+    # 5. KB lookup discipline check (non-blocking warning so agent logs query_kb findings)
+    kb_lookup_recorded = has_recorded_kb_lookup(task)
+    if not kb_lookup_recorded:
+        warnings.append(
+            "no KB/API lookup recorded in research.md or notes.md "
+            "(read task_card/kb_context.md and run query_kb.py example/symbol before finalizing)"
+        )
+
     status = "fail" if critical else ("warn" if warnings else "pass")
     report = {
         "status": status,
         "candidate_id": candidate_id,
         "critical": critical,
         "warnings": warnings,
+        "kb_lookup_recorded": kb_lookup_recorded,
         "local_smoke": local.get("status"),
         "tested_uuids": sorted(tested),
         "missing_required": missing_required,

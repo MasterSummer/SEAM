@@ -1024,6 +1024,214 @@ def test_raw_examples_indexing_query_and_code_pruning(tmp_path: Path):
     assert cli_data["results"][0]["op_name"] == "grouped_matmul"
 
 
+def test_fast_probe_numerical_contradiction_max_error_cap_and_int_input_summary():
+    import torch
+
+    fp = _load_script("fast_probe")
+
+    # 1. max_error_cap catches error even when atol + rtol*|r| is looser (e.g. large-magnitude BatchMatmul)
+    r = torch.full((4, 8), 100.0, dtype=torch.float32)
+    c = r.clone()
+    c[2, 5] = 100.5  # diff=0.5 < atol(0.01) + rtol(0.01)*100 (1.01), but > max_error_cap(0.1)
+    d_cap = fp.summarize_tensor_error([c], [r], atol=1e-2, rtol=1e-2, max_error_cap=0.1, eval_status="INCORRECT_NUMERICAL")[0]
+    assert d_cap["mismatch_basis"] == "tolerance"
+    assert d_cap["mismatch_count"] == 1
+    assert d_cap["max_error_coord"] == [2, 5]
+
+    # 2. When eval_status=INCORRECT_NUMERICAL yet probe tolerance mask is empty (probe_max_abs > 0),
+    # MUST NOT emit contradictory mismatch_count=0; MUST emit fallback hotspot coordinates & warning!
+    d_fb = fp.summarize_tensor_error([c], [r], atol=1e-2, rtol=1e-2, max_error_cap=None, eval_status="INCORRECT_NUMERICAL")[0]
+    assert d_fb["tolerance_mismatch_warning"] is True
+    assert d_fb["mismatch_basis"] == "max_error_fallback"
+    assert d_fb["mismatch_count"] is None
+    assert d_fb["mismatch_ratio"] is None
+    assert d_fb["max_error_coord"] == [2, 5]
+    assert d_fb["hotspot_count"] == 1
+    assert d_fb["bad_dims"] and d_fb["bad_dims"][0]["sample_indices"] == [2]
+
+    # 3. Exact match inside probe despite INCORRECT_NUMERICAL flags contradiction explicitly
+    d_eq = fp.summarize_tensor_error([r.clone()], [r], atol=1e-5, rtol=1e-5, eval_status="INCORRECT_NUMERICAL")[0]
+    assert d_eq["tolerance_mismatch_warning"] is True
+    assert d_eq["mismatch_basis"] == "probe_exact_match_contradiction"
+    assert d_eq["mismatch_count"] is None
+
+    # 4. Integer input summary flags repeated adjacent offsets (empty group) cleanly
+    offsets = torch.tensor([0, 4, 4, 10], dtype=torch.int64)
+    flt = torch.randn(4, 8)
+    s_list = fp.summarize_int_inputs([flt, offsets], ["x", "group_list"])
+    assert len(s_list) == 1
+    assert s_list[0]["name"] == "group_list"
+    assert s_list[0]["adjacent_equal_count"] == 1
+    assert s_list[0]["monotonic_non_decreasing"] is True
+    assert s_list[0]["has_leading_zero"] is True
+
+
+def test_make_task_card_preloads_kb_context_and_refresh_kb_only(tmp_path: Path):
+    build_mod = _load_script("build_ascendc_kb")
+    card_mod = _load_script("make_task_card")
+
+    raw_examples = tmp_path / "raw_examples"
+    gm_kernel = raw_examples / "ops-math" / "grouped_matmul" / "op_kernel" / "grouped_matmul.cpp"
+    gm_kernel.parent.mkdir(parents=True)
+    gm_kernel.write_text(
+        "__aicore__ inline void Run() { DataCopyPad(a, b, p, pad); Matmul<x,y,z> mm; }\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "kb.sqlite"
+    build_mod.build_kb(
+        output_db=db_path,
+        cards_dir=REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "cards",
+        raw_docs_dir=tmp_path / "empty_docs",
+        raw_examples_dir=raw_examples,
+        cann_include=None,
+    )
+
+    task = tmp_path / "GroupedMatmul"
+    _make_sample_task(task)
+    djson = json.loads((task / "definition.json").read_text(encoding="utf-8"))
+    djson["name"] = "GroupedMatmul"
+    (task / "definition.json").write_text(json.dumps(djson), encoding="utf-8")
+    card_mod.make_card(task, task / "task_card", db_path=db_path)
+
+    ctx_text = (task / "task_card" / "kb_context.md").read_text(encoding="utf-8")
+    hints_text = (task / "task_card" / "kb_hints.md").read_text(encoding="utf-8")
+    assert str(gm_kernel.resolve()) in ctx_text
+    assert "DataCopyPad" in ctx_text
+    assert "ops-math" in ctx_text
+    assert "kb_context.md" in hints_text
+
+    # --refresh-kb-only updates kb_context.md without touching cases.csv
+    cases_marker = (task / "task_card" / "cases.csv").read_text(encoding="utf-8")
+    (task / "task_card" / "kb_context.md").unlink()
+    proc = subprocess.run(
+        [
+            sys.executable, str(SCRIPTS_DIR / "make_task_card.py"),
+            "--task", str(task), "--output", str(task / "task_card"),
+            "--kb-db", str(db_path), "--refresh-kb-only",
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    res = json.loads(proc.stdout)
+    assert res["matched_examples"] >= 1
+    assert (task / "task_card" / "kb_context.md").is_file()
+    assert (task / "task_card" / "cases.csv").read_text(encoding="utf-8") == cases_marker
+
+
+def test_fast_iter_live_kb_hints_on_build_and_run_failures(tmp_path: Path, monkeypatch):
+    build_mod = _load_script("build_ascendc_kb")
+    fi = _load_script("fast_iter")
+
+    inc = tmp_path / "inc"
+    inc.mkdir()
+    (inc / "dc.h").write_text(
+        "struct DataCopyExtParams {\n"
+        "    uint16_t blockCount;\n"
+        "    uint32_t blockLen;\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "kb_live.sqlite"
+    build_mod.build_kb(
+        output_db=db_path,
+        cards_dir=REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "cards",
+        raw_docs_dir=tmp_path / "empty_docs",
+        raw_examples_dir=tmp_path / "empty_ex",
+        cann_include=inc,
+    )
+    monkeypatch.setenv("SEAM_ASCENDC_KB", str(db_path))
+
+    # 1. Build failure extracts DataCopyExtParams & attaches CANN header struct signature
+    build_log = (
+        "/tmp/op_kernel/k.cpp:44:12: error: 'struct DataCopyExtParams' has no member named 'blockCnt'\n"
+        "/tmp/op_kernel/k.cpp:50:5: error: no matching function for call to 'AscendC::DataCopyPad'\n"
+    )
+    b_hints = fi.lookup_build_kb_hints(build_log)
+    assert b_hints["symbols"]
+    assert b_hints["symbols"][0]["name"] == "DataCopyExtParams"
+    assert "blockCount" in b_hints["symbols"][0]["signature"]
+    assert any("query_kb.py symbol DataCopyExtParams" in c for c in b_hints["suggested_commands"])
+
+    # 2. Run failure extracts 507015 from isolated plog & attaches error card + memcheck command
+    plog_dir = tmp_path / "plog" / "u-large"
+    plog_dir.mkdir(parents=True)
+    (plog_dir / "plog-1.log").write_text("[ERROR] RUNTIME: MTE2 UB out of bounds code 507015\n", encoding="utf-8")
+    r_hints = fi.lookup_run_kb_hints(
+        failures=[{"workload": "u-large", "status": "RUNTIME_ERROR", "log": "aicore exception"}],
+        isolated_repro={"uuid": "u-large", "plog_dir": str(plog_dir), "error": "507015"},
+        plog_root=tmp_path / "plog",
+        stderr_text="",
+    )
+    assert "507015" in r_hints["ascend_codes"]
+    assert r_hints["cards"]
+    assert any("run_sanitizer.py" in c and "memcheck" in c for c in r_hints["suggested_commands"])
+
+
+def test_run_operator_agent_in_budget_repair_loop_triggers_once_and_records_rounds(tmp_path: Path):
+    """Verify run_operator_agent.sh runs closed-loop repair when full fails with remaining budget,
+    and passes repair_rounds_used=1 + refreshes task_card/kb_context.md."""
+    task_dir = tmp_path / "SampleOp"
+    _make_sample_task(task_dir)
+    kb_dir = tmp_path / "kb"
+    kb_dir.mkdir()
+    out_dir = tmp_path / "out_repair"
+
+    # Fake PATH bin with timeout shim + fake dsh that counts calls
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    call_log = tmp_path / "dsh_calls.log"
+    (fake_bin / "timeout").write_text(
+        "#!/usr/bin/env bash\n"
+        "while [[ \"$1\" == -* ]]; do shift; done\n"
+        "shift\n"
+        "exec \"$@\"\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "timeout").chmod(0o755)
+    (fake_bin / "dsh").write_text(
+        "#!/usr/bin/env bash\n"
+        f"echo \"CALL\" >> \"{call_log}\"\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "dsh").chmod(0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["CHUANGZHI_KEY"] = "dummy-key"
+    env["SEAM_TMPDIR"] = str(tmp_path / "tmp")
+    env["UV_CACHE_DIR"] = str(tmp_path / "uv")
+    env["PIP_CACHE_DIR"] = str(tmp_path / "pip")
+    env["MODELSCOPE_CACHE"] = str(tmp_path / "ms")
+    env["SEAM_ASCENDC_KB"] = str(tmp_path / "kb_repair.sqlite")
+
+    proc = subprocess.run(
+        [
+            "bash", str(SCRIPTS_DIR / "run_operator_agent.sh"),
+            str(task_dir), str(kb_dir),
+            "--target-soc", "Ascend910B3", "--device", "0",
+            "--operator-output-dir", str(out_dir),
+            "--run-id", "test-repair-1",
+            "--task-budget", "3600",
+            "--repair-rounds", "1",
+            "--min-repair-budget", "60",
+            "--skip-ref-audit", "--no-diagnose-agent", "--no-triage-agent", "--no-sanitize",
+        ],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    run_meta = json.loads((out_dir / "run.json").read_text(encoding="utf-8"))
+    assert run_meta["repair_rounds_used"] == 1
+    assert (out_dir / "repair-1.prompt.txt").is_file()
+    repair_prompt = (out_dir / "repair-1.prompt.txt").read_text(encoding="utf-8")
+    assert "analysis/diagnosis.md" in repair_prompt
+    assert "task_card/kb_context.md" in repair_prompt
+    assert (out_dir / "workspace" / "task_card" / "kb_context.md").is_file()
+    # Initial call + empty-turn retry (no solution.json) + 1 closed-loop repair call = 3 calls
+    calls = call_log.read_text(encoding="utf-8").splitlines()
+    assert len(calls) == 3
+
+
+
 
 
 

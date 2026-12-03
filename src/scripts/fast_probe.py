@@ -45,11 +45,105 @@ def _normalize_outputs(value: object, output_keys: list[str]) -> list:
     return []
 
 
+def _tol_float(tol_obj: object, *names: str, default: float | None = None) -> float | None:
+    for nm in names:
+        val = getattr(tol_obj, nm, None) if tol_obj is not None else None
+        if val is not None:
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                pass
+    return default
+
+
+def summarize_int_inputs(inputs: list, input_names: list[str] | None = None) -> list[dict]:
+    """Summarize integer/index/offset input tensors to expose empty groups, duplicates, or bounds."""
+    summaries: list[dict] = []
+    names = input_names or []
+    for idx, val in enumerate(inputs):
+        if not torch.is_tensor(val) or val.is_floating_point() or val.is_complex() or val.dtype == torch.bool:
+            continue
+        name = names[idx] if idx < len(names) else f"input_{idx}"
+        numel = int(val.numel())
+        info: dict = {
+            "name": name,
+            "shape": list(val.shape),
+            "dtype": str(val.dtype).replace("torch.", ""),
+            "numel": numel,
+        }
+        if numel == 0:
+            info["empty"] = True
+            summaries.append(info)
+            continue
+        if numel > 1_000_000:
+            info["note"] = "skipped_large_int_tensor"
+            summaries.append(info)
+            continue
+        try:
+            t = val.detach().cpu().to(torch.int64).reshape(-1)
+            info["min"] = int(t.min().item())
+            info["max"] = int(t.max().item())
+            info["has_negative"] = bool((t < 0).any().item())
+            info["zero_count"] = int((t == 0).sum().item())
+            if val.ndim == 1 and numel >= 2:
+                diffs = t[1:] - t[:-1]
+                info["monotonic_non_decreasing"] = bool((diffs >= 0).all().item())
+                info["adjacent_equal_count"] = int((diffs == 0).sum().item())
+                info["has_leading_zero"] = bool(int(t[0].item()) == 0)
+            if numel <= 16:
+                info["values"] = [int(x) for x in t.tolist()]
+            else:
+                info["sample_head"] = [int(x) for x in t[:8].tolist()]
+                info["sample_tail"] = [int(x) for x in t[-4:].tolist()]
+        except Exception as exc:  # noqa: BLE001
+            info["summary_error"] = f"{type(exc).__name__}: {exc}"[:160]
+        summaries.append(info)
+    return summaries
+
+
+def _compute_bad_dims(mask: torch.Tensor) -> list[dict]:
+    bad_dims: list[dict] = []
+    ndim = mask.ndim
+    for d in range(ndim):
+        size = int(mask.shape[d])
+        if size <= 0:
+            continue
+        if ndim == 1:
+            dim_mask = mask
+        else:
+            reduce_dims = tuple(i for i in range(ndim) if i != d)
+            dim_mask = mask.any(dim=reduce_dims)
+        bad_idx_t = torch.nonzero(dim_mask, as_tuple=False).reshape(-1)
+        b_cnt = int(bad_idx_t.numel())
+        if b_cnt == 0:
+            continue
+        min_i = int(bad_idx_t[0].item())
+        max_i = int(bad_idx_t[-1].item())
+        contiguous = (max_i - min_i + 1) == b_cnt
+        sample_idx = [int(x) for x in bad_idx_t[:8].tolist()]
+        if b_cnt > 8 and max_i not in sample_idx:
+            sample_idx.append(max_i)
+        bad_dims.append({
+            "dim": d,
+            "size": size,
+            "bad_count": b_cnt,
+            "min_idx": min_i,
+            "max_idx": max_i,
+            "all_bad": b_cnt == size,
+            "tail_only": b_cnt < size and contiguous and max_i == size - 1 and min_i > 0,
+            "head_only": b_cnt < size and contiguous and min_i == 0 and max_i == b_cnt - 1,
+            "sample_indices": sample_idx,
+        })
+    return bad_dims
+
+
 def summarize_tensor_error(
     cand_tensors: list,
     ref_tensors: list,
     atol: float = 1e-5,
     rtol: float = 1e-5,
+    max_error_cap: float | None = None,
+    eval_status: str = "",
 ) -> list[dict]:
     details: list[dict] = []
     for idx, (c_raw, r_raw) in enumerate(zip(cand_tensors, ref_tensors)):
@@ -61,6 +155,7 @@ def summarize_tensor_error(
             "reference_shape": list(r_raw.shape),
             "candidate_dtype": str(c_raw.dtype).replace("torch.", ""),
             "reference_dtype": str(r_raw.dtype).replace("torch.", ""),
+            "tolerance_used": {"atol": atol, "rtol": rtol, "max_error_cap": max_error_cap},
         }
         if list(c_raw.shape) != list(r_raw.shape):
             item["shape_mismatch"] = True
@@ -70,6 +165,8 @@ def summarize_tensor_error(
         item["total_elements"] = total
         if total == 0:
             item["mismatch_count"] = 0
+            item["mismatch_ratio"] = 0.0
+            item["mismatch_basis"] = "empty"
             details.append(item)
             continue
         try:
@@ -87,103 +184,109 @@ def summarize_tensor_error(
             abs_diff = (c - r).abs()
             tol = atol + rtol * r.abs()
             mismatch = (abs_diff > tol) | (c_nan != r_nan) | (c_inf != r_inf)
+            if max_error_cap is not None:
+                mismatch = mismatch | (abs_diff > float(max_error_cap))
+
+            # Always locate the worst error (NaN/Inf mismatch first, else max finite abs_diff)
+            nan_inf_bad = (c_nan != r_nan) | (c_inf != r_inf)
+            if bool(nan_inf_bad.any().item()):
+                max_flat = int(torch.nonzero(nan_inf_bad.reshape(-1), as_tuple=False)[0].item())
+                probe_max_abs = float("nan")
+            else:
+                finite_diff = torch.where(torch.isfinite(abs_diff), abs_diff, torch.full_like(abs_diff, -1.0))
+                max_flat = int(torch.argmax(finite_diff.reshape(-1)).item())
+                probe_max_abs = float(finite_diff.reshape(-1)[max_flat].item())
+                if probe_max_abs < 0:
+                    probe_max_abs = 0.0
+            max_coord = _unravel_index(max_flat, list(r.shape))
+            item["probe_max_abs"] = _safe_scalar(probe_max_abs)
+            item["max_error_coord"] = max_coord
+            item["candidate_at_max"] = _safe_scalar(c.reshape(-1)[max_flat].item())
+            item["reference_at_max"] = _safe_scalar(r.reshape(-1)[max_flat].item())
+
+            # Always compute quantiles over finite differences (strided cap <= 262144)
+            flat_abs = abs_diff.reshape(-1)
+            flat_r = r.reshape(-1)
+            step = max(1, total // 262144)
+            s_abs = flat_abs[::step]
+            s_r = flat_r[::step]
+            fin_mask = torch.isfinite(s_abs) & torch.isfinite(s_r)
+            q_stats: dict = {}
+            if bool(fin_mask.any().item()):
+                fa = s_abs[fin_mask]
+                fr = s_r[fin_mask]
+                frel = fa / torch.clamp(fr.abs(), min=1e-12)
+                q = torch.tensor([0.5, 0.99], dtype=torch.float64)
+                qa = torch.quantile(fa, q)
+                qr = torch.quantile(frel, q)
+                q_stats["p50_abs"] = _safe_scalar(float(qa[0].item()))
+                q_stats["p99_abs"] = _safe_scalar(float(qa[1].item()))
+                q_stats["p50_rel"] = _safe_scalar(float(qr[0].item()))
+                q_stats["p99_rel"] = _safe_scalar(float(qr[1].item()))
+
             bad_count = int(mismatch.sum().item())
-            item["mismatch_count"] = bad_count
-            item["mismatch_ratio"] = round(bad_count / total, 6)
+            active_mask: torch.Tensor | None = None
             if bad_count > 0:
-                flat_mismatch = mismatch.reshape(-1)
-                first_flat = int(torch.nonzero(flat_mismatch, as_tuple=False)[0].item())
-                first_coord = _unravel_index(first_flat, list(r.shape))
-                item["first_mismatch_coord"] = first_coord
+                item["mismatch_basis"] = "tolerance"
+                item["mismatch_count"] = bad_count
+                item["mismatch_ratio"] = round(bad_count / total, 6)
+                active_mask = mismatch
+            elif eval_status and eval_status != "PASSED":
+                # Never emit a contradictory mismatch_count=0 when evaluator rejected the output!
+                item["tolerance_mismatch_warning"] = True
+                item["mismatch_count"] = None
+                item["mismatch_ratio"] = None
+                if probe_max_abs > 0.0:
+                    item["mismatch_basis"] = "max_error_fallback"
+                    thresh = max(1e-12, 0.5 * probe_max_abs)
+                    active_mask = abs_diff >= thresh
+                    item["hotspot_count"] = int(active_mask.sum().item())
+                    item["note"] = (
+                        "Evaluator reported non-PASSED while probe tolerance mask was empty "
+                        "(tolerance formula mismatch); coordinates below locate top-error hotspots (>=50% max_abs)."
+                    )
+                else:
+                    item["mismatch_basis"] = "probe_exact_match_contradiction"
+                    item["note"] = (
+                        "Evaluator reported non-PASSED while probe tensors matched exactly "
+                        "(check non-determinism, aliasing/in-place mutation, or extra evaluator constraint)."
+                    )
+            else:
+                item["mismatch_basis"] = "tolerance"
+                item["mismatch_count"] = 0
+                item["mismatch_ratio"] = 0.0
+
+            if active_mask is not None and bool(active_mask.any().item()):
+                flat_mask = active_mask.reshape(-1)
+                first_flat = int(torch.nonzero(flat_mask, as_tuple=False)[0].item())
+                item["first_mismatch_coord"] = _unravel_index(first_flat, list(r.shape))
                 item["candidate_at_first"] = _safe_scalar(c.reshape(-1)[first_flat].item())
                 item["reference_at_first"] = _safe_scalar(r.reshape(-1)[first_flat].item())
+                item["bad_dims"] = _compute_bad_dims(active_mask)
 
-                # Locate max error (prioritize NaN/Inf mismatch if any, else max finite abs_diff)
-                nan_inf_bad = (c_nan != r_nan) | (c_inf != r_inf)
-                if bool(nan_inf_bad.any().item()):
-                    max_flat = int(torch.nonzero(nan_inf_bad.reshape(-1), as_tuple=False)[0].item())
-                else:
-                    finite_diff = torch.where(torch.isfinite(abs_diff), abs_diff, torch.full_like(abs_diff, -1.0))
-                    max_flat = int(torch.argmax(finite_diff.reshape(-1)).item())
-                max_coord = _unravel_index(max_flat, list(r.shape))
-                item["max_error_coord"] = max_coord
-                item["candidate_at_max"] = _safe_scalar(c.reshape(-1)[max_flat].item())
-                item["reference_at_max"] = _safe_scalar(r.reshape(-1)[max_flat].item())
-
-                # Per-dimension spatial distribution of mismatches
-                bad_dims = []
-                ndim = mismatch.ndim
-                for d in range(ndim):
-                    size = int(mismatch.shape[d])
-                    if size <= 0:
-                        continue
-                    if ndim == 1:
-                        dim_mask = mismatch
-                    else:
-                        reduce_dims = tuple(i for i in range(ndim) if i != d)
-                        dim_mask = mismatch.any(dim=reduce_dims)
-                    bad_idx_t = torch.nonzero(dim_mask, as_tuple=False).reshape(-1)
-                    b_cnt = int(bad_idx_t.numel())
-                    if b_cnt == 0:
-                        continue
-                    min_i = int(bad_idx_t[0].item())
-                    max_i = int(bad_idx_t[-1].item())
-                    contiguous = (max_i - min_i + 1) == b_cnt
-                    sample_idx = [int(x) for x in bad_idx_t[:8].tolist()]
-                    if b_cnt > 8 and max_i not in sample_idx:
-                        sample_idx.append(max_i)
-                    bad_dims.append({
-                        "dim": d,
-                        "size": size,
-                        "bad_count": b_cnt,
-                        "min_idx": min_i,
-                        "max_idx": max_i,
-                        "all_bad": b_cnt == size,
-                        "tail_only": b_cnt < size and contiguous and max_i == size - 1 and min_i > 0,
-                        "head_only": b_cnt < size and contiguous and min_i == 0 and max_i == b_cnt - 1,
-                        "sample_indices": sample_idx,
-                    })
-                item["bad_dims"] = bad_dims
-
-                # Error value pattern & quantiles (safe strided sampling for huge tensors)
-                c_bad = c.reshape(-1)[flat_mismatch]
-                r_bad = r.reshape(-1)[flat_mismatch]
+                c_bad = c.reshape(-1)[flat_mask]
+                r_bad = r.reshape(-1)[flat_mask]
+                mask_n = int(c_bad.numel())
                 c_bad_zero = int((c_bad == 0).sum().item())
                 c_bad_nan = int(torch.isnan(c_bad).sum().item())
                 c_bad_inf = int(torch.isinf(c_bad).sum().item())
-                finite_bad = torch.isfinite(c_bad) & torch.isfinite(r_bad) & (r_bad.abs() > atol)
+                finite_bad = torch.isfinite(c_bad) & torch.isfinite(r_bad) & (r_bad.abs() > max(atol, 1e-12))
                 neg_cnt = 0
                 fin_bad_n = int(finite_bad.sum().item())
                 if fin_bad_n > 0:
                     neg_cnt = int(((c_bad[finite_bad] + r_bad[finite_bad]).abs() <= (atol + rtol * r_bad[finite_bad].abs())).sum().item())
-
                 pattern: dict = {
-                    "cand_all_zero_at_bad": c_bad_zero == bad_count,
-                    "cand_zero_at_bad_ratio": round(c_bad_zero / bad_count, 4),
-                    "cand_all_nan_at_bad": c_bad_nan == bad_count,
+                    "cand_all_zero_at_bad": c_bad_zero == mask_n,
+                    "cand_zero_at_bad_ratio": round(c_bad_zero / mask_n, 4),
+                    "cand_all_nan_at_bad": c_bad_nan == mask_n,
                     "cand_nan_at_bad_count": c_bad_nan,
                     "cand_inf_at_bad_count": c_bad_inf,
                     "cand_negated_at_bad_ratio": round(neg_cnt / fin_bad_n, 4) if fin_bad_n > 0 else 0.0,
+                    **q_stats,
                 }
-                # Quantiles over finite differences (strided cap <= 262144 to stay fast & avoid torch.quantile 2^24 limit)
-                flat_abs = abs_diff.reshape(-1)
-                flat_r = r.reshape(-1)
-                step = max(1, total // 262144)
-                s_abs = flat_abs[::step]
-                s_r = flat_r[::step]
-                fin_mask = torch.isfinite(s_abs) & torch.isfinite(s_r)
-                if bool(fin_mask.any().item()):
-                    fa = s_abs[fin_mask]
-                    fr = s_r[fin_mask]
-                    frel = fa / torch.clamp(fr.abs(), min=1e-12)
-                    q = torch.tensor([0.5, 0.99], dtype=torch.float64)
-                    qa = torch.quantile(fa, q)
-                    qr = torch.quantile(frel, q)
-                    pattern["p50_abs"] = _safe_scalar(float(qa[0].item()))
-                    pattern["p99_abs"] = _safe_scalar(float(qa[1].item()))
-                    pattern["p50_rel"] = _safe_scalar(float(qr[0].item()))
-                    pattern["p99_rel"] = _safe_scalar(float(qr[1].item()))
                 item["error_pattern"] = pattern
+            elif q_stats:
+                item["error_pattern"] = q_stats
         except Exception as exc:  # noqa: BLE001
             item["diff_error"] = f"{type(exc).__name__}: {exc}"[:200]
         details.append(item)
@@ -334,7 +437,7 @@ def main() -> int:
                     captured["error"] = f"{type(exc).__name__}: {exc}"[:300]
                     raise
                 norm = _normalize_outputs(val, output_keys)
-                captured["tensors"] = [t for t in norm if torch.is_tensor(t)]
+                captured["tensors"] = [t.detach().cpu() for t in norm if torch.is_tensor(t)]
                 captured["outputs"] = [
                     {"shape": list(t.shape), "dtype": str(t.dtype).replace("torch.", "")}
                     for t in captured["tensors"]
@@ -347,11 +450,24 @@ def main() -> int:
             correctness = evaluation.correctness
             status_str = status_value(evaluation.status)
             error_details = None
+            input_summary = None
+            if status_str != "PASSED":
+                raw_inputs = getattr(baseline, "inputs", None)
+                if isinstance(raw_inputs, (list, tuple)):
+                    input_summary = summarize_int_inputs(list(raw_inputs), list(definition.inputs.keys())) or None
             if status_str != "PASSED" and captured["tensors"] is not None and ref_tensors:
                 tol = getattr(workload, "tolerance", None)
-                atol = float(getattr(tol, "max_atol", None) or 1e-5)
-                rtol = float(getattr(tol, "max_rtol", None) or 1e-5)
-                error_details = summarize_tensor_error(captured["tensors"], ref_tensors, atol=atol, rtol=rtol)
+                atol = _tol_float(tol, "atol", "max_atol", default=1e-5)
+                rtol = _tol_float(tol, "rtol", "max_rtol", default=1e-5)
+                max_error_cap = _tol_float(tol, "max_error_cap", default=None)
+                error_details = summarize_tensor_error(
+                    captured["tensors"],
+                    ref_tensors,
+                    atol=1e-5 if atol is None else atol,
+                    rtol=1e-5 if rtol is None else rtol,
+                    max_error_cap=max_error_cap,
+                    eval_status=status_str,
+                )
 
             print(json.dumps({
                 "workload": workload.uuid,
@@ -365,6 +481,7 @@ def main() -> int:
                 "reference_outputs": reference_outputs,
                 "candidate_error": captured["error"],
                 "error_details": error_details,
+                "input_summary": input_summary,
                 "log": (evaluation.log or "")[:500],
             }, ensure_ascii=False), flush=True)
         except Exception as exc:  # noqa: BLE001

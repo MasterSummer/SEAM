@@ -255,6 +255,7 @@ Start by reading these lab-sheet artifacts:
 - {out_dir / 'evidence.json'}
 - {out_dir / 'sanitizer.json'} (if exists — contains mssanitizer memcheck/synccheck findings)
 - {task / 'task_card' / 'boundary_profile.json'} (if exists)
+- {task / 'task_card' / 'kb_context.md'} (if exists — preloaded CANN 8.3.RC1 cards & official operator examples)
 - {task / 'task_card' / 'reference_audit.md'} (if exists)
 - {task / 'fast_eval' / 'plog'} (isolated CANN hardware error logs, if present)
 

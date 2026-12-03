@@ -495,6 +495,7 @@ def probe_one(task: Path, uuid: str, device: int, timeout: int = 120) -> dict:
                 "reference_outputs": record.get("reference_outputs"),
                 "candidate_error": record.get("candidate_error") or record.get("error"),
                 "error_details": record.get("error_details"),
+                "input_summary": record.get("input_summary"),
             }
     return {"uuid": uuid, "error": "no probe record"}
 
@@ -833,11 +834,20 @@ def main() -> int:
                 continue
             out_i = entry.get("output_index", 0)
             pat = entry.get("error_pattern") or {}
-            if pat:
+            basis = entry.get("mismatch_basis") or "tolerance"
+            if entry.get("tolerance_mismatch_warning"):
                 spatial_lines.append(
-                    f"- out[{out_i}] pattern: mismatch={entry.get('mismatch_count')}/{entry.get('total_elements')} "
-                    f"({entry.get('mismatch_ratio')}), all_zero={pat.get('cand_all_zero_at_bad')}, "
-                    f"all_nan={pat.get('cand_all_nan_at_bad')}, p50_rel={pat.get('p50_rel')}, p99_rel={pat.get('p99_rel')}"
+                    f"- out[{out_i}] WARNING ({basis}): probe_max_abs={entry.get('probe_max_abs')}, "
+                    f"max_coord={entry.get('max_error_coord')} (cand={entry.get('candidate_at_max')}, ref={entry.get('reference_at_max')}), "
+                    f"hotspot_count={entry.get('hotspot_count')} — {entry.get('note', '')}"
+                )
+            elif pat:
+                spatial_lines.append(
+                    f"- out[{out_i}] pattern ({basis}): mismatch={entry.get('mismatch_count')}/{entry.get('total_elements')} "
+                    f"({entry.get('mismatch_ratio')}), probe_max_abs={entry.get('probe_max_abs')}, "
+                    f"max_coord={entry.get('max_error_coord')} (cand={entry.get('candidate_at_max')}, ref={entry.get('reference_at_max')}), "
+                    f"all_zero={pat.get('cand_all_zero_at_bad')}, all_nan={pat.get('cand_all_nan_at_bad')}, "
+                    f"p50_rel={pat.get('p50_rel')}, p99_rel={pat.get('p99_rel')}"
                 )
             for bd in entry.get("bad_dims") or []:
                 tag = " TAIL_ONLY" if bd.get("tail_only") else (" HEAD_ONLY" if bd.get("head_only") else (" ALL" if bd.get("all_bad") else ""))
@@ -855,6 +865,29 @@ def main() -> int:
             json.dumps(err_details, ensure_ascii=False, indent=2)[:2500],
             "```",
         ]
+    input_summary = shape_evidence.get("input_summary") or failure.get("input_summary")
+    if input_summary:
+        in_lines = []
+        for s in (input_summary if isinstance(input_summary, list) else []):
+            if not isinstance(s, dict):
+                continue
+            flags_s = []
+            if s.get("empty"):
+                flags_s.append("EMPTY")
+            if s.get("adjacent_equal_count"):
+                flags_s.append(f"REPEATED_ADJACENT={s['adjacent_equal_count']} (possible empty group/slice)")
+            if s.get("has_negative"):
+                flags_s.append("HAS_NEGATIVE")
+            if s.get("monotonic_non_decreasing") is False:
+                flags_s.append("NON_MONOTONIC")
+            flag_str = f" [{' | '.join(flags_s)}]" if flags_s else ""
+            vals_preview = s.get("values") or s.get("sample_head")
+            in_lines.append(
+                f"- `{s.get('name')}` shape={s.get('shape')} dtype={s.get('dtype')} "
+                f"min={s.get('min')} max={s.get('max')} zeros={s.get('zero_count')}{flag_str} sample={vals_preview}"
+            )
+        if in_lines:
+            card += ["", "#### Integer / Index Input Traits", ""] + in_lines
     card += [
         "",
         "#### Known / Unknown / Rejected",
