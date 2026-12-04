@@ -200,7 +200,7 @@ def _write_plan_compat(out_dir: Path, diag: dict) -> None:
 def _run_dsh_diagnostic(
     task: Path,
     out_dir: Path,
-    device: int,
+    device: int | str,
     timeout_s: int,
     provider: str,
     model: str,
@@ -300,7 +300,10 @@ Finish as soon as `{diag_json}` is written. Do not ask questions.
 
     env = os.environ.copy()
     env[api_key_env] = api_key
-    env["ASCEND_RT_VISIBLE_DEVICES"] = str(device)
+    if str(device).strip().lower() == "auto":
+        env.pop("ASCEND_RT_VISIBLE_DEVICES", None)
+    else:
+        env["ASCEND_RT_VISIBLE_DEVICES"] = str(device)
     env["DSH_PERMISSION_MODE"] = os.environ.get("SEAM_DSH_PERMISSION_MODE", "danger-full-access")
     env["NO_PROXY"] = "127.0.0.1,localhost,::1"
     env["no_proxy"] = "127.0.0.1,localhost,::1"
@@ -337,7 +340,7 @@ def main() -> int:
     parser.add_argument("--task", required=True)
     parser.add_argument("--output", default="")
     parser.add_argument("--uuid", default="")
-    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--device", default="0", help="NPU device id or 'auto' for dynamic pool")
     parser.add_argument("--probe", action="store_true", help="run isolated probe + tiny bisection in explain_failure")
     parser.add_argument("--no-sanitize", action="store_true", help="disable conditional mssanitizer on E1_runtime failures")
     parser.add_argument("--no-notes", action="store_true", help="do not append failure-card to notes.md")

@@ -13,6 +13,14 @@ from pathlib import Path
 
 ERROR_RE = re.compile(r"(?P<file>[^\s:]+\.(?:cpp|cc|cxx|h|hpp)):(?P<line>\d+)(?::(?P<col>\d+))?:\s*(?P<msg>.+)")
 FAULT_KERNEL_RE = re.compile(r"(?:fault\s+)?kernel_name\s*=\s*([A-Za-z0-9_.-]+)", re.IGNORECASE)
+GLOBAL_KERNEL_ENTRY_RE = re.compile(r"__global__\s+__aicore__\s+void\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+CANN_BUILTIN_KERNEL_PREFIXES = (
+    "aclnn", "dsarandom", "te_", "statelessrandom", "reducemax", "reducemin",
+    "reducesum", "reducemean", "clipbyvalue", "cast_", "mul_", "add_", "sub_",
+    "div_", "fill_", "fills_", "broadcastto", "transpose", "axpy", "copy_",
+    "dropout", "zeroslike", "oneslike", "equal_", "greater_", "less_",
+    "abs_", "square_", "sqrt_", "rsqrt_", "exp_", "log_", "maximum_", "minimum_",
+)
 ASCEND_ERR_RE = re.compile(r"\b(507014|507015|507033|507034|500002|107020)\b")
 HW_UNIT_RE = re.compile(r"\b(MTE2|MTE3|MTE1|VEC|VECTOR|CUBE|FIXP|SCALAR|AICPU)\b", re.IGNORECASE)
 ASCEND_CODE_MEANINGS = {
@@ -201,6 +209,67 @@ def _collect_plog_files(task: Path, failure: dict) -> list[Path]:
     return plog_files
 
 
+def extract_candidate_kernel_names(task: Path) -> set[str]:
+    """Extract declared __global__ __aicore__ kernel entry names from workspace op_kernel sources."""
+    names: set[str] = set()
+    kernel_dir = task / "op_kernel"
+    if kernel_dir.is_dir():
+        for cpp in kernel_dir.glob("*.cpp"):
+            try:
+                txt = cpp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for m in GLOBAL_KERNEL_ENTRY_RE.finditer(txt):
+                names.add(m.group(1).lower())
+    if not names:
+        sol = read_json(task / "solution.json")
+        for entry in sol.get("sources") or []:
+            p = str(entry.get("path") or "")
+            if "op_kernel" in p and p.endswith((".cpp", ".h", ".hpp")):
+                for m in GLOBAL_KERNEL_ENTRY_RE.finditer(str(entry.get("content") or "")):
+                    names.add(m.group(1).lower())
+    return names
+
+
+def is_candidate_fault_kernel(task: Path, fault_kernel: str) -> bool:
+    """Distinguish workspace candidate Ascend C kernels from CANN/PyTorch builtin kernels."""
+    fk = (fault_kernel or "").strip()
+    if not fk:
+        return False
+    fk_low = fk.lower()
+    declared = extract_candidate_kernel_names(task)
+    if declared:
+        for name in declared:
+            if fk_low == name or fk_low.startswith(name + "_"):
+                return True
+        # When workspace declares explicit kernel entries, CANN builtin kernels (e.g. ReduceMax_*, ClipByValueV2_*)
+        # must NEVER be misclassified as candidate kernels.
+        if fk_low.startswith(CANN_BUILTIN_KERNEL_PREFIXES):
+            return False
+        # Also match normalized task/definition name (e.g. SampleOp -> sample_op_0_mix_aiv)
+        defn = read_json(task / "definition.json")
+        def_norm = re.sub(r"[^a-z0-9]", "", str(defn.get("name") or task.name).lower())
+        fk_norm = re.sub(r"[^a-z0-9]", "", fk_low)
+        if def_norm and len(def_norm) >= 4 and fk_norm.startswith(def_norm):
+            return True
+        return False
+    return not fk_low.startswith(CANN_BUILTIN_KERNEL_PREFIXES)
+
+
+def _empty_runtime_info() -> dict:
+    return {
+        "stage": "",
+        "fault_kernel": "",
+        "is_candidate_kernel": False,
+        "ascend_codes": [],
+        "ascend_code_meanings": {},
+        "hw_units": [],
+        "exception_reasons": [],
+        "plog_files": [],
+        "matched_lines": [],
+    }
+
+
 def parse_runtime_error(task: Path, failure: dict) -> dict:
     """Extract Ascend error codes, hardware unit, exception reason, fault kernel, and stage from logs & plogs."""
     candidates = [
@@ -235,8 +304,7 @@ def parse_runtime_error(task: Path, failure: dict) -> dict:
         if m:
             info["fault_kernel"] = m.group(1)
     if info["fault_kernel"]:
-        fk_low = info["fault_kernel"].lower()
-        info["is_candidate_kernel"] = not fk_low.startswith(("aclnn", "dsarandom", "te_"))
+        info["is_candidate_kernel"] = is_candidate_fault_kernel(task, info["fault_kernel"])
 
     codes = sorted(set(ASCEND_ERR_RE.findall(combined)))
     info["ascend_codes"] = codes
@@ -349,7 +417,7 @@ def run_conditional_sanitizer(
     task: Path,
     uuid: str,
     tool: str,
-    device: int,
+    device: int | str,
     out_dir: Path,
     timeout: int = 180,
 ) -> dict:
@@ -472,7 +540,7 @@ def _tiny_uuid(task: Path) -> str:
     return ""
 
 
-def probe_one(task: Path, uuid: str, device: int, timeout: int = 120) -> dict:
+def probe_one(task: Path, uuid: str, device: int | str, timeout: int = 120) -> dict:
     if not uuid:
         return {}
     cmd = [
@@ -519,16 +587,37 @@ def _has_active_build_failure(ev: dict) -> bool:
     return not executed_statuses
 
 
+def _has_active_runtime_failure(ev: dict) -> bool:
+    """Return True only when the active feedback actually contains runtime/timeout/launch/env/ref failures."""
+    statuses = ev.get("statuses") or {}
+    if any(k in statuses for k in ("RUNTIME_ERROR", "LAUNCH_ERROR", "TIMEOUT")):
+        return True
+    has_num_or_shape = any(k in statuses for k in ("INCORRECT_NUMERICAL", "INCORRECT_SHAPE"))
+    if has_num_or_shape:
+        return False
+    return ev.get("attribution") in ("environment", "reference")
+
+
+def _dominant_candidate_numerical_or_shape(ev: dict) -> bool:
+    """True when official/local evaluation ran candidate math on most cases (e.g. 45 numerical + 5 runtime)."""
+    statuses = ev.get("statuses") or {}
+    num_shape = int(statuses.get("INCORRECT_NUMERICAL") or 0) + int(statuses.get("INCORRECT_SHAPE") or 0)
+    passed = int(statuses.get("PASSED") or 0)
+    rt = int(statuses.get("RUNTIME_ERROR") or 0) + int(statuses.get("LAUNCH_ERROR") or 0) + int(statuses.get("TIMEOUT") or 0)
+    return (num_shape + passed) > 0 and num_shape > rt
+
+
 def classify(ev: dict, build_error: dict, runtime_info: dict) -> tuple[str, str]:
     if ev.get("build_gate") not in (None, 0) or "COMPILE_ERROR" in ev["statuses"] or ev["attribution"] == "build" or (build_error and _has_active_build_failure(ev)):
         return "E0_build", "compile/build failure"
-    if runtime_info.get("stage") == "input_gen":
+    active_rt = _has_active_runtime_failure(ev)
+    if runtime_info.get("stage") == "input_gen" and not _dominant_candidate_numerical_or_shape(ev):
         return "E4_environment", "input generation failure (not candidate math)"
-    if runtime_info.get("stage") == "reference" or ev["attribution"] == "reference":
+    if (runtime_info.get("stage") == "reference" or ev["attribution"] == "reference") and not _dominant_candidate_numerical_or_shape(ev):
         return "E5_reference", "reference implementation failure"
-    if runtime_info.get("is_candidate_kernel"):
+    if runtime_info.get("is_candidate_kernel") and active_rt:
         return "E1_runtime", f"candidate kernel runtime/timeout ({runtime_info.get('fault_kernel')})"
-    if ev["attribution"] == "environment":
+    if ev["attribution"] == "environment" and active_rt:
         return "E4_environment", "device/stream environment failure"
     if "RUNTIME_ERROR" in ev["statuses"] or "LAUNCH_ERROR" in ev["statuses"] or "TIMEOUT" in ev["statuses"]:
         return "E1_runtime", "runtime/launch/timeout failure"
@@ -661,7 +750,7 @@ def main() -> int:
     parser.add_argument("--probe", action="store_true")
     parser.add_argument("--sanitize", action="store_true", help="conditionally run mssanitizer on E1_runtime failures")
     parser.add_argument("--sanitizer-timeout", type=int, default=180)
-    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--device", default="0", help="NPU device id or 'auto' for dynamic pool")
     args = parser.parse_args()
     task = Path(args.task).resolve()
     ev = evidence(task)
@@ -669,7 +758,7 @@ def main() -> int:
     failure = first_by_status(ev["failures"], "RUNTIME_ERROR", "TIMEOUT", "LAUNCH_ERROR", "INCORRECT_SHAPE", "INCORRECT_NUMERICAL")
     if args.uuid:
         failure = next((f for f in ev["failures"] if f.get("workload") == args.uuid), failure)
-    runtime_info = parse_runtime_error(task, failure)
+    runtime_info = parse_runtime_error(task, failure) if _has_active_runtime_failure(ev) else _empty_runtime_info()
     klass, reason = classify(ev, build_error, runtime_info)
     flags = process_flags(task, ev)
     attr_diff = pass_vs_fail_diff(task, ev)
@@ -692,15 +781,22 @@ def main() -> int:
     )
     if can_probe:
         shape_evidence = probe_one(task, fail_uuid, args.device)
-        # Re-parse runtime logs & freshly captured isolated plog after probe_one
-        runtime_info = parse_runtime_error(
-            task,
-            {**failure, "workload": fail_uuid, "stage": shape_evidence.get("stage") or failure.get("stage")},
-        )
         probe_stage = str(shape_evidence.get("stage") or "")
         probe_status = str(shape_evidence.get("status") or "")
+        # Only re-parse runtime/plog logs if active failure is runtime OR isolated probe hit a runtime error
+        if _has_active_runtime_failure(ev) or probe_status in ("RUNTIME_ERROR", "TIMEOUT", "LAUNCH_ERROR"):
+            runtime_info = parse_runtime_error(
+                task,
+                {**failure, "workload": fail_uuid, "stage": probe_stage or failure.get("stage")},
+            )
         if probe_stage in ("input_gen", "reference"):
-            runtime_info["stage"] = probe_stage
+            if _dominant_candidate_numerical_or_shape(ev):
+                shape_evidence["probe_stage_conflict_warning"] = (
+                    f"isolated probe hit {probe_stage} on {fail_uuid}, but final feedback already has "
+                    f"dominant candidate numerical/shape failures; preserving candidate classification"
+                )
+            else:
+                runtime_info["stage"] = probe_stage
         klass, reason = classify(ev, build_error, runtime_info)
         # If ambiguous E4_environment reproduced in candidate stage during isolated probe -> promote to E1_runtime!
         if klass == "E4_environment" and probe_stage == "candidate" and probe_status in ("RUNTIME_ERROR", "TIMEOUT", "LAUNCH_ERROR"):

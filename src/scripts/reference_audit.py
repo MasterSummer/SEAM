@@ -19,6 +19,11 @@ import time
 import traceback
 from pathlib import Path
 
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from npu_pool import npu_lease  # noqa: E402
+
 DEFAULT_VENV_PYTHON = "/home/yiding/npu-kernelbench/.venv/bin/python"
 PYTHON = os.environ.get(
     "FAST_PYTHON",
@@ -212,7 +217,7 @@ def _worker_run_one(task: Path, workload_json: str, device_str: str) -> dict:
 
 def run_audit(
     task: Path,
-    device: int,
+    device: int | str,
     limit: int = 6,
     per_case_timeout: int = 60,
     workloads_arg: str = "",
@@ -240,79 +245,80 @@ def run_audit(
             "cases": [],
         }
 
-    env = os.environ.copy()
-    env["ASCEND_RT_VISIBLE_DEVICES"] = str(device)
-    env["ASCEND_LAUNCH_BLOCKING"] = "1"
-    env["PYTHONUNBUFFERED"] = "1"
-    kb_src = str(Path(kernelbench_root) / "src")
-    if Path(kb_src).is_dir():
-        env["PYTHONPATH"] = kb_src + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-
     cases: list[dict] = []
     self_path = str(Path(__file__).resolve())
-    for reason, workload in selected:
-        uid = str(workload.get("uuid") or "unknown")
-        cmd = [
-            PYTHON,
-            self_path,
-            "--task", str(task),
-            "--device", str(device),
-            "--worker-case", json.dumps(workload, ensure_ascii=False),
-        ]
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(task),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=max(10, int(per_case_timeout)),
-            )
-            parsed = None
-            for line in reversed(proc.stdout.splitlines()):
-                line = line.strip()
-                if line.startswith("{"):
-                    try:
-                        parsed = json.loads(line)
-                        break
-                    except json.JSONDecodeError:
-                        continue
-            if parsed is None:
-                err = (proc.stderr or proc.stdout or f"worker exited {proc.returncode}")[-500:]
-                if "No module named" in err and ("npu_kernelbench" in err or "torch" in err):
-                    return {
-                        "overall_status": "skipped",
-                        "reason": f"missing runtime dependency: {err.splitlines()[-1][:200]}",
-                        "audited": 0,
-                        "ok_count": 0,
-                        "flagged_uuids": [],
-                        "cases": [],
+    with npu_lease(device, kind="fast", owner=f"ref_audit:{task.name}") as actual_device:
+        env = os.environ.copy()
+        env["ASCEND_RT_VISIBLE_DEVICES"] = str(actual_device)
+        env["ASCEND_LAUNCH_BLOCKING"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
+        kb_src_s = str(Path(kernelbench_root) / "src")
+        if Path(kb_src_s).is_dir():
+            env["PYTHONPATH"] = kb_src_s + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+
+        for reason, workload in selected:
+            uid = str(workload.get("uuid") or "unknown")
+            cmd = [
+                PYTHON,
+                self_path,
+                "--task", str(task),
+                "--device", str(actual_device),
+                "--worker-case", json.dumps(workload, ensure_ascii=False),
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(task),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=max(10, int(per_case_timeout)),
+                )
+                parsed = None
+                for line in reversed(proc.stdout.splitlines()):
+                    line = line.strip()
+                    if line.startswith("{"):
+                        try:
+                            parsed = json.loads(line)
+                            break
+                        except json.JSONDecodeError:
+                            continue
+                if parsed is None:
+                    err = (proc.stderr or proc.stdout or f"worker exited {proc.returncode}")[-500:]
+                    if "No module named" in err and ("npu_kernelbench" in err or "torch" in err):
+                        return {
+                            "overall_status": "skipped",
+                            "reason": f"missing runtime dependency: {err.splitlines()[-1][:200]}",
+                            "audited": 0,
+                            "ok_count": 0,
+                            "flagged_uuids": [],
+                            "cases": [],
+                        }
+                    parsed = {
+                        "uuid": uid,
+                        "status": "reference_error",
+                        "stage": "unknown",
+                        "duration_s": 0.0,
+                        "has_nan": False,
+                        "has_inf": False,
+                        "outputs": [],
+                        "error": err,
                     }
-                parsed = {
+                parsed["reason"] = reason
+                cases.append(parsed)
+            except subprocess.TimeoutExpired:
+                cases.append({
                     "uuid": uid,
-                    "status": "reference_error",
-                    "stage": "unknown",
-                    "duration_s": 0.0,
+                    "reason": reason,
+                    "status": "reference_timeout",
+                    "stage": "reference",
+                    "duration_s": float(per_case_timeout),
                     "has_nan": False,
                     "has_inf": False,
                     "outputs": [],
-                    "error": err,
-                }
-            parsed["reason"] = reason
-            cases.append(parsed)
-        except subprocess.TimeoutExpired:
-            cases.append({
-                "uuid": uid,
-                "reason": reason,
-                "status": "reference_timeout",
-                "stage": "reference",
-                "duration_s": float(per_case_timeout),
-                "has_nan": False,
-                "has_inf": False,
-                "outputs": [],
-                "error": f"reference audit timed out after {per_case_timeout}s",
-            })
+                    "error": f"reference audit timed out after {per_case_timeout}s",
+                })
 
     ok_count = sum(1 for c in cases if c.get("status") == "ok")
     flagged = [
@@ -381,7 +387,7 @@ def render_markdown(report: dict) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", required=True)
-    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--device", default="0", help="NPU device id or 'auto' for dynamic pool")
     parser.add_argument("--limit", type=int, default=6)
     parser.add_argument("--per-case-timeout", type=int, default=60)
     parser.add_argument("--workloads", default="")

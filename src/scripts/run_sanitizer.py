@@ -19,6 +19,10 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from npu_pool import npu_lease  # noqa: E402
+
 PROBE = HERE / "fast_probe.py"
 DEFAULT_VENV_PYTHON = "/home/yiding/npu-kernelbench/.venv/bin/python"
 PYTHON = os.environ.get(
@@ -151,7 +155,7 @@ def run_sanitizer(
     task: Path,
     uuid: str,
     tool: str = "memcheck",
-    device: int = 0,
+    device: int | str = 0,
     timeout: int = 180,
     kernelbench_root: str = "/home/yiding/npu-kernelbench",
 ) -> dict:
@@ -187,59 +191,61 @@ def run_sanitizer(
 
     plog_dir = san_dir / "plog"
     plog_dir.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
-    env["ASCEND_RT_VISIBLE_DEVICES"] = str(device)
-    env["ASCEND_LAUNCH_BLOCKING"] = "1"
-    env["ASCEND_PROCESS_LOG_PATH"] = str(plog_dir)
-    env["ASCEND_GLOBAL_LOG_LEVEL"] = "3"
-    env["ASCEND_SLOG_PRINT_TO_STDOUT"] = "0"
-    env["PYTHONUNBUFFERED"] = "1"
-    kb_src = str(Path(kernelbench_root) / "src")
-    if Path(kb_src).is_dir():
-        env["PYTHONPATH"] = kb_src + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-
-    inner_cmd = [ms_bin, f"--tool={tool}", "--", PYTHON, str(PROBE), str(san_dir), str(device)]
-    if set_env:
-        cmd = [
-            "bash",
-            "-c",
-            f'source "{set_env}" >/dev/null 2>&1 || true; exec "$@"',
-            "_",
-            *inner_cmd,
-        ]
-    else:
-        cmd = inner_cmd
-
     analysis_dir = task / "analysis"
     analysis_dir.mkdir(parents=True, exist_ok=True)
     raw_log = analysis_dir / f"sanitizer_{tool}.log"
     started = time.time()
     timed_out = False
     rc = 0
-    combined = ""
-    with raw_log.open("w", encoding="utf-8") as log_stream:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(san_dir),
-            env=env,
-            stdout=log_stream,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        try:
-            rc = proc.wait(timeout=max(30, int(timeout)))
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            rc = 124
+    leased_device = 0
+    with npu_lease(device, kind="fast", owner=f"sanitizer:{tool}:{task.name}") as actual_device:
+        leased_device = actual_device
+        env = os.environ.copy()
+        env["ASCEND_RT_VISIBLE_DEVICES"] = str(actual_device)
+        env["ASCEND_LAUNCH_BLOCKING"] = "1"
+        env["ASCEND_PROCESS_LOG_PATH"] = str(plog_dir)
+        env["ASCEND_GLOBAL_LOG_LEVEL"] = "3"
+        env["ASCEND_SLOG_PRINT_TO_STDOUT"] = "0"
+        env["PYTHONUNBUFFERED"] = "1"
+        kb_src = str(Path(kernelbench_root) / "src")
+        if Path(kb_src).is_dir():
+            env["PYTHONPATH"] = kb_src + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+
+        inner_cmd = [ms_bin, f"--tool={tool}", "--", PYTHON, str(PROBE), str(san_dir), str(actual_device)]
+        if set_env:
+            cmd = [
+                "bash",
+                "-c",
+                f'source "{set_env}" >/dev/null 2>&1 || true; exec "$@"',
+                "_",
+                *inner_cmd,
+            ]
+        else:
+            cmd = inner_cmd
+
+        with raw_log.open("w", encoding="utf-8") as log_stream:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(san_dir),
+                env=env,
+                stdout=log_stream,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
             try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                proc.wait(timeout=10)
-            except Exception:  # noqa: BLE001
+                rc = proc.wait(timeout=max(30, int(timeout)))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                rc = 124
                 try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                    proc.wait(timeout=5)
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    proc.wait(timeout=10)
                 except Exception:  # noqa: BLE001
-                    pass
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        proc.wait(timeout=5)
+                    except Exception:  # noqa: BLE001
+                        pass
     combined = raw_log.read_text(encoding="utf-8", errors="replace")
     if timed_out:
         combined += f"\n[mssanitizer --tool={tool} timed out after {timeout}s]\n"
@@ -252,6 +258,7 @@ def run_sanitizer(
         "status": status,
         "tool": tool,
         "uuid": uuid,
+        "device": leased_device,
         "exit_code": rc,
         "duration_s": round(time.time() - started, 1),
         "mssanitizer_bin": ms_bin,
@@ -267,7 +274,7 @@ def main() -> int:
     parser.add_argument("--task", required=True)
     parser.add_argument("--uuid", required=True)
     parser.add_argument("--tool", choices=["memcheck", "synccheck", "racecheck", "initcheck"], default="memcheck")
-    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--device", default="0", help="NPU device id or 'auto' for dynamic pool")
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--kernelbench-root", default="/home/yiding/npu-kernelbench")
     parser.add_argument("--output", default="")

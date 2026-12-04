@@ -479,7 +479,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", required=True)
     parser.add_argument("--output", default="")
-    parser.add_argument("--device", type=int, default=None)
+    parser.add_argument("--device", default="", help="NPU device id or 'auto' (pool mode skips single-card probe)")
     parser.add_argument("--clean-card", type=int, default=None, help="optional spare card id for clean-card check")
     parser.add_argument("--probe", action="store_true", help="probe device health with device_probe.py")
     parser.add_argument("--use-agent", action="store_true", help="invoke autonomous dsh triage subagent on ambiguous failures")
@@ -491,8 +491,16 @@ def main() -> int:
     parser.add_argument("--profile", default=os.environ.get("SEAM_DSH_PROFILE", "headless"))
     args = parser.parse_args()
 
+    parsed_device: int | None = None
+    dev_raw = str(args.device or "").strip().lower()
+    if dev_raw and dev_raw not in {"auto", "pool", "none"}:
+        try:
+            parsed_device = int(dev_raw)
+        except ValueError:
+            parsed_device = None
+
     task = Path(args.task).expanduser().resolve()
-    ev = collect_evidence(task, device=args.device, probe=args.probe)
+    ev = collect_evidence(task, device=parsed_device, probe=args.probe and parsed_device is not None)
     baseline = deterministic_triage(ev)
     ev_public = {k: v for k, v in ev.items() if not k.startswith("_")}
 
@@ -510,7 +518,7 @@ def main() -> int:
             output_path=output,
             baseline=baseline,
             ev_public=ev_public,
-            device=args.device,
+            device=parsed_device,
             clean_card=args.clean_card,
             timeout_s=args.timeout,
             provider=args.provider,

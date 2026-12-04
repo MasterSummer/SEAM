@@ -21,6 +21,11 @@ import uuid
 from collections import Counter
 from pathlib import Path
 
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from npu_pool import is_auto_device, mark_card_cooldown, npu_lease  # noqa: E402
+
 SCHEMA = "kernelbench.feedback.v1"
 
 
@@ -257,6 +262,13 @@ def update_best(task: Path, solution: Path, envelope: dict) -> None:
     best_score_path(task).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 FAULT_KERNEL_RE = re.compile(r"(?:fault\s+)?kernel_name\s*=\s*([A-Za-z0-9_.-]+)", re.IGNORECASE)
+CANN_BUILTIN_KERNEL_PREFIXES = (
+    "aclnn", "dsarandom", "te_", "statelessrandom", "reducemax", "reducemin",
+    "reducesum", "reducemean", "clipbyvalue", "cast_", "mul_", "add_", "sub_",
+    "div_", "fill_", "fills_", "broadcastto", "transpose", "axpy", "copy_",
+    "dropout", "zeroslike", "oneslike", "equal_", "greater_", "less_",
+    "abs_", "square_", "sqrt_", "rsqrt_", "exp_", "log_", "maximum_", "minimum_",
+)
 
 
 def _extract_fault_kernel(text: str) -> str:
@@ -264,14 +276,16 @@ def _extract_fault_kernel(text: str) -> str:
     return match.group(1) if match else ""
 
 
+def _is_candidate_kernel_name(name: str) -> bool:
+    return bool(name and not name.lower().startswith(CANN_BUILTIN_KERNEL_PREFIXES))
+
+
 def classify_failure_origins(
     statuses: Counter, failures: list[dict], stderr: str, passed: int
 ) -> tuple[dict, str, dict]:
     evidence = stderr.lower()
     stderr_fault_kernel = _extract_fault_kernel(stderr)
-    stderr_is_candidate_kernel = bool(
-        stderr_fault_kernel and not stderr_fault_kernel.lower().startswith(("aclnn", "dsarandom", "te_"))
-    )
+    stderr_is_candidate_kernel = _is_candidate_kernel_name(stderr_fault_kernel)
     reference_op = any(marker in evidence for marker in (
         "aclnnreplicationpad", "aclnnuniform", "aclnninplaceuniform",
         "dsarandomuniform", "aclnnsub", "call aclnn", "reference run() failed",
@@ -285,9 +299,7 @@ def classify_failure_origins(
         status = str(failure.get("status") or "")
         msg = str(failure.get("message") or "").lower()
         fail_kernel = _extract_fault_kernel(str(failure.get("message") or "")) or stderr_fault_kernel
-        is_candidate_kernel = bool(
-            fail_kernel and not fail_kernel.lower().startswith(("aclnn", "dsarandom", "te_"))
-        )
+        is_candidate_kernel = _is_candidate_kernel_name(fail_kernel)
         msg_ref = any(marker in msg for marker in (
             "aclnninplaceuniform", "dsarandomuniform", "aclnnreplicationpad",
             "reference run() failed", "build_baseline", "gen_inputs",
@@ -419,56 +431,61 @@ def main() -> int:
         return 2
 
     workload_timeout = max(10, int(args.timeout * 0.75))
-    command = [
-        "uv", "run", "npu-kernelbench", "eval", str(task),
-        "--solution", str(solution),
-        "--runner", "persistent",
-        "--timeout", str(workload_timeout),
-        "--compile-timeout", "600",
-        "-o", str(traces),
-        "--verbose",
-        "--work-dir", str(work),
-        "--profile-dir", str(profile),
-        "--npu-ids", str(args.device),
-    ]
-    if args.mode == "smoke" and args.limit > 0:
-        command.extend(["--limit", str(args.limit)])
-    envelope["command"] = command
+    lease_kind = "full" if args.mode == "full" else "fast"
+    leased_device = 0
+    with npu_lease(args.device, kind=lease_kind, owner=f"kernel_eval:{args.mode}:{task.name}") as actual_device:
+        leased_device = actual_device
+        command = [
+            "uv", "run", "npu-kernelbench", "eval", str(task),
+            "--solution", str(solution),
+            "--runner", "persistent",
+            "--timeout", str(workload_timeout),
+            "--compile-timeout", "600",
+            "-o", str(traces),
+            "--verbose",
+            "--work-dir", str(work),
+            "--profile-dir", str(profile),
+            "--npu-ids", str(actual_device),
+        ]
+        if args.mode == "smoke" and args.limit > 0:
+            command.extend(["--limit", str(args.limit)])
+        envelope["command"] = command
+        envelope["device"] = actual_device
 
-    env = os.environ.copy()
-    env["ASCEND_RT_VISIBLE_DEVICES"] = str(args.device)
-    env["PYTHONUNBUFFERED"] = "1"
-    if not env.get("UV_CACHE_DIR"):
-        uv_cache = task / ".uv-cache"
-        uv_cache.mkdir(parents=True, exist_ok=True)
-        env["UV_CACHE_DIR"] = str(uv_cache)
-    env["UV_NO_PROGRESS"] = "1"
-    env.pop("NO_PROXY", None)
-    env.pop("no_proxy", None)
+        env = os.environ.copy()
+        env["ASCEND_RT_VISIBLE_DEVICES"] = str(actual_device)
+        env["PYTHONUNBUFFERED"] = "1"
+        if not env.get("UV_CACHE_DIR"):
+            uv_cache = task / ".uv-cache"
+            uv_cache.mkdir(parents=True, exist_ok=True)
+            env["UV_CACHE_DIR"] = str(uv_cache)
+        env["UV_NO_PROGRESS"] = "1"
+        env.pop("NO_PROXY", None)
+        env.pop("no_proxy", None)
 
-    try:
-        with stdout_path.open("w", encoding="utf-8") as stdout, stderr_path.open("w", encoding="utf-8") as stderr:
-            proc = subprocess.Popen(
-                command, cwd=str(root), env=env, stdout=stdout, stderr=stderr,
-                start_new_session=True,
-            )
-            try:
-                rc = proc.wait(timeout=args.timeout + 60)
-                envelope["exit_code"] = rc
-                envelope["status"] = "completed" if rc == 0 else "failure"
-            except subprocess.TimeoutExpired:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        try:
+            with stdout_path.open("w", encoding="utf-8") as stdout, stderr_path.open("w", encoding="utf-8") as stderr:
+                proc = subprocess.Popen(
+                    command, cwd=str(root), env=env, stdout=stdout, stderr=stderr,
+                    start_new_session=True,
+                )
                 try:
-                    proc.wait(timeout=15)
+                    rc = proc.wait(timeout=args.timeout + 60)
+                    envelope["exit_code"] = rc
+                    envelope["status"] = "completed" if rc == 0 else "failure"
                 except subprocess.TimeoutExpired:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                    proc.wait(timeout=10)
-                envelope["exit_code"] = 124
-                envelope["status"] = "timeout"
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        proc.wait(timeout=10)
+                    envelope["exit_code"] = 124
+                    envelope["status"] = "timeout"
 
-    except Exception as exc:
-        envelope["status"] = "failure"
-        envelope["summary"] = f"evaluator launch failed: {exc}"
+        except Exception as exc:
+            envelope["status"] = "failure"
+            envelope["summary"] = f"evaluator launch failed: {exc}"
 
     envelope["duration_s"] = round(time.time() - started, 1)
     stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace") if stdout_path.is_file() else ""
@@ -507,6 +524,8 @@ def main() -> int:
     origins, attribution_value, validity = classify_failure_origins(
         statuses, failures, stderr_text, passed
     )
+    if is_auto_device(args.device) and attribution_value == "environment":
+        mark_card_cooldown(leased_device, seconds=120, reason="kernel_eval_env_fault")
     metrics["failure_origins"] = origins
     metrics["valid_evaluation"] = validity["valid_evaluation"]
     metrics["reference_failures"] = validity["reference_failures"]

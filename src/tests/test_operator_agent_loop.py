@@ -1465,6 +1465,196 @@ def test_run_operator_agent_transport_retry_in_place(tmp_path: Path):
     assert run_meta["agent_attempts"] == 2
 
 
+def test_explain_failure_no_stale_plog_hijack_and_builtin_kernel_filtering(tmp_path: Path, monkeypatch):
+    ef = _load_script("explain_failure")
+    ke = _load_script("kernel_eval")
+
+    # 1. Flux regression: 59 PASSED + 1 INCORRECT_NUMERICAL with stale plog containing ReduceMax_99 -> MUST stay E3_numerical!
+    out = tmp_path / "run_flux"
+    ws = out / "workspace"
+    _make_sample_task(ws)
+    (ws / "op_kernel").mkdir()
+    (ws / "op_kernel" / "flux_kernel.cpp").write_text(
+        'extern "C" __global__ __aicore__ void flux_proj_kernel(GM_ADDR x) {}\n',
+        encoding="utf-8",
+    )
+    _load_script("make_task_card").make_card(ws, ws / "task_card")
+    (out / "run.json").write_text(json.dumps({"task": "Flux", "agent_exit": 0, "build_gate": 0, "full_exit": 1}))
+    stale_plog = ws / "fast_eval" / "plog" / "old"
+    stale_plog.mkdir(parents=True)
+    (stale_plog / "plog-1.log").write_text(
+        "[ERROR] RUNTIME: fault kernel_name=ReduceMax_99a1b2 507015\n",
+        encoding="utf-8",
+    )
+    (ws / "final-feedback.jsonl").write_text(
+        json.dumps({
+            "kind": "full",
+            "status": "completed",
+            "summary": "full 59/60 passed (complete)",
+            "attribution": "candidate",
+            "metrics": {"operator_passed": False, "statuses": {"PASSED": 59, "INCORRECT_NUMERICAL": 1}},
+            "failures": [{"workload": "u-large", "status": "INCORRECT_NUMERICAL", "max_absolute_error": 18.0}],
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "explain_failure.py"), "--task", str(ws), "--no-notes"],
+        capture_output=True, text=True, check=True,
+    )
+    ev = json.loads((ws / "analysis" / "evidence.json").read_text(encoding="utf-8"))
+    assert ev["class"] == "E3_numerical"
+    assert ev["runtime_info"]["fault_kernel"] == ""
+
+    # 2. Builtin kernel filtering vs declared workspace kernel
+    assert ef.is_candidate_fault_kernel(ws, "ReduceMax_99a1b2") is False
+    assert ef.is_candidate_fault_kernel(ws, "ClipByValueV2_abc") is False
+    assert ef.is_candidate_fault_kernel(ws, "flux_proj_kernel_0_mix_aiv") is True
+    assert ke._is_candidate_kernel_name("ReduceMax_99a1b2") is False
+    assert ke._is_candidate_kernel_name("ClipByValueV2_abc") is False
+    assert ke._is_candidate_kernel_name("flux_proj_kernel_0_mix_aiv") is True
+
+    # 3. FusedInfer regression: 45 INCORRECT_NUMERICAL + 5 RUNTIME_ERROR must NOT be overridden to E4_environment (input_gen)
+    # when a single isolated probe hits input_gen
+    out2 = tmp_path / "run_fused"
+    ws2 = out2 / "workspace"
+    _make_sample_task(ws2)
+    _load_script("make_task_card").make_card(ws2, ws2 / "task_card")
+    (out2 / "run.json").write_text(json.dumps({"task": "FusedInfer", "agent_exit": 0, "build_gate": 0, "full_exit": 1}))
+    (ws2 / "final-feedback.jsonl").write_text(
+        json.dumps({
+            "kind": "full",
+            "status": "completed",
+            "summary": "full 0/50 passed (complete)",
+            "attribution": "candidate",
+            "metrics": {"operator_passed": False, "statuses": {"INCORRECT_NUMERICAL": 45, "RUNTIME_ERROR": 5}},
+            "failures": [{"workload": "u-large", "status": "RUNTIME_ERROR", "message": "err"}],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ef, "probe_one", lambda t, u, d, timeout=120: {"uuid": u, "status": "RUNTIME_ERROR", "stage": "input_gen"})
+    monkeypatch.setattr(sys, "argv", ["explain_failure.py", "--task", str(ws2), "--probe", "--no-notes"])
+    assert ef.main() == 0
+    ev2 = json.loads((ws2 / "analysis" / "evidence.json").read_text(encoding="utf-8"))
+    assert ev2["class"] != "E4_environment"
+    assert "probe_stage_conflict_warning" in ev2["shape_evidence"]
+
+
+def test_npu_pool_exclusive_leases_fast_reserve_cooldown_crash_safe_and_cli(tmp_path: Path):
+    import pytest
+    import signal
+
+    pool = _load_script("npu_pool")
+    pdir = tmp_path / "pool"
+
+    # 1. Explicit numeric device bypasses locking
+    with pool.npu_lease("3", pool_dir=pdir, cards=[0, 1]) as dev:
+        assert dev == 3
+
+    # 2. Exclusive leases across 2 cards
+    with pool.acquire_npu(cards=[0, 1], pool_dir=pdir, kind="fast", fast_reserve=0) as c1:
+        with pool.acquire_npu(cards=[0, 1], pool_dir=pdir, kind="fast", fast_reserve=0) as c2:
+            assert {c1, c2} == {0, 1}
+            with pytest.raises(TimeoutError):
+                with pool.acquire_npu(cards=[0, 1], pool_dir=pdir, kind="fast", wait_timeout=0.25, fast_reserve=0):
+                    pass
+
+    # 3. Fast vs Full lane isolation: 4 cards with fast_reserve=2 -> max 2 full, fast still acquires reserved cards!
+    with pool.acquire_npu(cards=[0, 1, 2, 3], pool_dir=pdir, kind="full", fast_reserve=2) as f1:
+        with pool.acquire_npu(cards=[0, 1, 2, 3], pool_dir=pdir, kind="full", fast_reserve=2) as f2:
+            assert f1 != f2
+            with pytest.raises(TimeoutError):
+                with pool.acquire_npu(cards=[0, 1, 2, 3], pool_dir=pdir, kind="full", wait_timeout=0.25, fast_reserve=2):
+                    pass
+            with pool.acquire_npu(cards=[0, 1, 2, 3], pool_dir=pdir, kind="fast", fast_reserve=2) as fast_c:
+                assert fast_c not in {f1, f2}
+
+    # 4. Cooldown causes acquire_npu to skip card 0 and pick card 1
+    pdir_cd = tmp_path / "pool_cd"
+    pool.mark_card_cooldown(0, seconds=60, reason="test_fault", pool_dir=pdir_cd)
+    with pool.acquire_npu(cards=[0, 1], pool_dir=pdir_cd, kind="fast", fast_reserve=0) as picked:
+        assert picked == 1
+
+    # 5. OS crash-safety: SIGKILL child holding lock immediately frees the card for parent
+    pdir_crash = tmp_path / "pool_crash"
+    holder_script = (
+        f"import sys, time; sys.path.insert(0, {str(SCRIPTS_DIR)!r}); "
+        f"import npu_pool; from pathlib import Path; "
+        f"ctx = npu_pool.acquire_npu(cards=[7], pool_dir=Path({str(pdir_crash)!r}), fast_reserve=0); "
+        f"c = ctx.__enter__(); print(c, flush=True); time.sleep(60)"
+    )
+    child = subprocess.Popen([sys.executable, "-c", holder_script], stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == "7"
+        with pytest.raises(TimeoutError):
+            with pool.acquire_npu(cards=[7], pool_dir=pdir_crash, wait_timeout=0.2, fast_reserve=0):
+                pass
+        child.send_signal(signal.SIGKILL)
+        child.wait(timeout=5)
+        with pool.acquire_npu(cards=[7], pool_dir=pdir_crash, wait_timeout=1.0, fast_reserve=0) as reclaimed:
+            assert reclaimed == 7
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+    # 6. CLI `run` injects ASCEND_RT_VISIBLE_DEVICES and `status` outputs valid JSON
+    pdir_cli = tmp_path / "pool_cli"
+    proc_run = subprocess.run(
+        [
+            sys.executable, str(SCRIPTS_DIR / "npu_pool.py"),
+            "--pool-dir", str(pdir_cli), "--cards", "4,5",
+            "run", "--", sys.executable, "-c",
+            "import os; print(os.environ['ASCEND_RT_VISIBLE_DEVICES'])",
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    assert proc_run.stdout.strip() in {"4", "5"}
+    proc_st = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "npu_pool.py"), "--pool-dir", str(pdir_cli), "--cards", "4,5", "status"],
+        capture_output=True, text=True, check=True,
+    )
+    st_data = json.loads(proc_st.stdout)
+    assert len(st_data["cards"]) == 2
+    assert all(c["state"] == "free" for c in st_data["cards"])
+
+
+def test_run_operator_agent_device_auto_prompt_and_eval_only(tmp_path: Path):
+    task_dir = tmp_path / "PooledOp"
+    _make_sample_task(task_dir)
+    kb_dir = tmp_path / "kb"
+    kb_dir.mkdir()
+    out_dir = tmp_path / "out_auto"
+
+    env = os.environ.copy()
+    env["SEAM_TMPDIR"] = str(tmp_path / "tmp")
+    env["UV_CACHE_DIR"] = str(tmp_path / "uv")
+    env["PIP_CACHE_DIR"] = str(tmp_path / "pip")
+    env["MODELSCOPE_CACHE"] = str(tmp_path / "ms")
+    env["SEAM_ASCENDC_KB"] = str(tmp_path / "kb_auto.sqlite")
+    env["SEAM_NPU_POOL_DIR"] = str(tmp_path / "npu_pool")
+
+    proc = subprocess.run(
+        [
+            "bash", str(SCRIPTS_DIR / "run_operator_agent.sh"),
+            str(task_dir), str(kb_dir),
+            "--target-soc", "Ascend910B3", "--device", "auto",
+            "--npu-pool", "2,3", "--build-jobs", "4",
+            "--operator-output-dir", str(out_dir),
+            "--run-id", "test-auto-1",
+            "--eval-only", "--skip-ref-audit", "--no-diagnose-agent", "--no-triage-agent",
+        ],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    prompt_txt = (out_dir / "test-auto-1.prompt.txt").read_text(encoding="utf-8")
+    assert "dynamic NPU pool: 2,3" in prompt_txt
+    assert "npu_pool.py run" in prompt_txt
+    assert (out_dir / "workspace" / "triage.json").is_file()
+
+
+
 
 
 

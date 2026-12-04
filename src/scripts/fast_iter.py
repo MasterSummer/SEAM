@@ -32,6 +32,10 @@ PYTHON = os.environ.get(
     DEFAULT_VENV_PYTHON if Path(DEFAULT_VENV_PYTHON).is_file() else sys.executable,
 )
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from npu_pool import is_auto_device, mark_card_cooldown, npu_lease  # noqa: E402
+
 BOOTSTRAP = HERE / "fast_bootstrap.py"
 PROBE = HERE / "fast_probe.py"
 QUERY_KB = HERE / "query_kb.py"
@@ -680,7 +684,7 @@ def run(
     staged: Path,
     limit: int,
     workloads: str,
-    device: int,
+    device: int | str,
     timeout: int,
     suite: str = "first",
     isolate: bool = False,
@@ -694,6 +698,33 @@ def run(
     selected = select_suite(task, all_workloads, suite, limit, workloads)
     if not selected:
         raise SystemExit("no workloads selected")
+    with npu_lease(device, kind="fast", owner=f"fast_iter:{task.name}") as leased_device:
+        return _run_on_device(
+            task=task,
+            staged=staged,
+            selected=selected,
+            device=leased_device,
+            device_was_auto=is_auto_device(device),
+            timeout=timeout,
+            suite=suite,
+            isolate=isolate,
+            auto_isolate=auto_isolate,
+            auto_sanitize=auto_sanitize,
+        )
+
+
+def _run_on_device(
+    task: Path,
+    staged: Path,
+    selected: list[dict],
+    device: int,
+    device_was_auto: bool,
+    timeout: int,
+    suite: str,
+    isolate: bool,
+    auto_isolate: bool,
+    auto_sanitize: bool,
+) -> dict:
     fast = sync_eval_dir(task, staged, selected, device)
     plog_root = fast / "plog"
     plog_root.mkdir(parents=True, exist_ok=True)
@@ -841,6 +872,7 @@ def run(
     )
     out_payload: dict = {
         "status": run_status,
+        "device": device,
         "duration_s": round(time.time() - started, 1),
         "suite": suite,
         "tested": len(traces),
@@ -862,20 +894,25 @@ def run(
         out_payload["kb_hints"] = kb_hints
     if auto_sanitizer:
         out_payload["auto_sanitizer"] = auto_sanitizer
+    if device_was_auto and run_status == "failed":
+        err_blob = ("\n".join(stderr_chunks)).lower()
+        if any(m in err_blob for m in ("rtstreamsynchronizewithtimeout", "device fault", "suspect remote error")):
+            mark_card_cooldown(device, seconds=120, reason="fast_iter_device_fault")
     return out_payload
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    default_jobs = int(os.environ.get("SEAM_BUILD_JOBS", str(min(8, os.cpu_count() or 1))))
     for name in ("build", "run", "bootstrap"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--task", required=True)
         cmd.add_argument("--solution", default="")
-        cmd.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
+        cmd.add_argument("--jobs", type=int, default=default_jobs)
         cmd.add_argument("--limit", type=int, default=2)
         cmd.add_argument("--workloads", default="")
-        cmd.add_argument("--device", type=int, default=0)
+        cmd.add_argument("--device", default="0", help="NPU device id or 'auto' for dynamic pool")
         cmd.add_argument("--timeout", type=int, default=300)
         cmd.add_argument("--feedback", default="")
         cmd.add_argument("--suite", choices=["auto", "gate", "first", "matrix", "edge", "all"], default="first")

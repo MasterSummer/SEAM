@@ -38,6 +38,8 @@ Options:
   --no-sanitize              Disable conditional mssanitizer inside post-run diagnosis
   --repair-rounds N          In-budget diagnose->repair->full closed-loop rounds (default 1)
   --min-repair-budget SEC    Minimum remaining budget to start a repair round (default 900)
+  --npu-pool CARDS           Comma-separated NPU pool when --device auto (default SEAM_NPU_POOL or 0..7)
+  --build-jobs N             Default cmake --build -j parallelism (exported as SEAM_BUILD_JOBS)
   -h, --help
 USAGE
 }
@@ -62,6 +64,8 @@ NO_TRIAGE_AGENT=0
 NO_SANITIZE=0
 REPAIR_ROUNDS="${SEAM_REPAIR_ROUNDS:-1}"
 MIN_REPAIR_BUDGET="${SEAM_MIN_REPAIR_BUDGET:-900}"
+NPU_POOL="${SEAM_NPU_POOL:-0,1,2,3,4,5,6,7}"
+BUILD_JOBS="${SEAM_BUILD_JOBS:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -85,6 +89,8 @@ while [[ $# -gt 0 ]]; do
     --no-sanitize) NO_SANITIZE=1; shift ;;
     --repair-rounds) REPAIR_ROUNDS="$2"; shift 2 ;;
     --min-repair-budget) MIN_REPAIR_BUDGET="$2"; shift 2 ;;
+    --npu-pool) NPU_POOL="$2"; shift 2 ;;
+    --build-jobs) BUILD_JOBS="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -92,6 +98,10 @@ done
 
 [[ -n "$TARGET_SOC" ]] || { echo "--target-soc is required" >&2; exit 2; }
 [[ -n "$DEVICE" ]] || { echo "--device is required" >&2; exit 2; }
+export SEAM_NPU_POOL="$NPU_POOL"
+if [[ -n "$BUILD_JOBS" ]]; then
+  export SEAM_BUILD_JOBS="$BUILD_JOBS"
+fi
 TASK_DIR="$(cd "$TASK_DIR" && pwd -P)"
 KB_ROOT="$(cd "$KB_ROOT" && pwd -P)"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
@@ -312,6 +322,17 @@ RESUME MODE (continue from existing workspace — DO NOT restart from scratch):
 "
 fi
 
+if [[ "$DEVICE" == "auto" ]]; then
+  NPU_LINE="NPU: auto (dynamic NPU pool: $NPU_POOL — fast_iter.py / kernel_eval.py / run_sanitizer.py lease a free card automatically; wrap any ad-hoc torch_npu command with 'python3 $REPO_ROOT/src/scripts/npu_pool.py run -- <cmd>')"
+  PREFLIGHT_LINE="0. Preflight first: run 'python3 $REPO_ROOT/src/scripts/npu_pool.py run -- python -c \"import torch,torch_npu; print(torch.npu.is_available(), torch.npu.device_count())\"'.
+   If no NPU device is visible, stop and report an environment blocker immediately."
+else
+  NPU_LINE="NPU: $DEVICE (set ASCEND_RT_VISIBLE_DEVICES=$DEVICE)"
+  PREFLIGHT_LINE="0. Preflight first: run 'ls -l /dev/davinci$DEVICE' and a tiny
+   'python -c \"import torch,torch_npu; print(torch.npu.is_available(), torch.npu.device_count())\"'.
+   If the device is not visible, stop and report an environment blocker immediately."
+fi
+
 cat > "$PROMPT" <<EOF
 You are a senior Ascend C / KernelBench engineer. Work directly in this workspace.
 Do NOT call seam_workflow, do not use the old phase pipeline, and do not wait for a separate fixer.
@@ -319,7 +340,7 @@ ${RESUME_SECTION}
 Task: $TASK_NAME
 Level dir: $(dirname "$TASK_DIR")
 Target SoC: $TARGET_SOC
-NPU: $DEVICE (set ASCEND_RT_VISIBLE_DEVICES=$DEVICE)
+$NPU_LINE
 Workspace: $WORKSPACE
 Official task data: $TASK_DIR
 KernelBench root: $KB_ROOT
@@ -352,9 +373,7 @@ Optional tools (on demand only):
 - official smoke (\`kernel_eval.py smoke --limit 1\`), skeleton check (\`validate_task_card.py\`), selftest (\`selftest_eval.py\`).
 
 Rules:
-0. Preflight first: run 'ls -l /dev/davinci$DEVICE' and a tiny
-   'python -c "import torch,torch_npu; print(torch.npu.is_available(), torch.npu.device_count())"'.
-   If the device is not visible, stop and report an environment blocker immediately.
+$PREFLIGHT_LINE
 1. Read task_card/checklist.md, task_card/boundary_profile.json, task_card/kb_context.md (preloaded CANN 8.3.RC1 cards, manifest & official operator examples), task_card/reference_audit.md (if present),
    invalid_rules.md, api_desc.md, cases.csv, and required_cases.csv first, then definition.json and workload.jsonl.
    If task_card/reference_audit.md flags UUIDs as reference_nan_inf/reference_error, do NOT distort candidate math to match a broken reference.
@@ -403,7 +422,15 @@ run_dsh_once() {
   (
     cd "$WORKSPACE"
     export TMPDIR="$RUNTIME_TMP" SEAM_AGENT_TMPDIR="$RUNTIME_TMP"
-    export ASCEND_RT_VISIBLE_DEVICES="$DEVICE"
+    if [[ "$DEVICE" == "auto" ]]; then
+      unset ASCEND_RT_VISIBLE_DEVICES || true
+      export SEAM_NPU_POOL="$NPU_POOL"
+    else
+      export ASCEND_RT_VISIBLE_DEVICES="$DEVICE"
+    fi
+    if [[ -n "$BUILD_JOBS" ]]; then
+      export SEAM_BUILD_JOBS="$BUILD_JOBS"
+    fi
     export SEAM_ASCENDC_KB="$KB_DB_PATH"
     export SEAM_PROVIDER="$PROVIDER" SEAM_MODEL="$MODEL" SEAM_BASE_URL="$BASE_URL" SEAM_API_KEY_ENV="$API_KEY_ENV" SEAM_DSH_PROFILE="$PROFILE"
     # bwrap's fresh /dev hides davinci nodes; this profile is trusted and needs NPU access.
@@ -636,9 +663,11 @@ Required steps (in order):
    - python3 $REPO_ROOT/src/scripts/query_kb.py symbol <StructOrAPI>
    - python3 $REPO_ROOT/src/scripts/query_kb.py error <CodeOrMsg>
 3. Make ONE focused hypothesis-driven fix targeting ONLY the diagnosed root cause.
-4. Rebuild and verify locally on the failing UUIDs from replay.json PLUS passing gate cases:
-   - python3 $REPO_ROOT/src/scripts/fast_iter.py build --task $WORKSPACE
-   - python3 $REPO_ROOT/src/scripts/fast_iter.py run --task $WORKSPACE --suite auto --limit 8 --device $DEVICE --feedback $WORKSPACE/feedback.jsonl
+4. Rebuild and verify locally:
+   - First iterate on ONE failing UUID from replay.json with \`--workloads <first_failed_uuid> --limit 1 --isolate\` until it passes (fast single-case convergence; do NOT waste cycles re-running full suites before the failing case passes).
+   - Then verify all failing UUIDs from replay.json PLUS passing gate cases:
+     - python3 $REPO_ROOT/src/scripts/fast_iter.py build --task $WORKSPACE
+     - python3 $REPO_ROOT/src/scripts/fast_iter.py run --task $WORKSPACE --suite auto --limit 8 --device $DEVICE --feedback $WORKSPACE/feedback.jsonl
 5. Sync solution.json with workspace sources, run \`python3 $REPO_ROOT/src/scripts/review_solution.py --task $WORKSPACE\`, and finish cleanly so the harness immediately runs authoritative full eval again.
 
 Do not modify definition.json or workload.jsonl. Do not ask questions.

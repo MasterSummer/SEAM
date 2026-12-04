@@ -97,7 +97,8 @@ def decide_followup(
     min_budget = max(600, int(min_repair_budget))
 
     if decision == "retry_clean_card":
-        state.bad_cards.add(card)
+        if card >= 0:
+            state.bad_cards.add(card)
         has_solution = bool(ev.get("solution") or ev.get("has_best"))
         build_ok = ev.get("build_gate") in (None, 0)
         can_eval_only = (
@@ -172,6 +173,15 @@ def main() -> int:
     parser.add_argument("--kernelbench-root", required=True)
     parser.add_argument("--output-root", required=True)
     parser.add_argument("--cards", default="0,1,2,3,4,5,6,7")
+    parser.add_argument("--workers", type=int, default=0,
+                        help="concurrent agent workers in dynamic NPU pool mode (0 = legacy 1-worker-per-card pinned mode)")
+    parser.add_argument("--pooled", action="store_true",
+                        help="enable dynamic NPU card leasing (defaults to 2x len(cards) workers when --workers=0)")
+    parser.add_argument("--npu-pool-dir", default="", help="shared flock directory for dynamic NPU pool")
+    parser.add_argument("--fast-reserve", type=int, default=-1,
+                        help="NPU cards reserved for fast_iter/sanitizer vs full eval (-1 = auto)")
+    parser.add_argument("--build-jobs", type=int, default=0,
+                        help="cmake --build -j jobs per worker (0 = auto: 4 in pooled mode, 8 in pinned mode)")
     parser.add_argument("--target-soc", default="Ascend910B3")
     parser.add_argument("--provider", default=os.environ.get("SEAM_PROVIDER", "chuangzhi"))
     parser.add_argument("--model", default=os.environ.get("SEAM_MODEL", "deepseek-v4-flash-0731"))
@@ -194,7 +204,19 @@ def main() -> int:
     out_root.mkdir(parents=True, exist_ok=True)
     status_tsv = out_root / "status.tsv"
     cards = [int(c.strip()) for c in args.cards.split(",") if c.strip()]
+    pooled_mode = bool(args.pooled or args.workers > 0)
+    num_workers = args.workers if args.workers > 0 else (max(1, len(cards) * 2) if pooled_mode else len(cards))
+    pool_dir = Path(args.npu_pool_dir).expanduser().resolve() if args.npu_pool_dir else (out_root / ".npu_pool")
+    build_jobs = args.build_jobs if args.build_jobs > 0 else (4 if pooled_mode else 0)
     task_list = load_tasks(Path(args.tasks).expanduser().resolve())
+
+    # In pooled mode, pre-filter obviously broken cards once at startup (keep all if probe unavailable)
+    pool_cards = list(cards)
+    if pooled_mode and len(cards) > 1:
+        healthy_cards = [c for c in cards if _probe_card(c, args.python)]
+        if healthy_cards:
+            pool_cards = healthy_cards
+    pool_cards_csv = ",".join(str(c) for c in pool_cards)
 
     lock = threading.Lock()
     pending: queue.Queue[TaskState] = queue.Queue()
@@ -219,43 +241,54 @@ def main() -> int:
             with status_tsv.open("a", encoding="utf-8") as stream:
                 stream.write("\t".join(map(str, cols)) + "\n")
 
-    def worker(card: int) -> None:
+    def worker(slot: int) -> None:
         while not done_event.is_set():
             try:
                 task_state = pending.get(timeout=1.0)
             except queue.Empty:
                 continue
 
-            # If this card was previously marked bad for this task and other cards exist, defer.
-            if card in task_state.bad_cards and len(task_state.bad_cards) < len(cards):
-                pending.put(task_state)
-                time.sleep(2.0)
-                continue
-
-            if not _probe_card(card, args.python):
-                emit("PROBE_FAIL", card, task_state.level, task_state.name, time.strftime("%F %T"))
-                task_state.bad_cards.add(card)
-                if len(task_state.bad_cards) < len(cards):
+            if not pooled_mode:
+                card = slot
+                # If this card was previously marked bad for this task and other cards exist, defer.
+                if card in task_state.bad_cards and len(task_state.bad_cards) < len(cards):
                     pending.put(task_state)
-                else:
-                    task_state.status = "stopped_no_healthy_card"
-                    with lock:
-                        inflight["count"] -= 1
-                        if inflight["count"] <= 0:
-                            done_event.set()
-                time.sleep(5.0)
-                continue
+                    time.sleep(2.0)
+                    continue
+
+                if not _probe_card(card, args.python):
+                    emit("PROBE_FAIL", card, task_state.level, task_state.name, time.strftime("%F %T"))
+                    task_state.bad_cards.add(card)
+                    if len(task_state.bad_cards) < len(cards):
+                        pending.put(task_state)
+                    else:
+                        task_state.status = "stopped_no_healthy_card"
+                        with lock:
+                            inflight["count"] -= 1
+                            if inflight["count"] <= 0:
+                                done_event.set()
+                    time.sleep(5.0)
+                    continue
+                device_arg = str(card)
+                slot_label = str(card)
+                run_tag = f"c{card}"
+                followup_card = card
+            else:
+                device_arg = "auto"
+                slot_label = f"w{slot}"
+                run_tag = f"w{slot}"
+                followup_card = -1
 
             task_state.out_dir.mkdir(parents=True, exist_ok=True)
             task_state.attempts += 1
             budget = task_state.next_budget_s
-            run_id = f"sched-c{card}-a{task_state.attempts}-{task_state.level}-{task_state.name.lower()}"
+            run_id = f"sched-{run_tag}-a{task_state.attempts}-{task_state.level}-{task_state.name.lower()}"
             cmd = [
                 "bash", str(RUNNER),
                 str(data_root / task_state.level / task_state.name),
                 str(kb_root),
                 "--target-soc", args.target_soc,
-                "--device", str(card),
+                "--device", device_arg,
                 "--task-budget", str(max(60, budget)),
                 "--full-timeout", str(args.full_timeout),
                 "--provider", args.provider,
@@ -265,6 +298,10 @@ def main() -> int:
                 "--operator-output-dir", str(task_state.out_dir),
                 "--run-id", run_id,
             ]
+            if pooled_mode:
+                cmd += ["--npu-pool", pool_cards_csv]
+            if build_jobs > 0:
+                cmd += ["--build-jobs", str(build_jobs)]
             if args.skip_ref_audit:
                 cmd.append("--skip-ref-audit")
             if task_state.eval_only:
@@ -274,7 +311,12 @@ def main() -> int:
 
             env = os.environ.copy()
             env.setdefault("NPU_KB_INPUT_CPU", "1")
-            emit("START", card, task_state.level, task_state.name, f"attempt={task_state.attempts}",
+            if pooled_mode:
+                env["SEAM_NPU_POOL"] = pool_cards_csv
+                env["SEAM_NPU_POOL_DIR"] = str(pool_dir)
+                if args.fast_reserve >= 0:
+                    env["SEAM_NPU_FAST_RESERVE"] = str(args.fast_reserve)
+            emit("START", slot_label, task_state.level, task_state.name, f"attempt={task_state.attempts}",
                  f"resume={int(task_state.resume)}", f"eval_only={int(task_state.eval_only)}",
                  f"budget={budget}", time.strftime("%F %T"))
             started = time.time()
@@ -298,14 +340,14 @@ def main() -> int:
             action, next_state = decide_followup(
                 task_state,
                 triage,
-                card=card,
+                card=followup_card,
                 max_resumes=args.max_resumes,
                 max_total_budget=args.max_total_budget,
                 default_extra_budget=args.extra_budget,
                 min_repair_budget=args.min_repair_budget,
                 full_timeout=args.full_timeout,
             )
-            emit("END", card, task_state.level, task_state.name, f"attempt={task_state.attempts}",
+            emit("END", slot_label, task_state.level, task_state.name, f"attempt={task_state.attempts}",
                  f"exit={code}", f"dur={dur}s", f"triage={task_state.last_triage}",
                  f"action={action}", time.strftime("%F %T"))
 
@@ -317,7 +359,8 @@ def main() -> int:
                     if inflight["count"] <= 0:
                         done_event.set()
 
-    threads = [threading.Thread(target=worker, args=(c,), daemon=True) for c in cards]
+    worker_slots = list(range(num_workers)) if pooled_mode else list(cards)
+    threads = [threading.Thread(target=worker, args=(s,), daemon=True) for s in worker_slots]
     for t in threads:
         t.start()
     for t in threads:
