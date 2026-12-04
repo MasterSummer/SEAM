@@ -392,9 +392,13 @@ echo "Model: $PROVIDER/$MODEL"
 echo "Reference audit: $REF_AUDIT_STATUS"
 echo "Deadline: $DEADLINE_HUMAN"
 
-START=$(date +%s)
-if [[ "$EVAL_ONLY" != "1" ]]; then
-  ATTEMPTS=1
+MAX_TRANSPORT_RETRIES="${SEAM_TRANSPORT_RETRIES:-2}"
+TRANSPORT_BACKOFF_S="${SEAM_TRANSPORT_BACKOFF_S:-20}"
+TRANSPORT_RETRIES_TOTAL=0
+
+run_dsh_once() {
+  local run_timeout="$1"
+  local prompt_file="$2"
   set +e
   (
     cd "$WORKSPACE"
@@ -405,56 +409,56 @@ if [[ "$EVAL_ONLY" != "1" ]]; then
     # bwrap's fresh /dev hides davinci nodes; this profile is trusted and needs NPU access.
     export DSH_PERMISSION_MODE="${SEAM_DSH_PERMISSION_MODE:-danger-full-access}"
     export NO_PROXY='127.0.0.1,localhost,::1' no_proxy='127.0.0.1,localhost,::1'
-    timeout --signal=TERM --kill-after=120s "$TASK_BUDGET" \
-      dsh --profile "$PROFILE" --patch "$PATCH" "$(cat "$PROMPT")"
+    timeout --signal=TERM --kill-after=120s "$run_timeout" \
+      dsh --profile "$PROFILE" --patch "$PATCH" "$(cat "$prompt_file")"
   ) >> "$OUT/agent.log" 2>&1
   RC=$?
   set -e
+}
 
-  # In-place retry on transient API/transport disconnects (e.g. "dsh: TRANSPORT: Connection error.")
-  # so temporary network blips do not burn a scheduler attempt or leave an empty workspace.
-  MAX_TRANSPORT_RETRIES="${SEAM_TRANSPORT_RETRIES:-2}"
-  TRANSPORT_BACKOFF_S="${SEAM_TRANSPORT_BACKOFF_S:-20}"
-  TRANSPORT_RETRIES_USED=0
-  while [[ "$RC" -ne 0 && "$RC" -ne 124 && "$TRANSPORT_RETRIES_USED" -lt "$MAX_TRANSPORT_RETRIES" ]]; do
-    if ! tail -n 80 "$OUT/agent.log" 2>/dev/null | grep -Eqi "transport|connection error|stream idle|request timed out|rate_limit|429|connection reset|bad gateway"; then
+run_dsh_with_transport_retry() {
+  local init_timeout="$1"
+  local init_prompt="$2"
+  local retries_here=0
+  local log_offset
+  log_offset=$(wc -c < "$OUT/agent.log" 2>/dev/null | tr -d ' ' || echo 0)
+  run_dsh_once "$init_timeout" "$init_prompt"
+
+  # In-place retry on transient API/transport disconnects (scoped ONLY to the latest dsh log slice!)
+  while [[ "$RC" -ne 0 && "$RC" -ne 124 && "$retries_here" -lt "$MAX_TRANSPORT_RETRIES" ]]; do
+    if ! tail -c +$((log_offset + 1)) "$OUT/agent.log" 2>/dev/null | tail -n 80 | grep -Eqi "transport|connection error|stream idle|request timed out|rate_limit|429|connection reset|bad gateway"; then
       break
     fi
     REMAIN=$(( DEADLINE - $(date +%s) ))
     if (( REMAIN <= 300 )); then
       break
     fi
-    TRANSPORT_RETRIES_USED=$((TRANSPORT_RETRIES_USED + 1))
+    retries_here=$((retries_here + 1))
+    TRANSPORT_RETRIES_TOTAL=$((TRANSPORT_RETRIES_TOTAL + 1))
     ATTEMPTS=$((ATTEMPTS + 1))
-    echo "transport retry ${TRANSPORT_RETRIES_USED}/${MAX_TRANSPORT_RETRIES}: previous dsh exited rc=${RC} on transient API/transport error; sleeping ${TRANSPORT_BACKOFF_S}s (remaining=${REMAIN}s)" >> "$OUT/agent.log"
+    echo "transport retry ${retries_here}/${MAX_TRANSPORT_RETRIES}: previous dsh exited rc=${RC} on transient API/transport error; sleeping ${TRANSPORT_BACKOFF_S}s (remaining=${REMAIN}s)" >> "$OUT/agent.log"
     (( TRANSPORT_BACKOFF_S > 0 )) && sleep "$TRANSPORT_BACKOFF_S"
     REMAIN=$(( DEADLINE - $(date +%s) ))
     if (( REMAIN <= 300 )); then
       break
     fi
-    TRETRY_PROMPT="$OUT/transport-retry-${TRANSPORT_RETRIES_USED}.prompt.txt"
-    cat > "$TRETRY_PROMPT" <<'TRETRY'
+    local tretry_prompt="$OUT/transport-retry-${TRANSPORT_RETRIES_TOTAL}.prompt.txt"
+    cat > "$tretry_prompt" <<'TRETRY'
 The previous session disconnected due to a transient API/transport error.
 Continue the same task in this workspace — DO NOT restart from scratch.
 Read notes.md, experiments.md, research.md, task_card/kb_context.md, and existing
 op_host/op_kernel/main.py/solution.json files first, then resume building, testing,
 and verifying until the task passes or the deadline is reached. Do not ask questions.
 TRETRY
-    set +e
-    (
-      cd "$WORKSPACE"
-      export TMPDIR="$RUNTIME_TMP" SEAM_AGENT_TMPDIR="$RUNTIME_TMP"
-      export ASCEND_RT_VISIBLE_DEVICES="$DEVICE"
-      export SEAM_ASCENDC_KB="$KB_DB_PATH"
-      export SEAM_PROVIDER="$PROVIDER" SEAM_MODEL="$MODEL" SEAM_BASE_URL="$BASE_URL" SEAM_API_KEY_ENV="$API_KEY_ENV" SEAM_DSH_PROFILE="$PROFILE"
-      export DSH_PERMISSION_MODE="${SEAM_DSH_PERMISSION_MODE:-danger-full-access}"
-      export NO_PROXY='127.0.0.1,localhost,::1' no_proxy='127.0.0.1,localhost,::1'
-      timeout --signal=TERM --kill-after=120s "$REMAIN" \
-        dsh --profile "$PROFILE" --patch "$PATCH" "$(cat "$TRETRY_PROMPT")"
-    ) >> "$OUT/agent.log" 2>&1
-    RC=$?
-    set -e
+    log_offset=$(wc -c < "$OUT/agent.log" 2>/dev/null | tr -d ' ' || echo 0)
+    run_dsh_once "$REMAIN" "$tretry_prompt"
   done
+}
+
+START=$(date +%s)
+if [[ "$EVAL_ONLY" != "1" ]]; then
+  ATTEMPTS=1
+  run_dsh_with_transport_retry "$TASK_BUDGET" "$PROMPT"
 
   # Headless dsh exits 0 when the model ends a turn without a tool call. If that
   # happened before solution.json existed, continue in the same workspace once
@@ -470,20 +474,7 @@ do not restart from scratch. Write solution.json as soon as possible, then build
 and smoke. Do not ask questions; work until the deadline.
 RETRY
       echo "retry: previous session produced no solution; remaining=${REMAIN}s" >> "$OUT/agent.log"
-      set +e
-      (
-        cd "$WORKSPACE"
-        export TMPDIR="$RUNTIME_TMP" SEAM_AGENT_TMPDIR="$RUNTIME_TMP"
-        export ASCEND_RT_VISIBLE_DEVICES="$DEVICE"
-        export SEAM_ASCENDC_KB="$KB_DB_PATH"
-        export SEAM_PROVIDER="$PROVIDER" SEAM_MODEL="$MODEL" SEAM_BASE_URL="$BASE_URL" SEAM_API_KEY_ENV="$API_KEY_ENV" SEAM_DSH_PROFILE="$PROFILE"
-        export DSH_PERMISSION_MODE="${SEAM_DSH_PERMISSION_MODE:-danger-full-access}"
-        export NO_PROXY='127.0.0.1,localhost,::1' no_proxy='127.0.0.1,localhost,::1'
-        timeout --signal=TERM --kill-after=120s "$REMAIN" \
-          dsh --profile "$PROFILE" --patch "$PATCH" "$(cat "$OUT/retry.prompt.txt")"
-      ) >> "$OUT/agent.log" 2>&1
-      RC=$?
-      set -e
+      run_dsh_with_transport_retry "$REMAIN" "$OUT/retry.prompt.txt"
     fi
   fi
 fi
@@ -654,20 +645,7 @@ Do not modify definition.json or workload.jsonl. Do not ask questions.
 REPAIR_EOF
 
   echo "starting in-budget repair round ${REPAIR_ROUNDS_USED}/${REPAIR_ROUNDS} (stage=${DIAG_STAGE:-unknown}, remaining=${REMAIN}s)..." >> "$OUT/agent.log"
-  set +e
-  (
-    cd "$WORKSPACE"
-    export TMPDIR="$RUNTIME_TMP" SEAM_AGENT_TMPDIR="$RUNTIME_TMP"
-    export ASCEND_RT_VISIBLE_DEVICES="$DEVICE"
-    export SEAM_ASCENDC_KB="$KB_DB_PATH"
-    export SEAM_PROVIDER="$PROVIDER" SEAM_MODEL="$MODEL" SEAM_BASE_URL="$BASE_URL" SEAM_API_KEY_ENV="$API_KEY_ENV" SEAM_DSH_PROFILE="$PROFILE"
-    export DSH_PERMISSION_MODE="${SEAM_DSH_PERMISSION_MODE:-danger-full-access}"
-    export NO_PROXY='127.0.0.1,localhost,::1' no_proxy='127.0.0.1,localhost,::1'
-    timeout --signal=TERM --kill-after=120s "$REMAIN" \
-      dsh --profile "$PROFILE" --patch "$PATCH" "$(cat "$REPAIR_PROMPT")"
-  ) >> "$OUT/agent.log" 2>&1
-  RC=$?
-  set -e
+  run_dsh_with_transport_retry "$REMAIN" "$REPAIR_PROMPT"
   DUR=$(( $(date +%s) - START ))
   run_final_eval_and_diagnose
 done

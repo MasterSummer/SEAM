@@ -326,7 +326,7 @@ def maybe_run_auto_sanitizer(
         return None
     codes = set(kb_hints.get("ascend_codes") or [])
     err_txt = str(isolated_repro.get("error") or "")
-    if "507015" not in codes and "507015" not in err_txt:
+    if "507015" not in codes and "507015" not in err_txt and "aicore exception" not in err_txt.lower():
         return None
     out_json = task / "fast_eval" / "sanitizer.json"
     cmd = [
