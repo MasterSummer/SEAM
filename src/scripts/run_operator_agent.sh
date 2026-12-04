@@ -347,9 +347,9 @@ Core tools (primary loop):
     --feedback $WORKSPACE/feedback.jsonl --kernelbench-root $KB_ROOT
 
 Optional tools (on demand only):
-- sanitizer: `python $REPO_ROOT/src/scripts/run_sanitizer.py --task $WORKSPACE --uuid <uuid> --tool memcheck|synccheck --device $DEVICE`
-- checkpoint: `python $REPO_ROOT/src/scripts/checkpoint.py --task $WORKSPACE --label <stage>`
-- official smoke (`kernel_eval.py smoke --limit 1`), skeleton check (`validate_task_card.py`), selftest (`selftest_eval.py`).
+- sanitizer: \`python $REPO_ROOT/src/scripts/run_sanitizer.py --task $WORKSPACE --uuid <uuid> --tool memcheck|synccheck --device $DEVICE\`
+- checkpoint: \`python $REPO_ROOT/src/scripts/checkpoint.py --task $WORKSPACE --label <stage>\`
+- official smoke (\`kernel_eval.py smoke --limit 1\`), skeleton check (\`validate_task_card.py\`), selftest (\`selftest_eval.py\`).
 
 Rules:
 0. Preflight first: run 'ls -l /dev/davinci$DEVICE' and a tiny
@@ -363,21 +363,21 @@ Rules:
    /opt/data/npu_kernelbench_runs/llm-cat/workspace only as a packaging reference.
 3. No torch.cat/reference bypass, no CPU fallback, no fake success. Follow docs/operator_constraints.example.json.
 4. Iteration loop:
-   - Build and run the 4-tier boundary ladder (`--suite gate`: tiny -> small edges -> medium -> largest).
-     Use `--suite auto` after a failed full (prioritizes replay.json), and `--workloads <uuid> --isolate` for a single failure.
-   - Snapshot locally passing milestones with `checkpoint.py --task $WORKSPACE --label <stage>`.
-   - On failure (especially runtime/timeout, NaN, or 2 consecutive failed edits), run `diagnose_agent.py` and read
-     `analysis/diagnosis.md` + `analysis/failure-card.md`. Before editing, write `analysis/unknowns.md` with known facts,
+   - Build and run the 4-tier boundary ladder (\`--suite gate\`: tiny -> small edges -> medium -> largest).
+     Use \`--suite auto\` after a failed full (prioritizes replay.json), and \`--workloads <uuid> --isolate\` for a single failure.
+   - Snapshot locally passing milestones with \`checkpoint.py --task $WORKSPACE --label <stage>\`.
+   - On failure (especially runtime/timeout, NaN, or 2 consecutive failed edits), run \`diagnose_agent.py\` and read
+     \`analysis/diagnosis.md\` + \`analysis/failure-card.md\`. Before editing, write \`analysis/unknowns.md\` with known facts,
      unknowns, rejected paths, and one discriminating experiment.
-   - Work in short iterations: one failing UUID, one hypothesis, one change, one local test, record in `notes.md`.
-   - If two consecutive iterations yield no new evidence, invoke `diagnose_agent.py` or escalate with the unknown list.
-   - Before final full: run `review_solution.py` (fix every critical item), verify workspace/blockDim/UB sizes, and pass tiny + largest without RUNTIME_ERROR.
-   - After a failed full, read `replay.json` and fix those UUIDs locally before re-running full.
+   - Work in short iterations: one failing UUID, one hypothesis, one change, one local test, record in \`notes.md\`.
+   - If two consecutive iterations yield no new evidence, invoke \`diagnose_agent.py\` or escalate with the unknown list.
+   - Before final full: run \`review_solution.py\` (fix every critical item), verify workspace/blockDim/UB sizes, and pass tiny + largest without RUNTIME_ERROR.
+   - After a failed full, read \`replay.json\` and fix those UUIDs locally before re-running full.
 5. Research & KB discipline (REQUIRED triggers — follow cards -> manifest -> query_kb.py -> raw_docs/raw_examples):
-   - BEFORE writing or rewriting op_host/op_kernel: read task_card/kb_context.md and run at least ONE `query_kb.py example "<op_or_api>"` or `query_kb.py symbol <StructOrAPI>` lookup; record the query and takeaway in `research.md` (`review_solution.py` checks this).
-   - ON ANY compile error (missing member/overload) or runtime/timeout code (`507xxx`): inspect `kb_hints` returned by `fast_iter.py` and run `query_kb.py symbol <Name>` or `query_kb.py error <Code>` BEFORE guessing or editing.
-   - `query_kb.py` and reading `task_card/kb_context.md` / `cards/*.md` do NOT count toward the anti-wandering limit; only avoid blind scanning of `/usr/local/Ascend/...` (if 3+ consecutive unfocused greps occur, move to write/build/test).
-   - Use `diagnose_agent.py` for failure root-cause diagnosis; use `subagent` only for narrow read-only lookups (<=10 lines, parent owns all edits).
+   - BEFORE writing or rewriting op_host/op_kernel: read task_card/kb_context.md and run at least ONE \`query_kb.py example "<op_or_api>"\` or \`query_kb.py symbol <StructOrAPI>\` lookup; record the query and takeaway in \`research.md\` (\`review_solution.py\` checks this).
+   - ON ANY compile error (missing member/overload) or runtime/timeout code (\`507xxx\`): inspect \`kb_hints\` returned by \`fast_iter.py\` and run \`query_kb.py symbol <Name>\` or \`query_kb.py error <Code>\` BEFORE guessing or editing.
+   - \`query_kb.py\` and reading \`task_card/kb_context.md\` / \`cards/*.md\` do NOT count toward the anti-wandering limit; only avoid blind scanning of \`/usr/local/Ascend/...\` (if 3+ consecutive unfocused greps occur, move to write/build/test).
+   - Use \`diagnose_agent.py\` for failure root-cause diagnosis; use \`subagent\` only for narrow read-only lookups (<=10 lines, parent owns all edits).
 6. Read full feedback JSON (all failures, stage, bad_dims/error_pattern, build status, coverage, diff_from_best). Performance is not required.
 7. Budget pacing: 50% buildable candidate; 75% gate pass; 90% run full or preserve best candidate. Do not modify definition.json or workload.jsonl.
 

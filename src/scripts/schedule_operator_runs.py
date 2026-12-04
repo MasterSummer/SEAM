@@ -183,6 +183,8 @@ def main() -> int:
     parser.add_argument("--max-total-budget", type=int, default=21600)
     parser.add_argument("--full-timeout", type=int, default=2400)
     parser.add_argument("--max-resumes", type=int, default=2)
+    parser.add_argument("--skip-ref-audit", action="store_true",
+                        help="skip the pre-flight reference audit (use for custom-input tasks)")
     parser.add_argument("--python", default=os.environ.get("FAST_PYTHON", sys.executable))
     args = parser.parse_args()
 
@@ -263,6 +265,8 @@ def main() -> int:
                 "--operator-output-dir", str(task_state.out_dir),
                 "--run-id", run_id,
             ]
+            if args.skip_ref_audit:
+                cmd.append("--skip-ref-audit")
             if task_state.eval_only:
                 cmd.append("--eval-only")
             elif task_state.resume:
