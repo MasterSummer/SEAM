@@ -1314,6 +1314,158 @@ def test_triage_and_scheduler_unified_contract_eval_only_cap_and_budget_reserve(
     assert nxt_g.next_budget_s + 2400 <= (21600 - 15000)
 
 
+def test_baseline_error_stage_classification_for_custom_inputs():
+    fp = _load_script("fast_probe")
+    ra = _load_script("reference_audit")
+
+    tb_input_gen = (
+        "Traceback:\n"
+        "  File '.../evaluator/default.py', line 90, in build_baseline\n"
+        "  File '.../evaluator/generator.py', line 44, in custom_inputs\n"
+        "RuntimeError: aclnnInplaceUniform failed\n"
+    )
+    tb_ref = (
+        "Traceback:\n"
+        "  File '.../evaluator/default.py', line 95, in build_baseline\n"
+        "  File '.../evaluator/default.py', line 120, in _run_reference\n"
+        "RuntimeError: Reference run() failed\n"
+    )
+    for mod in (fp, ra):
+        assert mod.classify_baseline_error_stage("reference", tb_input_gen) == "input_gen"
+        assert mod.classify_baseline_error_stage("reference", tb_ref) == "reference"
+        assert mod.classify_baseline_error_stage("candidate", tb_input_gen) == "candidate"
+
+
+def test_fast_iter_corrupt_cmake_recovery_and_live_507015_auto_sanitizer(tmp_path: Path, monkeypatch):
+    fi = _load_script("fast_iter")
+
+    # 1. Exact BlockSparseAttnBwd corrupted CMake .o.d error triggers clean bootstrap recovery
+    zh_err = "致命错误：打开依赖文件 CMakeFiles/kernel.dir/sources/op_host/blocksparseattnbwd.cpp.o.d：没有那个文件或目录"
+    assert fi._is_corrupt_cmake_build(zh_err) is True
+    assert fi._is_corrupt_cmake_build("error: 'struct Foo' has no member named 'bar'") is False
+
+    task = tmp_path / "BlockSparse"
+    _make_sample_task(task)
+    (task / "solution.json").write_text(json.dumps({"sources": [{"path": "op_kernel/k.cpp", "content": "int x;\n"}]}), encoding="utf-8")
+    staged = task / "fast_build"
+    (staged / "build").mkdir(parents=True)
+    (staged / "build" / "Makefile").write_text("all:\n", encoding="utf-8")
+
+    boot_called = []
+
+    def fake_run(cmd, cwd=None, stdout=None, stderr=None, text=None):
+        return subprocess.CompletedProcess(cmd, returncode=2, stdout=zh_err)
+
+    def fake_bootstrap(t):
+        boot_called.append(t)
+        (staged / "kernel.so").write_bytes(b"recovered-so")
+        (task / "fast_bootstrap.log").write_text("ok\n", encoding="utf-8")
+        return {"status": "success"}
+
+    monkeypatch.setattr(fi.subprocess, "run", fake_run)
+    monkeypatch.setattr(fi, "bootstrap", fake_bootstrap)
+    res = fi.build(task, staged, jobs=4)
+    assert res["status"] == "success"
+    assert res["recovered_clean_bootstrap"] is True
+    assert boot_called == [task]
+
+    # 2. Live 507015 auto-sanitizer skips reference stage and triggers memcheck on candidate 507015
+    assert fi.maybe_run_auto_sanitizer(
+        task, "u-1", 0, {"ascend_codes": ["507015"]}, {"stage": "reference", "error": "507015"}
+    ) is None
+
+    def fake_san_run(cmd, capture_output=True, text=True, timeout=None):
+        out_idx = cmd.index("--output") + 1
+        Path(cmd[out_idx]).parent.mkdir(parents=True, exist_ok=True)
+        Path(cmd[out_idx]).write_text(json.dumps({
+            "available": True,
+            "status": "errors_found",
+            "tool": "memcheck",
+            "uuid": "FFN-003",
+            "error_count": 1,
+            "mem_spaces": ["GM"],
+            "file_lines": ["op_kernel/ffn.cpp:88"],
+            "first_error": "illegal write of size 1",
+            "summary_lines": ["ERROR: illegal write of size 1 at op_kernel/ffn.cpp:88"],
+        }), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(fi.subprocess, "run", fake_san_run)
+    san = fi.maybe_run_auto_sanitizer(
+        task, "FFN-003", 0, {"ascend_codes": ["507015"]}, {"stage": "candidate", "error": "507015"}, timeout=60
+    )
+    assert san is not None
+    assert san["error_count"] == 1
+    assert san["first_error"] == "illegal write of size 1"
+    assert "GM" in san["mem_spaces"]
+
+
+def test_run_operator_agent_transport_retry_in_place(tmp_path: Path):
+    """Verify run_operator_agent.sh retries in-place when dsh fails with TRANSPORT: Connection error."""
+    task_dir = tmp_path / "LstmOp"
+    _make_sample_task(task_dir)
+    kb_dir = tmp_path / "kb"
+    kb_dir.mkdir()
+    out_dir = tmp_path / "out_transport"
+
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    counter_file = tmp_path / "dsh_count.txt"
+    (fake_bin / "timeout").write_text(
+        "#!/usr/bin/env bash\n"
+        "while [[ \"$1\" == -* ]]; do shift; done\n"
+        "shift\n"
+        "exec \"$@\"\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "timeout").chmod(0o755)
+    (fake_bin / "dsh").write_text(
+        "#!/usr/bin/env bash\n"
+        f"N=0; [[ -f \"{counter_file}\" ]] && N=$(cat \"{counter_file}\")\n"
+        "N=$((N + 1))\n"
+        f"echo \"$N\" > \"{counter_file}\"\n"
+        "if [[ \"$N\" -eq 1 ]]; then\n"
+        "  echo \"dsh: TRANSPORT: Connection error.\" >&2\n"
+        "  exit 1\n"
+        "fi\n"
+        "echo '{\"sources\": []}' > solution.json\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "dsh").chmod(0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["CHUANGZHI_KEY"] = "dummy-key"
+    env["SEAM_TMPDIR"] = str(tmp_path / "tmp")
+    env["UV_CACHE_DIR"] = str(tmp_path / "uv")
+    env["PIP_CACHE_DIR"] = str(tmp_path / "pip")
+    env["MODELSCOPE_CACHE"] = str(tmp_path / "ms")
+    env["SEAM_ASCENDC_KB"] = str(tmp_path / "kb_tr.sqlite")
+    env["SEAM_TRANSPORT_BACKOFF_S"] = "0"
+
+    proc = subprocess.run(
+        [
+            "bash", str(SCRIPTS_DIR / "run_operator_agent.sh"),
+            str(task_dir), str(kb_dir),
+            "--target-soc", "Ascend910B3", "--device", "0",
+            "--operator-output-dir", str(out_dir),
+            "--run-id", "test-transport-1",
+            "--task-budget", "3600",
+            "--repair-rounds", "0",
+            "--skip-ref-audit", "--no-diagnose-agent", "--no-triage-agent", "--no-sanitize",
+        ],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    assert int(counter_file.read_text(encoding="utf-8").strip()) == 2
+    assert (out_dir / "transport-retry-1.prompt.txt").is_file()
+    run_meta = json.loads((out_dir / "run.json").read_text(encoding="utf-8"))
+    assert run_meta["agent_exit"] == 0
+    assert run_meta["agent_attempts"] == 2
+
+
+
 
 
 

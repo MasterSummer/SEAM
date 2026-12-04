@@ -26,6 +26,24 @@ except ImportError:
     DefaultEvaluator = _run_reference = BaselineHandle = None  # type: ignore[assignment]
 
 
+INPUT_GEN_TB_MARKERS = (
+    "gen_inputs",
+    "generate_inputs",
+    "custom_inputs",
+    "aclnnInplaceUniform",
+    "DsaRandomUniform",
+    "evaluator/generator.py",
+)
+
+
+def classify_baseline_error_stage(stage: str, tb_text: str) -> str:
+    if stage != "reference":
+        return stage
+    if "_run_reference" not in tb_text and any(m in tb_text for m in INPUT_GEN_TB_MARKERS):
+        return "input_gen"
+    return stage
+
+
 def status_value(value: object) -> str:
     return str(getattr(value, "value", value))
 
@@ -386,36 +404,11 @@ def main() -> int:
                     workload_uuid=workload.uuid, inputs=list(inputs), outputs=outputs,
                 )
             else:
-                # Separate input generation and reference execution where possible
-                _gen_inputs = None
-                try:
-                    from npu_kernelbench.evaluator.generator import gen_inputs as _gen_inputs  # type: ignore[attr-defined]
-                except ImportError:
-                    try:
-                        from npu_kernelbench.evaluator.generator import generate_inputs as _gen_inputs  # type: ignore[attr-defined]
-                    except ImportError:
-                        _gen_inputs = None
-                if callable(_gen_inputs):
-                    try:
-                        stage = "input_gen"
-                        gen = _gen_inputs(definition, workload, "npu:0", config.seed)
-                        _npu_sync()
-                    except TypeError:
-                        stage = "reference"
-                        baseline = evaluator.build_baseline(definition, workload, "npu:0", config)
-                        _npu_sync()
-                    else:
-                        stage = "reference"
-                        outputs = _run_reference(definition.reference, list(gen), output_keys)
-                        _npu_sync()
-                        baseline = BaselineHandle(
-                            definition_name=definition.name, device="npu:0",
-                            workload_uuid=workload.uuid, inputs=list(gen), outputs=outputs,
-                        )
-                else:
-                    stage = "reference"
-                    baseline = evaluator.build_baseline(definition, workload, "npu:0", config)
-                    _npu_sync()
+                # Always delegate to official DefaultEvaluator.build_baseline() so L4 custom-input tasks
+                # get exact official inputs (stage is refined to input_gen via traceback on error).
+                stage = "reference"
+                baseline = evaluator.build_baseline(definition, workload, "npu:0", config)
+                _npu_sync()
 
             ref_tensors = [
                 baseline.outputs[k] for k in output_keys
@@ -486,8 +479,7 @@ def main() -> int:
             }, ensure_ascii=False), flush=True)
         except Exception as exc:  # noqa: BLE001
             tb_text = traceback.format_exc()
-            if stage == "reference" and ("gen_inputs" in tb_text or "aclnnInplaceUniform" in tb_text):
-                stage = "input_gen"
+            stage = classify_baseline_error_stage(stage, tb_text)
             print(json.dumps({
                 "workload": workload.uuid,
                 "status": "RUNTIME_ERROR",

@@ -35,6 +35,7 @@ HERE = Path(__file__).resolve().parent
 BOOTSTRAP = HERE / "fast_bootstrap.py"
 PROBE = HERE / "fast_probe.py"
 QUERY_KB = HERE / "query_kb.py"
+SANITIZER = HERE / "run_sanitizer.py"
 
 _BUILD_SYM_RE = re.compile(
     r"(?:(?:struct|class|enum)\s+([A-Z][A-Za-z0-9_]{2,})|"
@@ -297,6 +298,67 @@ def materialize(task: Path, work: Path) -> None:
         path.write_text(entry.get("content", ""))
 
 
+def _is_corrupt_cmake_build(output: str) -> bool:
+    """Detect broken incremental CMake trees (missing .o.d dependency dirs, stale targets)."""
+    low = (output or "").lower()
+    if ".o.d" in low and any(m in low for m in ("no such file", "没有那个文件", "dependency file", "打开依赖文件")):
+        return True
+    if "cmakefiles/" in low and any(m in low for m in ("no such file", "没有那个文件")):
+        return True
+    if "no rule to make target" in low:
+        return True
+    return False
+
+
+def maybe_run_auto_sanitizer(
+    task: Path,
+    uuid: str,
+    device: int,
+    kb_hints: dict,
+    isolated_repro: dict | None,
+    timeout: int = 90,
+) -> dict | None:
+    """Run a bounded live memcheck when auto-isolate confirms candidate 507015/GM exception."""
+    if not uuid or not SANITIZER.is_file() or not isolated_repro:
+        return None
+    iso_stage = str(isolated_repro.get("stage") or "")
+    if iso_stage in {"input_gen", "reference"}:
+        return None
+    codes = set(kb_hints.get("ascend_codes") or [])
+    err_txt = str(isolated_repro.get("error") or "")
+    if "507015" not in codes and "507015" not in err_txt:
+        return None
+    out_json = task / "fast_eval" / "sanitizer.json"
+    cmd = [
+        sys.executable, str(SANITIZER),
+        "--task", str(task),
+        "--uuid", str(uuid),
+        "--tool", "memcheck",
+        "--device", str(device),
+        "--timeout", str(max(30, int(timeout))),
+        "--output", str(out_json),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=max(45, int(timeout) + 20))
+        raw = out_json.read_text(encoding="utf-8") if out_json.is_file() else (proc.stdout or "")
+        data = json.loads(raw) if raw.strip() else {}
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(data, dict) or not data.get("available"):
+        return None
+    return {
+        "status": data.get("status"),
+        "tool": data.get("tool"),
+        "uuid": data.get("uuid"),
+        "error_count": data.get("error_count", 0),
+        "mem_spaces": data.get("mem_spaces") or [],
+        "file_lines": data.get("file_lines") or [],
+        "first_error": data.get("first_error") or "",
+        "summary_lines": (data.get("summary_lines") or [])[:6],
+        "report": str(out_json),
+    }
+
+
 def build(task: Path, staged: Path, jobs: int) -> dict:
     if staged.name == "fast_build":
         materialize(task, staged)
@@ -323,6 +385,34 @@ def build(task: Path, staged: Path, jobs: int) -> dict:
             shutil.copy2(lib, staged / "kernel.so")
             kernel_out = str(staged / "kernel.so")
         ok = proc.returncode == 0 and kernel_out is not None
+        if not ok and _is_corrupt_cmake_build(proc.stdout):
+            # Auto-recover from half-written/corrupted incremental CMake trees (e.g. missing .o.d)
+            try:
+                bootstrap(task)
+                if (staged / "kernel.so").is_file():
+                    return {
+                        "status": "success",
+                        "exit_code": 0,
+                        "duration_s": round(time.time() - started, 1),
+                        "log": str(task / "fast_bootstrap.log"),
+                        "kernel": str(staged / "kernel.so"),
+                        "recovered_clean_bootstrap": True,
+                    }
+            except SystemExit:
+                boot_log = task / "fast_bootstrap.log"
+                boot_txt = boot_log.read_text(encoding="utf-8", errors="replace") if boot_log.is_file() else proc.stdout
+                res_fail: dict = {
+                    "status": "failed",
+                    "exit_code": 1,
+                    "duration_s": round(time.time() - started, 1),
+                    "log": str(boot_log if boot_log.is_file() else log),
+                    "kernel": None,
+                    "recovered_clean_bootstrap": False,
+                }
+                kb_hints = lookup_build_kb_hints(boot_txt)
+                if kb_hints:
+                    res_fail["kb_hints"] = kb_hints
+                return res_fail
         res: dict = {
             "status": "success" if ok else "failed",
             "exit_code": proc.returncode,
@@ -595,6 +685,7 @@ def run(
     suite: str = "first",
     isolate: bool = False,
     auto_isolate: bool = True,
+    auto_sanitize: bool = True,
 ) -> dict:
     all_workloads = [
         json.loads(line) for line in (task / "workload.jsonl").read_text(encoding="utf-8").splitlines()
@@ -736,6 +827,18 @@ def run(
     missing_uuids = [str(item.get("uuid")) for item in selected if str(item.get("uuid")) not in tested_set]
     run_status = "passed" if traces and not missing_uuids and passed == len(traces) and exit_code == 0 else "failed"
     kb_hints = lookup_run_kb_hints(failures, isolated_repro, plog_root, "\n".join(stderr_chunks)) if run_status == "failed" else {}
+    auto_sanitizer = (
+        maybe_run_auto_sanitizer(
+            task=task,
+            uuid=str(isolated_repro.get("uuid") or ""),
+            device=device,
+            kb_hints=kb_hints,
+            isolated_repro=isolated_repro,
+            timeout=min(90, max(30, int(timeout))),
+        )
+        if (run_status == "failed" and auto_sanitize and not isolate and isolated_repro)
+        else None
+    )
     out_payload: dict = {
         "status": run_status,
         "duration_s": round(time.time() - started, 1),
@@ -757,6 +860,8 @@ def run(
     }
     if kb_hints:
         out_payload["kb_hints"] = kb_hints
+    if auto_sanitizer:
+        out_payload["auto_sanitizer"] = auto_sanitizer
     return out_payload
 
 
@@ -776,6 +881,7 @@ def main() -> int:
         cmd.add_argument("--suite", choices=["auto", "gate", "first", "matrix", "edge", "all"], default="first")
         cmd.add_argument("--isolate", action="store_true", help="run each workload in an isolated blocking subprocess")
         cmd.add_argument("--no-auto-isolate", action="store_true", help="disable automatic single-case isolated repro on runtime/timeout failures")
+        cmd.add_argument("--no-auto-sanitize", action="store_true", help="disable automatic live memcheck on 507015 failures")
     args = parser.parse_args()
     task = Path(args.task).expanduser().resolve()
     if args.command == "bootstrap":
@@ -788,7 +894,7 @@ def main() -> int:
         return 0 if build_res["status"] == "success" else 1
     result = run(
         task, staged, args.limit, args.workloads, args.device, args.timeout, args.suite,
-        isolate=args.isolate, auto_isolate=not args.no_auto_isolate,
+        isolate=args.isolate, auto_isolate=not args.no_auto_isolate, auto_sanitize=not args.no_auto_sanitize,
     )
     (task / "fast_eval" / "result.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

@@ -411,13 +411,58 @@ if [[ "$EVAL_ONLY" != "1" ]]; then
   RC=$?
   set -e
 
+  # In-place retry on transient API/transport disconnects (e.g. "dsh: TRANSPORT: Connection error.")
+  # so temporary network blips do not burn a scheduler attempt or leave an empty workspace.
+  MAX_TRANSPORT_RETRIES="${SEAM_TRANSPORT_RETRIES:-2}"
+  TRANSPORT_BACKOFF_S="${SEAM_TRANSPORT_BACKOFF_S:-20}"
+  TRANSPORT_RETRIES_USED=0
+  while [[ "$RC" -ne 0 && "$RC" -ne 124 && "$TRANSPORT_RETRIES_USED" -lt "$MAX_TRANSPORT_RETRIES" ]]; do
+    if ! tail -n 80 "$OUT/agent.log" 2>/dev/null | grep -Eqi "transport|connection error|stream idle|request timed out|rate_limit|429|connection reset|bad gateway"; then
+      break
+    fi
+    REMAIN=$(( DEADLINE - $(date +%s) ))
+    if (( REMAIN <= 300 )); then
+      break
+    fi
+    TRANSPORT_RETRIES_USED=$((TRANSPORT_RETRIES_USED + 1))
+    ATTEMPTS=$((ATTEMPTS + 1))
+    echo "transport retry ${TRANSPORT_RETRIES_USED}/${MAX_TRANSPORT_RETRIES}: previous dsh exited rc=${RC} on transient API/transport error; sleeping ${TRANSPORT_BACKOFF_S}s (remaining=${REMAIN}s)" >> "$OUT/agent.log"
+    (( TRANSPORT_BACKOFF_S > 0 )) && sleep "$TRANSPORT_BACKOFF_S"
+    REMAIN=$(( DEADLINE - $(date +%s) ))
+    if (( REMAIN <= 300 )); then
+      break
+    fi
+    TRETRY_PROMPT="$OUT/transport-retry-${TRANSPORT_RETRIES_USED}.prompt.txt"
+    cat > "$TRETRY_PROMPT" <<'TRETRY'
+The previous session disconnected due to a transient API/transport error.
+Continue the same task in this workspace — DO NOT restart from scratch.
+Read notes.md, experiments.md, research.md, task_card/kb_context.md, and existing
+op_host/op_kernel/main.py/solution.json files first, then resume building, testing,
+and verifying until the task passes or the deadline is reached. Do not ask questions.
+TRETRY
+    set +e
+    (
+      cd "$WORKSPACE"
+      export TMPDIR="$RUNTIME_TMP" SEAM_AGENT_TMPDIR="$RUNTIME_TMP"
+      export ASCEND_RT_VISIBLE_DEVICES="$DEVICE"
+      export SEAM_ASCENDC_KB="$KB_DB_PATH"
+      export SEAM_PROVIDER="$PROVIDER" SEAM_MODEL="$MODEL" SEAM_BASE_URL="$BASE_URL" SEAM_API_KEY_ENV="$API_KEY_ENV" SEAM_DSH_PROFILE="$PROFILE"
+      export DSH_PERMISSION_MODE="${SEAM_DSH_PERMISSION_MODE:-danger-full-access}"
+      export NO_PROXY='127.0.0.1,localhost,::1' no_proxy='127.0.0.1,localhost,::1'
+      timeout --signal=TERM --kill-after=120s "$REMAIN" \
+        dsh --profile "$PROFILE" --patch "$PATCH" "$(cat "$TRETRY_PROMPT")"
+    ) >> "$OUT/agent.log" 2>&1
+    RC=$?
+    set -e
+  done
+
   # Headless dsh exits 0 when the model ends a turn without a tool call. If that
   # happened before solution.json existed, continue in the same workspace once
   # instead of treating a transient empty turn as a completed task.
   if [[ "$RC" -eq 0 && ! -f "$WORKSPACE/solution.json" ]]; then
     REMAIN=$(( DEADLINE - $(date +%s) ))
     if (( REMAIN > 300 )); then
-      ATTEMPTS=2
+      ATTEMPTS=$((ATTEMPTS + 1))
       cat > "$OUT/retry.prompt.txt" <<'RETRY'
 The previous session ended before writing solution.json. Continue the same task
 in this workspace. Read notes.md, experiments.md, research.md and existing files;

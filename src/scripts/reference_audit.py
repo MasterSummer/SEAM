@@ -26,6 +26,24 @@ PYTHON = os.environ.get(
 )
 
 
+INPUT_GEN_TB_MARKERS = (
+    "gen_inputs",
+    "generate_inputs",
+    "custom_inputs",
+    "aclnnInplaceUniform",
+    "DsaRandomUniform",
+    "evaluator/generator.py",
+)
+
+
+def classify_baseline_error_stage(stage: str, tb_text: str) -> str:
+    if stage != "reference":
+        return stage
+    if "_run_reference" not in tb_text and any(m in tb_text for m in INPUT_GEN_TB_MARKERS):
+        return "input_gen"
+    return stage
+
+
 def _select_workloads(task: Path, limit: int, workloads_arg: str, audit_all: bool) -> list[tuple[str, dict]]:
     all_workloads = [
         json.loads(line)
@@ -116,33 +134,11 @@ def _worker_run_one(task: Path, workload_json: str, device_str: str) -> dict:
             outputs = _run_reference(definition.reference, list(inputs), output_keys)
             _sync()
         else:
-            _gen_inputs = None
-            try:
-                from npu_kernelbench.evaluator.generator import gen_inputs as _gen_inputs  # type: ignore[attr-defined]
-            except ImportError:
-                try:
-                    from npu_kernelbench.evaluator.generator import generate_inputs as _gen_inputs  # type: ignore[attr-defined]
-                except ImportError:
-                    _gen_inputs = None
-            if callable(_gen_inputs):
-                try:
-                    stage = "input_gen"
-                    gen = _gen_inputs(definition, workload, device_str, config.seed)
-                    _sync()
-                except TypeError:
-                    stage = "reference"
-                    baseline = DefaultEvaluator().build_baseline(definition, workload, device_str, config)
-                    _sync()
-                    outputs = baseline.outputs
-                else:
-                    stage = "reference"
-                    outputs = _run_reference(definition.reference, list(gen), output_keys)
-                    _sync()
-            else:
-                stage = "reference"
-                baseline = DefaultEvaluator().build_baseline(definition, workload, device_str, config)
-                _sync()
-                outputs = baseline.outputs
+            # Always use official DefaultEvaluator.build_baseline() so L4 custom-input tasks work faithfully.
+            stage = "reference"
+            baseline = DefaultEvaluator().build_baseline(definition, workload, device_str, config)
+            _sync()
+            outputs = baseline.outputs
 
         out_summary = []
         any_nan = False
@@ -200,8 +196,7 @@ def _worker_run_one(task: Path, workload_json: str, device_str: str) -> dict:
         }
     except Exception as exc:  # noqa: BLE001
         tb_text = traceback.format_exc()
-        if stage == "reference" and ("gen_inputs" in tb_text or "aclnnInplaceUniform" in tb_text):
-            stage = "input_gen"
+        stage = classify_baseline_error_stage(stage, tb_text)
         return {
             "uuid": workload.uuid,
             "status": f"{stage}_error",
