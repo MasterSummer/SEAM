@@ -27,16 +27,147 @@ def latest_envelope(path: Path) -> dict:
     return latest
 
 
+def _read_json(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def format_next_action_prompt(task: Path, repo_root: Path, device: str = "0") -> str:
+    """Turn replay.json + analysis/{evidence,diagnosis}.json into a concrete single-case next action."""
+    replay = _read_json(task / "replay.json")
+    final = latest_envelope(task / "final-feedback.jsonl")
+    evidence = _read_json(task / "analysis" / "evidence.json")
+    diag = _read_json(task / "analysis" / "diagnosis.json")
+
+    metrics = final.get("metrics") or {}
+    passed = int(metrics.get("passed_workloads") or 0)
+    total = int(metrics.get("total_workloads") or 0)
+    failed_uuids = [str(u) for u in (replay.get("failed_uuids") or []) if u]
+    if not failed_uuids:
+        for item in final.get("failures") or []:
+            u = item.get("workload")
+            if u and str(u) not in failed_uuids:
+                failed_uuids.append(str(u))
+
+    first_fail = evidence.get("first_failure") or {}
+    first_uid = str(first_fail.get("uuid") or "")
+    target_uuid = first_uid if (first_uid and (not failed_uuids or first_uid in failed_uuids)) else (failed_uuids[0] if failed_uuids else "")
+
+    fast_iter = repo_root / "src" / "scripts" / "fast_iter.py"
+    review_py = repo_root / "src" / "scripts" / "review_solution.py"
+    lines: list[str] = ["CONCRETE TARGETED NEXT ACTION (auto-generated from replay.json + diagnosis):"]
+
+    if total > 0:
+        rem_n = len(failed_uuids) or max(0, total - passed)
+        lines.append(f"- Current score: {passed}/{total} PASSED ({rem_n} failing).")
+        if passed > 0 and (passed / total) >= 0.7:
+            lines.append(
+                f"- HIGH-PASS-RATE GUARDRAIL ({passed}/{total} already pass): DO NOT rewrite architecture or refactor working code; "
+                f"make the smallest targeted fix for the failing case(s) only."
+            )
+    elif replay.get("summary"):
+        lines.append(f"- Latest summary: {replay['summary']}")
+
+    if diag.get("fault_stage") or diag.get("root_cause"):
+        lines.append(f"- Diagnosed fault_stage: `{diag.get('fault_stage', 'unknown')}` | root_cause: {str(diag.get('root_cause') or '')[:240]}")
+    if diag.get("single_next_action"):
+        lines.append(f"- Recommended single change: {str(diag['single_next_action'])[:240]}")
+
+    # Concrete per-case facts (numerical coordinates, sanitizer error, pass-vs-fail diff)
+    if target_uuid:
+        if len(failed_uuids) == 1:
+            lines.append(f"- ONLY remaining failing UUID: `{target_uuid}`")
+        else:
+            preview = ", ".join(failed_uuids[:6]) + (f" ... (+{len(failed_uuids) - 6} more)" if len(failed_uuids) > 6 else "")
+            lines.append(f"- Primary target UUID: `{target_uuid}` (all failed: {preview})")
+
+        f_status = first_fail.get("status")
+        f_abs = first_fail.get("max_abs")
+        f_rel = first_fail.get("max_rel")
+        if f_status or f_abs is not None or f_rel is not None:
+            lines.append(f"- Target failure metrics: status={f_status}, max_abs={f_abs}, max_rel={f_rel}")
+
+        shape_ev = evidence.get("shape_evidence") or {}
+        err_details = shape_ev.get("error_details") or []
+        if isinstance(err_details, list) and err_details and isinstance(err_details[0], dict):
+            d0 = err_details[0]
+            if d0.get("max_error_coord") is not None:
+                lines.append(
+                    f"- Exact worst coordinate: {d0.get('max_error_coord')} "
+                    f"(cand={d0.get('candidate_at_max')}, ref={d0.get('reference_at_max')}, "
+                    f"probe_max_abs={d0.get('probe_max_abs')}, basis={d0.get('mismatch_basis')})"
+                )
+
+        san = evidence.get("sanitizer") or {}
+        if san.get("error_count"):
+            lines.append(
+                f"- Sanitizer ({san.get('tool')}): {san.get('error_count')} error(s), "
+                f"spaces={san.get('mem_spaces')}, file_lines={san.get('file_lines')}, "
+                f"first_error={str(san.get('first_error') or '')[:180]}"
+            )
+
+        patterns = (evidence.get("pass_vs_fail_diff") or {}).get("patterns") or []
+        if patterns:
+            lines.append(f"- Pass vs Fail traits: {'; '.join(str(p) for p in patterns[:3])}")
+
+        lines.append(
+            f"- STEP 1 (run THIS exact single-case command first — do NOT run full suites until `{target_uuid}` passes):\n"
+            f"  python3 {fast_iter} run --task {task} --workloads {target_uuid} --limit 1 --device {device} --isolate"
+        )
+        if 1 < len(failed_uuids) <= 4:
+            all_csv = ",".join(failed_uuids)
+            lines.append(
+                f"- STEP 2 (after `{target_uuid}` passes, verify all {len(failed_uuids)} failed UUIDs):\n"
+                f"  python3 {fast_iter} run --task {task} --workloads {all_csv} --limit {len(failed_uuids)} --device {device} --isolate"
+            )
+            lines.append(
+                f"- STEP 3 (quick regression on passing cases, review, then exit cleanly for full eval):\n"
+                f"  python3 {fast_iter} run --task {task} --suite gate --limit 4 --device {device} --feedback {task / 'feedback.jsonl'}\n"
+                f"  python3 {review_py} --task {task}"
+            )
+        elif len(failed_uuids) == 1:
+            lines.append(
+                f"- STEP 2 (after `{target_uuid}` passes, run a quick regression on passing gate cases, review, then exit cleanly for full eval):\n"
+                f"  python3 {fast_iter} run --task {task} --suite gate --limit 4 --device {device} --feedback {task / 'feedback.jsonl'}\n"
+                f"  python3 {review_py} --task {task}"
+            )
+        else:
+            lines.append(
+                f"- STEP 2 (after `{target_uuid}` passes, verify broader replay + gate cases, review, then exit cleanly for full eval):\n"
+                f"  python3 {fast_iter} run --task {task} --suite auto --limit 8 --device {device} --feedback {task / 'feedback.jsonl'}\n"
+                f"  python3 {review_py} --task {task}"
+            )
+    else:
+        lines.append(
+            f"- STEP 1 (fix build/bootstrap first):\n"
+            f"  python3 {fast_iter} build --task {task}"
+        )
+
+    return "\n".join(lines)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", required=True)
     parser.add_argument("--feedback", default="")
     parser.add_argument("--output", default="")
     parser.add_argument("--run", action="store_true")
-    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--device", default="0")
+    parser.add_argument("--print-next-action", action="store_true",
+                        help="print concrete single-case next-action block for resume/repair prompts")
+    parser.add_argument("--repo-root", default="")
     args = parser.parse_args()
 
     task = Path(args.task).expanduser().resolve()
+    if args.print_next_action:
+        repo_root = Path(args.repo_root).expanduser().resolve() if args.repo_root else Path(__file__).resolve().parents[2]
+        print(format_next_action_prompt(task, repo_root, device=str(args.device)))
+        return 0
     feedback = Path(args.feedback).expanduser().resolve() if args.feedback else task / "final-feedback.jsonl"
     envelope = latest_envelope(feedback)
     failures = envelope.get("failures") or []

@@ -313,12 +313,16 @@ DEADLINE_HUMAN=$(python3 -c "import datetime; print(datetime.datetime.fromtimest
 RESUME_SECTION=""
 if [[ "$RESUME" == "1" && "$EVAL_ONLY" != "1" ]]; then
   RESUME_GOAL=$(python3 -c "import json; print(json.load(open('$WORKSPACE/triage.json')).get('resume_goal',''))" 2>/dev/null || true)
+  RESUME_NEXT_ACTION=$(python3 "$REPO_ROOT/src/scripts/replay_full.py" \
+    --task "$WORKSPACE" --repo-root "$REPO_ROOT" --device "$DEVICE" --print-next-action 2>/dev/null || true)
   RESUME_SECTION="
 RESUME MODE (continue from existing workspace — DO NOT restart from scratch):
 - Read analysis/diagnosis.md, analysis/failure-card.md, replay.json, triage.json, task_card/kb_context.md, notes.md, and existing checkpoints/ or best/ FIRST.
 - Resume goal from triage: ${RESUME_GOAL:-close remaining failures in replay.json}
 - Before editing op_host/op_kernel, run at least one query_kb.py (example/symbol/error) relevant to the diagnosed failure and record the query + takeaway in research.md.
 - Preserve passing cases; fix only the diagnosed root cause and verify on failing + passing cases before full.
+
+${RESUME_NEXT_ACTION}
 "
 fi
 
@@ -645,6 +649,8 @@ PY
   python3 "$REPO_ROOT/src/scripts/make_task_card.py" \
     --task "$WORKSPACE" --output "$WORKSPACE/task_card" --kb-db "$KB_DB_PATH" --refresh-kb-only >> "$OUT/agent.log" 2>&1 || true
 
+  REPAIR_NEXT_ACTION=$(python3 "$REPO_ROOT/src/scripts/replay_full.py" \
+    --task "$WORKSPACE" --repo-root "$REPO_ROOT" --device "$DEVICE" --print-next-action 2>/dev/null || true)
   REPAIR_PROMPT="$OUT/repair-${REPAIR_ROUNDS_USED}.prompt.txt"
   cat > "$REPAIR_PROMPT" <<REPAIR_EOF
 CLOSED-LOOP REPAIR ROUND ${REPAIR_ROUNDS_USED}/${REPAIR_ROUNDS} (remaining budget: ${REMAIN}s)
@@ -652,22 +658,16 @@ CLOSED-LOOP REPAIR ROUND ${REPAIR_ROUNDS_USED}/${REPAIR_ROUNDS} (remaining budge
 Authoritative full evaluation FAILED and autonomous diagnosis has completed in this workspace.
 DO NOT restart from scratch. Preserve all already-passing cases.
 
+${REPAIR_NEXT_ACTION}
+
 Required steps (in order):
-1. Read these artifacts FIRST:
-   - analysis/diagnosis.md and analysis/diagnosis.json
-   - analysis/failure-card.md
-   - replay.json (exact failing UUIDs)
-   - task_card/kb_context.md (preloaded CANN 8.3.RC1 cards, manifest & official operator examples)
+1. Read analysis/diagnosis.md, analysis/failure-card.md, replay.json, and task_card/kb_context.md FIRST.
 2. Before editing op_host/op_kernel, run at least one targeted KB lookup relevant to the diagnosed bug and log it in research.md:
    - python3 $REPO_ROOT/src/scripts/query_kb.py example "$TASK_NAME" --limit 6
    - python3 $REPO_ROOT/src/scripts/query_kb.py symbol <StructOrAPI>
    - python3 $REPO_ROOT/src/scripts/query_kb.py error <CodeOrMsg>
 3. Make ONE focused hypothesis-driven fix targeting ONLY the diagnosed root cause.
-4. Rebuild and verify locally:
-   - First iterate on ONE failing UUID from replay.json with \`--workloads <first_failed_uuid> --limit 1 --isolate\` until it passes (fast single-case convergence; do NOT waste cycles re-running full suites before the failing case passes).
-   - Then verify all failing UUIDs from replay.json PLUS passing gate cases:
-     - python3 $REPO_ROOT/src/scripts/fast_iter.py build --task $WORKSPACE
-     - python3 $REPO_ROOT/src/scripts/fast_iter.py run --task $WORKSPACE --suite auto --limit 8 --device $DEVICE --feedback $WORKSPACE/feedback.jsonl
+4. Rebuild with \`python3 $REPO_ROOT/src/scripts/fast_iter.py build --task $WORKSPACE\` and execute STEP 1 -> STEP 2 -> STEP 3 above (do NOT skip straight to full suite before the target UUID passes).
 5. Sync solution.json with workspace sources, run \`python3 $REPO_ROOT/src/scripts/review_solution.py --task $WORKSPACE\`, and finish cleanly so the harness immediately runs authoritative full eval again.
 
 Do not modify definition.json or workload.jsonl. Do not ask questions.

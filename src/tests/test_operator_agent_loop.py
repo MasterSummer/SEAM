@@ -1654,6 +1654,71 @@ def test_run_operator_agent_device_auto_prompt_and_eval_only(tmp_path: Path):
     assert (out_dir / "workspace" / "triage.json").is_file()
 
 
+def test_replay_full_concrete_next_action_for_single_and_few_case_convergence(tmp_path: Path):
+    rf = _load_script("replay_full")
+
+    # 1. Flux 59/60 single-case convergence: exact UUID, guardrail, coordinates, and zero-placeholder command
+    ws = tmp_path / "Flux"
+    (ws / "analysis").mkdir(parents=True)
+    (ws / "replay.json").write_text(json.dumps({
+        "summary": "full 59/60 passed (complete)",
+        "failed_uuids": ["Flux-051"],
+    }), encoding="utf-8")
+    (ws / "final-feedback.jsonl").write_text(json.dumps({
+        "metrics": {"passed_workloads": 59, "total_workloads": 60},
+        "failures": [{"workload": "Flux-051", "status": "INCORRECT_NUMERICAL", "max_absolute_error": 18.0}],
+    }) + "\n", encoding="utf-8")
+    (ws / "analysis" / "evidence.json").write_text(json.dumps({
+        "first_failure": {"uuid": "Flux-051", "status": "INCORRECT_NUMERICAL", "max_abs": 18.0, "max_rel": 9.85e-6},
+        "shape_evidence": {"error_details": [{
+            "max_error_coord": [0, 31],
+            "candidate_at_max": 1827410.0,
+            "reference_at_max": 1827392.0,
+            "probe_max_abs": 18.0,
+            "mismatch_basis": "max_error_fallback",
+        }]},
+        "pass_vs_fail_diff": {"patterns": ["size separation: all failures max_numel>=100000"]},
+    }), encoding="utf-8")
+    (ws / "analysis" / "diagnosis.json").write_text(json.dumps({
+        "fault_stage": "candidate_numerical",
+        "root_cause": "fp32 rounding drift at large magnitude",
+        "single_next_action": "use higher-precision argument reduction for sin/cos on Flux-051",
+    }), encoding="utf-8")
+
+    proc = subprocess.run(
+        [
+            sys.executable, str(SCRIPTS_DIR / "replay_full.py"),
+            "--task", str(ws), "--repo-root", str(REPO_ROOT),
+            "--device", "auto", "--print-next-action",
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    out = proc.stdout
+    assert "59/60 PASSED (1 failing)" in out
+    assert "HIGH-PASS-RATE GUARDRAIL" in out
+    assert "ONLY remaining failing UUID: `Flux-051`" in out
+    assert "[0, 31]" in out
+    assert f"--workloads Flux-051 --limit 1 --device auto --isolate" in out
+
+    # 2. ChunkKdaBwd 46/50 (4 failing cases) emits STEP 1 single UUID + STEP 2 all 4 UUIDs + STEP 3 gate regression
+    ws2 = tmp_path / "ChunkKdaBwd"
+    (ws2 / "analysis").mkdir(parents=True)
+    (ws2 / "replay.json").write_text(json.dumps({
+        "summary": "full 46/50 passed (complete)",
+        "failed_uuids": ["kda-010", "kda-021", "kda-033", "kda-049"],
+    }), encoding="utf-8")
+    (ws2 / "final-feedback.jsonl").write_text(json.dumps({
+        "metrics": {"passed_workloads": 46, "total_workloads": 50},
+        "failures": [{"workload": "kda-010", "status": "INCORRECT_NUMERICAL"}],
+    }) + "\n", encoding="utf-8")
+    txt2 = rf.format_next_action_prompt(ws2, REPO_ROOT, device="auto")
+    assert "46/50 PASSED (4 failing)" in txt2
+    assert "--workloads kda-010 --limit 1 --device auto --isolate" in txt2
+    assert "--workloads kda-010,kda-021,kda-033,kda-049 --limit 4 --device auto --isolate" in txt2
+    assert "STEP 3" in txt2
+
+
+
 
 
 
