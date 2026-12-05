@@ -1718,6 +1718,72 @@ def test_replay_full_concrete_next_action_for_single_and_few_case_convergence(tm
     assert "STEP 3" in txt2
 
 
+def test_sanitizer_gm_address_resolution_null_ptr_debug_cmake_and_nonzero_filter(tmp_path: Path):
+    import torch
+
+    fp = _load_script("fast_probe")
+    rs = _load_script("run_sanitizer")
+    ef = _load_script("explain_failure")
+    ke = _load_script("kernel_eval")
+
+    # 1. collect_gm_entries records exact data_ptr/end_ptr for tensors and marks None optional inputs
+    q = torch.zeros((4, 8), dtype=torch.float32)
+    out = torch.zeros((2, 16), dtype=torch.float16)
+    in_entries = fp.collect_gm_entries([q, None], ["query", "pse_shift"], role="input")
+    out_entries = fp.collect_gm_entries([out], ["out"], role="output")
+    assert in_entries[0]["data_ptr"] == q.data_ptr()
+    assert in_entries[0]["nbytes"] == 4 * 8 * 4
+    assert in_entries[1]["is_none"] is True and in_entries[1]["name"] == "pse_shift"
+    assert out_entries[0]["end_ptr"] == out.data_ptr() + 2 * 16 * 2
+
+    # 2. Resolve ChunkGdn2-style past_end OOB write AND FFN/FusedInfer-style 0x0 NULL write
+    task = tmp_path / "FusedOp"
+    (task / "op_host").mkdir(parents=True)
+    (task / "op_host" / "fused.cpp").write_text("ge::graphStatus TilingFunc() { return ge::GRAPH_SUCCESS; }\n", encoding="utf-8")
+
+    fake_gm_map = {
+        "entries": [
+            {"role": "input", "name": "q", "is_none": False, "shape": [2, 64], "dtype": "float16", "nbytes": 256,
+             "data_ptr": 0x12c041230000, "data_ptr_hex": "0x12c041230000", "end_ptr": 0x12c041230100, "end_ptr_hex": "0x12c041230100"},
+            {"role": "input", "name": "pse_shift", "is_none": True},
+            {"role": "output", "name": "out", "is_none": False, "shape": [2, 128], "dtype": "float16", "nbytes": 512,
+             "data_ptr": 0x12c04123aba0, "data_ptr_hex": "0x12c04123aba0", "end_ptr": 0x12c04123ada0, "end_ptr_hex": "0x12c04123ada0"},
+        ],
+    }
+    raw_san = (
+        "====== WARNING: out of bounds of size 184\n"
+        "====== at 0x12c04123ada0 on GM when writing data in chunkgdn2fwd_0\n"
+        "====== in block aiv(8) on device 0\n"
+        "====== ERROR: illegal write of size 1\n"
+        "====== at 0x0 on GM when writing data in FFN_0_mix_aic\n"
+    )
+    resolved = rs.resolve_gm_addresses(raw_san, fake_gm_map, task=task)
+    assert resolved["null_inputs"] == ["pse_shift"]
+    assert "does not allocate workspace" in resolved["host_workspace_hint"]
+    assert len(resolved["gm_resolutions"]) == 2
+    r_oob = resolved["gm_resolutions"][0]
+    assert r_oob["match_type"] == "past_end"
+    assert r_oob["tensor"] == "output:out"
+    assert r_oob["bytes_past_end"] == 0
+    assert "+0B PAST END of output `out`" in r_oob["hint"]
+
+    r_null = resolved["gm_resolutions"][1]
+    assert r_null["match_type"] == "null_pointer"
+    assert "pse_shift" in r_null["hint"]
+    assert "workspace" in r_null["hint"]
+
+    # 3. patch_cmake_for_debug injects -g for both host & ascendc_compile_options
+    sample_cmake = "cmake_minimum_required(VERSION 3.16)\nproject(kernel)\nascendc_compile_options(kernel -O2)\n"
+    patched = rs.patch_cmake_for_debug(sample_cmake)
+    assert "add_compile_options(-g)" in patched
+    assert "ascendc_compile_options(kernel -O2 -g)" in patched
+
+    # 4. NonZero builtin kernel is filtered out from candidate kernels
+    assert ef.is_candidate_fault_kernel(task, "NonZero_abc123") is False
+    assert ke._is_candidate_kernel_name("NonZero_abc123") is False
+
+
+
 
 
 

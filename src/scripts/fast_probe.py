@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import traceback
 import importlib.util
@@ -72,6 +73,66 @@ def _tol_float(tol_obj: object, *names: str, default: float | None = None) -> fl
             except (TypeError, ValueError):
                 pass
     return default
+
+
+def collect_gm_entries(
+    values: list,
+    names: list[str] | None = None,
+    role: str = "input",
+) -> list[dict]:
+    """Capture tensor GM pointer ranges and None optional args for sanitizer address resolution."""
+    entries: list[dict] = []
+    label_list = names or []
+    for idx, val in enumerate(values):
+        name = label_list[idx] if idx < len(label_list) else f"{role}_{idx}"
+        if val is None:
+            entries.append({"role": role, "name": name, "is_none": True})
+            continue
+        if not torch.is_tensor(val):
+            entries.append({"role": role, "name": name, "is_none": False, "scalar_type": type(val).__name__})
+            continue
+        try:
+            ptr = int(val.data_ptr())
+            nbytes = int(val.numel()) * int(val.element_size())
+            storage_ptr = ptr
+            storage_nbytes = nbytes
+            try:
+                st = val.untyped_storage()
+                storage_ptr = int(st.data_ptr())
+                storage_nbytes = int(st.nbytes())
+            except Exception:  # noqa: BLE001
+                pass
+            entries.append({
+                "role": role,
+                "name": name,
+                "is_none": False,
+                "shape": list(val.shape),
+                "dtype": str(val.dtype).replace("torch.", ""),
+                "device": str(val.device),
+                "numel": int(val.numel()),
+                "elem_size": int(val.element_size()),
+                "nbytes": nbytes,
+                "data_ptr": ptr,
+                "data_ptr_hex": hex(ptr),
+                "end_ptr": ptr + nbytes,
+                "end_ptr_hex": hex(ptr + nbytes),
+                "storage_ptr": storage_ptr,
+                "storage_nbytes": storage_nbytes,
+            })
+        except Exception as exc:  # noqa: BLE001
+            entries.append({"role": role, "name": name, "error": f"{type(exc).__name__}: {exc}"[:120]})
+    return entries
+
+
+def _write_gm_map(path_str: str, payload: dict) -> None:
+    if not path_str:
+        return
+    try:
+        p = Path(path_str)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
 
 
 def summarize_int_inputs(inputs: list, input_names: list[str] | None = None) -> list[dict]:
@@ -421,8 +482,17 @@ def main() -> int:
 
             stage = "candidate"
             captured: dict = {"tensors": None, "outputs": None, "error": None}
+            gm_map_path = os.environ.get("SEAM_DUMP_GM_MAP", "").strip()
+            input_keys = list(definition.inputs.keys())
+            gm_state: dict = {"workload": workload.uuid, "entries": []}
 
             def _wrapped_fn(*args, **kwargs):
+                if gm_map_path:
+                    in_entries = collect_gm_entries(list(args), input_keys, role="input")
+                    if kwargs:
+                        in_entries.extend(collect_gm_entries(list(kwargs.values()), list(kwargs.keys()), role="input"))
+                    gm_state["entries"] = list(in_entries)
+                    _write_gm_map(gm_map_path, gm_state)
                 try:
                     val = fn(*args, **kwargs)
                     _npu_sync()
@@ -430,6 +500,10 @@ def main() -> int:
                     captured["error"] = f"{type(exc).__name__}: {exc}"[:300]
                     raise
                 norm = _normalize_outputs(val, output_keys)
+                if gm_map_path:
+                    out_entries = collect_gm_entries(list(norm), output_keys, role="output")
+                    gm_state["entries"] = list(gm_state["entries"]) + out_entries
+                    _write_gm_map(gm_map_path, gm_state)
                 captured["tensors"] = [t.detach().cpu() for t in norm if torch.is_tensor(t)]
                 captured["outputs"] = [
                     {"shape": list(t.shape), "dtype": str(t.dtype).replace("torch.", "")}

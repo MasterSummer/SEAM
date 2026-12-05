@@ -8,6 +8,7 @@ Writes a compact structured report to analysis/sanitizer.json (or --output).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -39,6 +40,13 @@ ERROR_HEADER_RE = re.compile(
     r"race\s+detected|sync(?:check)?\s+error|unmatched\s+(?:set|wait)flag|invalid\s+address|"
     r"memcheck\s+error|deadlock)",
     re.IGNORECASE,
+)
+GM_EVENT_RE = re.compile(
+    r"(?P<kind>illegal\s+(?:read|write)|out\s+of\s+bounds)"
+    r"(?:\s+of\s+size\s+(?P<size>\d+))?"
+    r".*?at\s+(?P<addr>0x[0-9a-fA-F]+)\s+on\s+(?P<space>GM|UB|L1|L0A|L0B|L0C)"
+    r"(?:.*?(?:in|kernel)\s+(?P<kernel>[A-Za-z0-9_.-]+))?",
+    re.IGNORECASE | re.DOTALL,
 )
 
 
@@ -120,6 +128,250 @@ def parse_sanitizer_output(text: str, tool: str) -> dict:
     }
 
 
+def _check_host_workspace(task: Path | None) -> str:
+    if task is None:
+        return ""
+    host_dir = task / "op_host"
+    if not host_dir.is_dir():
+        return ""
+    host_txt = "\n".join(
+        p.read_text(encoding="utf-8", errors="replace")
+        for p in sorted(host_dir.glob("*.cpp"))
+    )
+    if not host_txt.strip():
+        return ""
+    has_ws = any(tok in host_txt for tok in ("GetWorkspaceSizes", "currentWorkspace", "SetWorkspaceSize"))
+    has_sys_ws = any(tok in host_txt for tok in ("GetLibApiWorkSpaceSize", "sysWorkspace", "16 * 1024 * 1024", "16777216"))
+    if not has_ws:
+        return "op_host does not allocate workspace (GetWorkspaceSizes/currentWorkspace missing -> GM_ADDR workspace may be nullptr 0x0!)"
+    if not has_sys_ws:
+        return "op_host allocates workspace but may be missing framework sysWorkspaceSize (e.g. 16MB for Cube/Matmul/high-level APIs)"
+    return ""
+
+
+def resolve_gm_addresses(raw_text: str, gm_map: dict, task: Path | None = None) -> dict:
+    """Map raw mssanitizer `at 0x... on GM` addresses back to exact input/output tensors or NULL pointers."""
+    entries = list(gm_map.get("entries") or []) if isinstance(gm_map, dict) else []
+    tensors = [e for e in entries if isinstance(e, dict) and not e.get("is_none") and int(e.get("data_ptr") or 0) > 0]
+    null_inputs = [str(e.get("name")) for e in entries if isinstance(e, dict) and e.get("role") == "input" and e.get("is_none")]
+    null_outputs = [str(e.get("name")) for e in entries if isinstance(e, dict) and e.get("role") == "output" and e.get("is_none")]
+    host_ws_hint = _check_host_workspace(task)
+
+    # Split mssanitizer output into compact event windows so multi-line messages ("of size 184\nat 0x...") match cleanly
+    lines = raw_text.splitlines()
+    windows: list[str] = []
+    for idx, ln in enumerate(lines):
+        if ERROR_HEADER_RE.search(ln):
+            windows.append(" ".join(lines[idx : min(len(lines), idx + 4)]))
+    if not windows:
+        windows = [raw_text[:20000]]
+
+    seen_keys: set[tuple] = set()
+    resolutions: list[dict] = []
+    for win in windows:
+        for m in GM_EVENT_RE.finditer(win):
+            space = (m.group("space") or "").upper()
+            if space != "GM":
+                continue
+            addr_hex = m.group("addr")
+            try:
+                addr = int(addr_hex, 16)
+            except ValueError:
+                continue
+            size = int(m.group("size")) if m.group("size") else 0
+            kind = " ".join((m.group("kind") or "").lower().split())
+            kernel = (m.group("kernel") or "").strip()
+            key = (addr, size, kind)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+
+            rec: dict = {
+                "address": hex(addr),
+                "size": size,
+                "kind": kind,
+                "kernel": kernel,
+            }
+            if addr < 0x10000:
+                rec["match_type"] = "null_pointer"
+                parts = [f"NULL/near-NULL GM access at {hex(addr)} (size={size})"]
+                if null_inputs:
+                    parts.append(f"None optional inputs={null_inputs}")
+                if null_outputs:
+                    parts.append(f"None optional outputs={null_outputs}")
+                if host_ws_hint:
+                    parts.append(host_ws_hint)
+                else:
+                    parts.append("check nullptr guard on optional GM_ADDR args and op_host currentWorkspace[0] (sysWorkspace + userWorkspace)")
+                rec["hint"] = "; ".join(parts)
+            else:
+                best: dict | None = None
+                # 1. Exact overlap / tail overflow inside a tensor
+                for t in tensors:
+                    start = int(t["data_ptr"])
+                    end = int(t["end_ptr"])
+                    if start <= addr < end:
+                        overflow = max(0, (addr + size) - end)
+                        best = {
+                            "match_type": "tail_overflow" if overflow > 0 else "inside_tensor",
+                            "tensor": f"{t['role']}:{t['name']}",
+                            "shape": t.get("shape"),
+                            "dtype": t.get("dtype"),
+                            "nbytes": t.get("nbytes"),
+                            "byte_offset": addr - start,
+                            "overflow_bytes": overflow,
+                            "hint": (
+                                f"{hex(addr)} (size={size}) starts inside {t['role']} `{t['name']}` "
+                                f"(shape={t.get('shape')}, dtype={t.get('dtype')}, nbytes={t.get('nbytes')}) "
+                                f"at +{addr - start}B"
+                                + (f" and overflows end by {overflow}B" if overflow > 0 else "")
+                            ),
+                        }
+                        break
+                # 2. Immediately past end of a tensor (classic OOB write!)
+                if best is None:
+                    past_candidates = []
+                    for t in tensors:
+                        end = int(t["end_ptr"])
+                        delta = addr - end
+                        if 0 <= delta <= 64 * 1024 * 1024:
+                            past_candidates.append((delta, t))
+                    if past_candidates:
+                        delta, t = min(past_candidates, key=lambda x: x[0])
+                        best = {
+                            "match_type": "past_end",
+                            "tensor": f"{t['role']}:{t['name']}",
+                            "shape": t.get("shape"),
+                            "dtype": t.get("dtype"),
+                            "nbytes": t.get("nbytes"),
+                            "bytes_past_end": delta,
+                            "hint": (
+                                f"{hex(addr)} (size={size}) is +{delta}B PAST END of {t['role']} `{t['name']}` "
+                                f"(shape={t.get('shape')}, dtype={t.get('dtype')}, nbytes={t.get('nbytes')}, end={t.get('end_ptr_hex')})"
+                            ),
+                        }
+                # 3. Immediately before start of a tensor (negative offset / underflow)
+                if best is None:
+                    pre_candidates = []
+                    for t in tensors:
+                        start = int(t["data_ptr"])
+                        delta = start - addr
+                        if 0 < delta <= 64 * 1024 * 1024:
+                            pre_candidates.append((delta, t))
+                    if pre_candidates:
+                        delta, t = min(pre_candidates, key=lambda x: x[0])
+                        best = {
+                            "match_type": "before_start",
+                            "tensor": f"{t['role']}:{t['name']}",
+                            "shape": t.get("shape"),
+                            "dtype": t.get("dtype"),
+                            "nbytes": t.get("nbytes"),
+                            "bytes_before_start": delta,
+                            "hint": (
+                                f"{hex(addr)} (size={size}) is -{delta}B BEFORE START of {t['role']} `{t['name']}` "
+                                f"(start={t.get('data_ptr_hex')})"
+                            ),
+                        }
+                if best is not None:
+                    rec.update(best)
+                else:
+                    rec["match_type"] = "unmapped_gm"
+                    rec["hint"] = (
+                        f"{hex(addr)} (size={size}) did not match input/output tensors (likely workspace or internal temp buffer; "
+                        f"check workspace size & offsets)"
+                    )
+            resolutions.append(rec)
+            if len(resolutions) >= 8:
+                break
+        if len(resolutions) >= 8:
+            break
+
+    return {
+        "gm_resolutions": resolutions,
+        "null_inputs": null_inputs,
+        "null_outputs": null_outputs,
+        "host_workspace_hint": host_ws_hint,
+    }
+
+
+def patch_cmake_for_debug(cmake_text: str) -> str:
+    """Inject -g debug symbols into a copied CMakeLists.txt for mssanitizer file:line resolution."""
+    if "-g" in cmake_text and ("RelWithDebInfo" in cmake_text or "add_compile_options(-g)" in cmake_text):
+        return cmake_text
+    lines = cmake_text.splitlines()
+    patched: list[str] = []
+    inserted = False
+    for ln in lines:
+        patched.append(ln)
+        if not inserted and ln.strip().lower().startswith("project("):
+            patched.append("add_compile_options(-g)")
+            inserted = True
+    if not inserted:
+        patched.insert(0, "add_compile_options(-g)")
+    out = "\n".join(patched) + "\n"
+    # Also add -g to ascendc_compile_options(...) if present and not already containing -g
+    def _add_g_ascendc(m: re.Match) -> str:
+        body = m.group(1)
+        if re.search(r"(?:^|\s)-g(?:\s|$)", body):
+            return m.group(0)
+        return f"ascendc_compile_options({body} -g)"
+    out = re.sub(r"ascendc_compile_options\(([^)]*)\)", _add_g_ascendc, out)
+    return out
+
+
+def _try_build_debug_kernel(task: Path, san_dir: Path, timeout: int = 120) -> tuple[bool, str]:
+    """Best-effort cached -g rebuild in fast_build_san/ so mssanitizer can emit op_kernel file:line."""
+    staged = task / "fast_build"
+    cmake_src = staged / "CMakeLists.txt"
+    if not cmake_src.is_file() or not (staged / "sources").is_dir():
+        return False, "no_cmakelists"
+
+    sol_path = task / "solution.json"
+    sol_hash = hashlib.sha256(sol_path.read_bytes()).hexdigest()[:16] if sol_path.is_file() else ""
+    dbg_dir = task / "fast_build_san"
+    stamp = dbg_dir / ".sol_hash"
+    cached_so = dbg_dir / "kernel.so"
+    if sol_hash and stamp.is_file() and cached_so.is_file() and stamp.read_text(encoding="utf-8").strip() == sol_hash:
+        shutil.copy2(cached_so, san_dir / "kernel.so")
+        return True, "cached_debug_so"
+
+    try:
+        if dbg_dir.exists():
+            shutil.rmtree(dbg_dir)
+        dbg_dir.mkdir(parents=True)
+        for child in staged.iterdir():
+            if child.name in ("build", "kernel.so", "fast-build.log"):
+                continue
+            dst = dbg_dir / child.name
+            if child.is_dir():
+                shutil.copytree(child, dst)
+            else:
+                shutil.copy2(child, dst)
+        patched_cmake = patch_cmake_for_debug(cmake_src.read_text(encoding="utf-8", errors="replace"))
+        (dbg_dir / "CMakeLists.txt").write_text(patched_cmake, encoding="utf-8")
+
+        p1 = subprocess.run(
+            ["cmake", "-B", "build", "-DCMAKE_BUILD_TYPE=RelWithDebInfo"],
+            cwd=str(dbg_dir), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=min(60, timeout),
+        )
+        if p1.returncode != 0:
+            return False, "cmake_configure_failed"
+        p2 = subprocess.run(
+            ["cmake", "--build", "build", "-j", "4"],
+            cwd=str(dbg_dir), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout,
+        )
+        lib = dbg_dir / "build" / "libkernel.so"
+        if p2.returncode == 0 and lib.is_file():
+            shutil.copy2(lib, cached_so)
+            if sol_hash:
+                stamp.write_text(sol_hash + "\n", encoding="utf-8")
+            shutil.copy2(cached_so, san_dir / "kernel.so")
+            return True, "built_debug_so"
+        return False, "cmake_build_failed"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"debug_build_error:{type(exc).__name__}"
+
+
 def _stage_sanitizer_dir(task: Path, uuid: str) -> tuple[Path | None, str]:
     staged = task / "fast_build"
     if not ((staged / "kernel.so").is_file() and (staged / "sources").is_dir()):
@@ -158,6 +410,7 @@ def run_sanitizer(
     device: int | str = 0,
     timeout: int = 180,
     kernelbench_root: str = "/home/yiding/npu-kernelbench",
+    debug_build: bool = True,
 ) -> dict:
     ms_bin, set_env = find_mssanitizer()
     if not ms_bin:
@@ -189,8 +442,13 @@ def run_sanitizer(
             "summary_lines": [],
         }
 
+    debug_status = "skipped"
+    if debug_build:
+        _, debug_status = _try_build_debug_kernel(task, san_dir, timeout=min(120, max(45, int(timeout))))
+
     plog_dir = san_dir / "plog"
     plog_dir.mkdir(parents=True, exist_ok=True)
+    gm_map_path = san_dir / "gm_map.json"
     analysis_dir = task / "analysis"
     analysis_dir.mkdir(parents=True, exist_ok=True)
     raw_log = analysis_dir / f"sanitizer_{tool}.log"
@@ -207,6 +465,7 @@ def run_sanitizer(
         env["ASCEND_GLOBAL_LOG_LEVEL"] = "3"
         env["ASCEND_SLOG_PRINT_TO_STDOUT"] = "0"
         env["PYTHONUNBUFFERED"] = "1"
+        env["SEAM_DUMP_GM_MAP"] = str(gm_map_path)
         kb_src = str(Path(kernelbench_root) / "src")
         if Path(kb_src).is_dir():
             env["PYTHONPATH"] = kb_src + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
@@ -251,6 +510,13 @@ def run_sanitizer(
         combined += f"\n[mssanitizer --tool={tool} timed out after {timeout}s]\n"
         raw_log.write_text(combined, encoding="utf-8")
     parsed = parse_sanitizer_output(combined, tool)
+    gm_map_data = {}
+    if gm_map_path.is_file():
+        try:
+            gm_map_data = json.loads(gm_map_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            gm_map_data = {}
+    gm_resolved = resolve_gm_addresses(combined, gm_map_data, task=task)
     status = "timeout" if timed_out else ("errors_found" if parsed["error_count"] > 0 else ("ok" if rc == 0 else "failed"))
 
     return {
@@ -259,13 +525,16 @@ def run_sanitizer(
         "tool": tool,
         "uuid": uuid,
         "device": leased_device,
+        "debug_build": debug_status,
         "exit_code": rc,
         "duration_s": round(time.time() - started, 1),
         "mssanitizer_bin": ms_bin,
         "set_env": set_env,
         "log": str(raw_log),
         "plog_dir": str(plog_dir),
+        "gm_map": str(gm_map_path) if gm_map_path.is_file() else "",
         **parsed,
+        **gm_resolved,
     }
 
 
@@ -277,6 +546,7 @@ def main() -> int:
     parser.add_argument("--device", default="0", help="NPU device id or 'auto' for dynamic pool")
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--kernelbench-root", default="/home/yiding/npu-kernelbench")
+    parser.add_argument("--no-debug-build", action="store_true", help="skip best-effort -g debug rebuild for file:line")
     parser.add_argument("--output", default="")
     args = parser.parse_args()
 
@@ -288,6 +558,7 @@ def main() -> int:
         device=args.device,
         timeout=args.timeout,
         kernelbench_root=args.kernelbench_root,
+        debug_build=not args.no_debug_build,
     )
     out_path = Path(args.output).expanduser().resolve() if args.output else task / "analysis" / "sanitizer.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)

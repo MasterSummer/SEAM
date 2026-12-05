@@ -16,7 +16,7 @@ FAULT_KERNEL_RE = re.compile(r"(?:fault\s+)?kernel_name\s*=\s*([A-Za-z0-9_.-]+)"
 GLOBAL_KERNEL_ENTRY_RE = re.compile(r"__global__\s+__aicore__\s+void\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 CANN_BUILTIN_KERNEL_PREFIXES = (
     "aclnn", "dsarandom", "te_", "statelessrandom", "reducemax", "reducemin",
-    "reducesum", "reducemean", "clipbyvalue", "cast_", "mul_", "add_", "sub_",
+    "reducesum", "reducemean", "clipbyvalue", "nonzero", "cast_", "mul_", "add_", "sub_",
     "div_", "fill_", "fills_", "broadcastto", "transpose", "axpy", "copy_",
     "dropout", "zeroslike", "oneslike", "equal_", "greater_", "less_",
     "abs_", "square_", "sqrt_", "rsqrt_", "exp_", "log_", "maximum_", "minimum_",
@@ -919,6 +919,12 @@ def main() -> int:
             f"- error_count: {sanitizer_info.get('error_count', 0)} | mem_spaces: {sanitizer_info.get('mem_spaces')} | file_lines: {sanitizer_info.get('file_lines')}",
             f"- first_error: {sanitizer_info.get('first_error') or sanitizer_info.get('reason') or ''}",
         ]
+        if sanitizer_info.get("gm_resolutions"):
+            card += ["", "**Resolved GM OOB / NULL Address Map:**", ""]
+            for gr in (sanitizer_info.get("gm_resolutions") or [])[:5]:
+                card.append(f"- `{gr.get('match_type')}`: {gr.get('hint')}")
+        if sanitizer_info.get("host_workspace_hint"):
+            card.append(f"- host_workspace_hint: {sanitizer_info['host_workspace_hint']}")
         if sanitizer_info.get("summary_lines"):
             card += ["", "```text", *sanitizer_info["summary_lines"][:10], "```"]
     if attr_diff.get("patterns"):

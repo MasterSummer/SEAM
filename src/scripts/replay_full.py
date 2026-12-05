@@ -110,6 +110,8 @@ def format_next_action_prompt(task: Path, repo_root: Path, device: str = "0") ->
                 f"spaces={san.get('mem_spaces')}, file_lines={san.get('file_lines')}, "
                 f"first_error={str(san.get('first_error') or '')[:180]}"
             )
+            for gr in (san.get("gm_resolutions") or [])[:3]:
+                lines.append(f"  - GM map [{gr.get('match_type')}]: {gr.get('hint')}")
 
         patterns = (evidence.get("pass_vs_fail_diff") or {}).get("patterns") or []
         if patterns:

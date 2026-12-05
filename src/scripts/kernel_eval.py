@@ -264,7 +264,7 @@ def update_best(task: Path, solution: Path, envelope: dict) -> None:
 FAULT_KERNEL_RE = re.compile(r"(?:fault\s+)?kernel_name\s*=\s*([A-Za-z0-9_.-]+)", re.IGNORECASE)
 CANN_BUILTIN_KERNEL_PREFIXES = (
     "aclnn", "dsarandom", "te_", "statelessrandom", "reducemax", "reducemin",
-    "reducesum", "reducemean", "clipbyvalue", "cast_", "mul_", "add_", "sub_",
+    "reducesum", "reducemean", "clipbyvalue", "nonzero", "cast_", "mul_", "add_", "sub_",
     "div_", "fill_", "fills_", "broadcastto", "transpose", "axpy", "copy_",
     "dropout", "zeroslike", "oneslike", "equal_", "greater_", "less_",
     "abs_", "square_", "sqrt_", "rsqrt_", "exp_", "log_", "maximum_", "minimum_",
