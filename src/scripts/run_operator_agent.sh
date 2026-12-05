@@ -27,7 +27,12 @@ Options:
   --base-url URL
   --api-key-env NAME
   --task-budget SECONDS      Agent work deadline (default 10800)
-  --full-timeout SECONDS     Authoritative post-agent full eval timeout (default 2400)
+  --full-timeout SECONDS     Authoritative post-agent full eval suite timeout (default 2400)
+  --workload-timeout SEC     Per-workload timeout for npu-kernelbench eval (default SEAM_WORKLOAD_TIMEOUT or 900)
+  --compile-timeout SEC      Compile timeout for npu-kernelbench eval (default SEAM_COMPILE_TIMEOUT or 600)
+  --ref-audit-timeout SEC    Per-case timeout for pre-flight reference_audit.py (default SEAM_REF_AUDIT_TIMEOUT or 180)
+  --ref-audit-limit N        Number of sampled workloads in pre-flight reference_audit.py (default SEAM_REF_AUDIT_LIMIT or 4)
+  --build-gate-timeout SEC   Final build gate bootstrap timeout (default SEAM_BUILD_GATE_TIMEOUT or 600)
   --profile NAME             dsh profile (default headless)
   --ensure-key               Export a key from /root/.local/share/opencode/auth.json
   --resume                   Continue in existing workspace (preserve sources/checkpoints/notes/analysis)
@@ -54,6 +59,11 @@ BASE_URL="${SEAM_BASE_URL:-https://apicz.boyuerichdata.com/v1}"
 API_KEY_ENV="${SEAM_API_KEY_ENV:-CHUANGZHI_KEY}"
 TASK_BUDGET="${SEAM_TASK_BUDGET:-10800}"
 FULL_TIMEOUT="${SEAM_FULL_TIMEOUT:-2400}"
+WORKLOAD_TIMEOUT="${SEAM_WORKLOAD_TIMEOUT:-900}"
+COMPILE_TIMEOUT="${SEAM_COMPILE_TIMEOUT:-600}"
+REF_AUDIT_TIMEOUT="${SEAM_REF_AUDIT_TIMEOUT:-180}"
+REF_AUDIT_LIMIT="${SEAM_REF_AUDIT_LIMIT:-4}"
+BUILD_GATE_TIMEOUT="${SEAM_BUILD_GATE_TIMEOUT:-600}"
 PROFILE="${SEAM_DSH_PROFILE:-headless}"
 ENSURE_KEY=0
 RESUME=0
@@ -79,6 +89,11 @@ while [[ $# -gt 0 ]]; do
     --api-key-env) API_KEY_ENV="$2"; shift 2 ;;
     --task-budget) TASK_BUDGET="$2"; shift 2 ;;
     --full-timeout) FULL_TIMEOUT="$2"; shift 2 ;;
+    --workload-timeout) WORKLOAD_TIMEOUT="$2"; shift 2 ;;
+    --compile-timeout) COMPILE_TIMEOUT="$2"; shift 2 ;;
+    --ref-audit-timeout) REF_AUDIT_TIMEOUT="$2"; shift 2 ;;
+    --ref-audit-limit) REF_AUDIT_LIMIT="$2"; shift 2 ;;
+    --build-gate-timeout) BUILD_GATE_TIMEOUT="$2"; shift 2 ;;
     --profile) PROFILE="$2"; shift 2 ;;
     --ensure-key) ENSURE_KEY=1; shift ;;
     --resume) RESUME=1; shift ;;
@@ -99,6 +114,8 @@ done
 [[ -n "$TARGET_SOC" ]] || { echo "--target-soc is required" >&2; exit 2; }
 [[ -n "$DEVICE" ]] || { echo "--device is required" >&2; exit 2; }
 export SEAM_NPU_POOL="$NPU_POOL"
+export SEAM_WORKLOAD_TIMEOUT="$WORKLOAD_TIMEOUT"
+export SEAM_COMPILE_TIMEOUT="$COMPILE_TIMEOUT"
 if [[ -n "$BUILD_JOBS" ]]; then
   export SEAM_BUILD_JOBS="$BUILD_JOBS"
 fi
@@ -248,7 +265,8 @@ if [[ "$SKIP_REF_AUDIT" != "1" && "$EVAL_ONLY" != "1" && ! -f "$WORKSPACE/task_c
   echo "pre-flight reference audit..." >> "$OUT/agent.log"
   set +e
   python3 "$REPO_ROOT/src/scripts/reference_audit.py" \
-    --task "$WORKSPACE" --device "$DEVICE" --limit 6 --per-case-timeout 60 \
+    --task "$WORKSPACE" --device "$DEVICE" \
+    --limit "$REF_AUDIT_LIMIT" --per-case-timeout "$REF_AUDIT_TIMEOUT" \
     --kernelbench-root "$KB_ROOT" >> "$OUT/agent.log" 2>&1
   REF_AUDIT_RC=$?
   set -e
@@ -537,27 +555,27 @@ run_final_eval_and_diagnose() {
     FINAL_SOLUTION="$WORKSPACE/best/solution.json"
     echo "final build gate (perfect best/solution.json)..." >> "$OUT/agent.log"
     TMPDIR="$RUNTIME_TMP" python3 "$REPO_ROOT/src/scripts/fast_iter.py" bootstrap \
-      --task "$WORKSPACE" --solution "$FINAL_SOLUTION" --timeout 600 \
+      --task "$WORKSPACE" --solution "$FINAL_SOLUTION" --timeout "$BUILD_GATE_TIMEOUT" \
       >> "$OUT/agent.log" 2>&1 || BUILD_GATE=$?
   elif [[ -f "$WORKSPACE/solution.json" ]]; then
     FINAL_SOLUTION="$WORKSPACE/solution.json"
     echo "final build gate (workspace/solution.json)..." >> "$OUT/agent.log"
     TMPDIR="$RUNTIME_TMP" python3 "$REPO_ROOT/src/scripts/fast_iter.py" bootstrap \
-      --task "$WORKSPACE" --solution "$FINAL_SOLUTION" --timeout 600 \
+      --task "$WORKSPACE" --solution "$FINAL_SOLUTION" --timeout "$BUILD_GATE_TIMEOUT" \
       >> "$OUT/agent.log" 2>&1 || BUILD_GATE=$?
     if [[ "$BUILD_GATE" -ne 0 && -f "$WORKSPACE/best/solution.json" ]]; then
       echo "workspace/solution.json failed build gate; falling back to best/solution.json..." >> "$OUT/agent.log"
       FINAL_SOLUTION="$WORKSPACE/best/solution.json"
       BUILD_GATE=0
       TMPDIR="$RUNTIME_TMP" python3 "$REPO_ROOT/src/scripts/fast_iter.py" bootstrap \
-        --task "$WORKSPACE" --solution "$FINAL_SOLUTION" --timeout 600 \
+        --task "$WORKSPACE" --solution "$FINAL_SOLUTION" --timeout "$BUILD_GATE_TIMEOUT" \
         >> "$OUT/agent.log" 2>&1 || BUILD_GATE=$?
     fi
   elif [[ -f "$WORKSPACE/best/solution.json" ]]; then
     FINAL_SOLUTION="$WORKSPACE/best/solution.json"
     echo "final build gate (best/solution.json)..." >> "$OUT/agent.log"
     TMPDIR="$RUNTIME_TMP" python3 "$REPO_ROOT/src/scripts/fast_iter.py" bootstrap \
-      --task "$WORKSPACE" --solution "$FINAL_SOLUTION" --timeout 600 \
+      --task "$WORKSPACE" --solution "$FINAL_SOLUTION" --timeout "$BUILD_GATE_TIMEOUT" \
       >> "$OUT/agent.log" 2>&1 || BUILD_GATE=$?
   fi
 
@@ -568,12 +586,14 @@ run_final_eval_and_diagnose() {
     echo "final full blocked: final build gate failed on $FINAL_SOLUTION" >> "$OUT/agent.log"
     FULL_RC=4
   else
-    echo "final authoritative full eval (timeout ${FULL_TIMEOUT}s, solution=$FINAL_SOLUTION)..." >> "$OUT/agent.log"
+    echo "final authoritative full eval (suite_timeout=${FULL_TIMEOUT}s, workload_timeout=${WORKLOAD_TIMEOUT}s, solution=$FINAL_SOLUTION)..." >> "$OUT/agent.log"
     FULL_START=$(date +%s)
     set +e
     python3 "$REPO_ROOT/src/scripts/kernel_eval.py" full \
       --task "$WORKSPACE" --solution "$FINAL_SOLUTION" \
       --device "$DEVICE" --timeout "$FULL_TIMEOUT" \
+      --workload-timeout "$WORKLOAD_TIMEOUT" \
+      --compile-timeout "$COMPILE_TIMEOUT" \
       --output-dir "$WORKSPACE/evaluations" \
       --feedback "$WORKSPACE/final-feedback.jsonl" \
       --kernelbench-root "$KB_ROOT" >> "$OUT/agent.log" 2>&1

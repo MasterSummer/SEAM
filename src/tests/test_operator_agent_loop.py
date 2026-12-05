@@ -1783,6 +1783,124 @@ def test_sanitizer_gm_address_resolution_null_ptr_debug_cmake_and_nonzero_filter
     assert ke._is_candidate_kernel_name("NonZero_abc123") is False
 
 
+def test_reference_audit_timeout_is_not_all_failed():
+    ra = _load_script("reference_audit")
+
+    # 1. All sampled cases timed out (e.g. slow L4 Flux reference) -> timeout_inconclusive, NEVER all_failed
+    all_to = ra.classify_audit_cases([
+        {"uuid": "u1", "status": "reference_timeout", "error": "timed out after 60s"},
+        {"uuid": "u2", "status": "reference_timeout", "error": "timed out after 60s"},
+    ])
+    assert all_to["overall_status"] == "timeout_inconclusive"
+    assert all_to["timeout_count"] == 2
+    assert all_to["hard_fail_count"] == 0
+    assert all_to["timeout_uuids"] == ["u1", "u2"]
+    assert all_to["hard_failed_uuids"] == []
+
+    # 2. Mix of ok + timeout -> partial_timeout
+    part_to = ra.classify_audit_cases([
+        {"uuid": "u1", "status": "ok"},
+        {"uuid": "u2", "status": "reference_timeout", "error": "timed out"},
+    ])
+    assert part_to["overall_status"] == "partial_timeout"
+    assert part_to["ok_count"] == 1
+    assert part_to["timeout_count"] == 1
+
+    # 3. Mix of deterministic failure + timeout -> partial_invalid (do NOT early-stop)
+    mixed = ra.classify_audit_cases([
+        {"uuid": "u1", "status": "reference_nan", "error": "NaN"},
+        {"uuid": "u2", "status": "reference_timeout", "error": "timed out"},
+    ])
+    assert mixed["overall_status"] == "partial_invalid"
+    assert mixed["hard_fail_count"] == 1
+    assert mixed["timeout_count"] == 1
+
+    # 4. Every case deterministically failed (zero timeouts, zero ok) -> all_failed
+    real_fail = ra.classify_audit_cases([
+        {"uuid": "u1", "status": "reference_nan", "error": "NaN"},
+        {"uuid": "u2", "status": "reference_error", "error": "RuntimeError"},
+    ])
+    assert real_fail["overall_status"] == "all_failed"
+    assert real_fail["hard_fail_count"] == 2
+    assert real_fail["timeout_count"] == 0
+
+
+def test_kernel_eval_decoupled_timeouts_and_workspace_full_lock(tmp_path: Path, monkeypatch):
+    import threading
+    import time
+
+    ke = _load_script("kernel_eval")
+
+    # 1. Decoupled timeout resolution: raising suite timeout to 7200 does NOT inflate workload_timeout to 5400
+    monkeypatch.delenv("SEAM_WORKLOAD_TIMEOUT", raising=False)
+    monkeypatch.delenv("SEAM_COMPILE_TIMEOUT", raising=False)
+    monkeypatch.delenv("SEAM_FULL_TIMEOUT", raising=False)
+    suite_t, wl_t, comp_t = ke.resolve_eval_timeouts("full", timeout=7200)
+    assert (suite_t, wl_t, comp_t) == (7200, 900, 600)
+
+    # Explicit overrides & env overrides work cleanly
+    suite_t2, wl_t2, comp_t2 = ke.resolve_eval_timeouts("full", timeout=7200, workload_timeout=1800, compile_timeout=900)
+    assert (suite_t2, wl_t2, comp_t2) == (7200, 1800, 900)
+
+    monkeypatch.setenv("SEAM_WORKLOAD_TIMEOUT", "1200")
+    monkeypatch.setenv("SEAM_COMPILE_TIMEOUT", "750")
+    assert ke.resolve_eval_timeouts("full", timeout=5400) == (5400, 1200, 750)
+
+    # Small suite timeout clamps per-workload timeout so it never exceeds suite timeout
+    assert ke.resolve_eval_timeouts("full", timeout=120) == (120, 120, 750)
+
+    # 2. Per-workspace full lock serializes concurrent full evals cleanly
+    ws = tmp_path / "ChunkKda"
+    ws.mkdir()
+    events: list[str] = []
+    waits: list[float] = []
+    first_entered = threading.Event()
+
+    def holder_one():
+        with ke.workspace_full_lock(ws, enabled=True, wait_timeout=5.0, owner="full-1") as w:
+            waits.append(w)
+            events.append("enter-1")
+            first_entered.set()
+            time.sleep(0.35)
+            events.append("exit-1")
+
+    def holder_two():
+        first_entered.wait(timeout=2.0)
+        with ke.workspace_full_lock(ws, enabled=True, wait_timeout=5.0, owner="full-2") as w:
+            waits.append(w)
+            events.append("enter-2")
+            events.append("exit-2")
+
+    t1 = threading.Thread(target=holder_one)
+    t2 = threading.Thread(target=holder_two)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert events == ["enter-1", "exit-1", "enter-2", "exit-2"]
+    assert waits[1] >= 0.2
+
+    # 3. Lock wait timeout raises TimeoutError cleanly, while smoke (enabled=False) does not block
+    with ke.workspace_full_lock(ws, enabled=True, wait_timeout=2.0, owner="holder"):
+        with ke.workspace_full_lock(ws, enabled=False, wait_timeout=0.1, owner="smoke") as smoke_w:
+            assert smoke_w == 0.0
+        with pytest.raises(TimeoutError, match="workspace full lock"):
+            with ke.workspace_full_lock(ws, enabled=True, wait_timeout=0.15, owner="waiter"):
+                pass
+
+
+def test_scheduler_launcher_timeout_accounts_for_repair_rounds():
+    sched = _load_script("schedule_operator_runs")
+
+    # 1 repair round => 2 full evals possible (1st full + post-repair full)
+    assert sched.compute_launcher_timeout(budget=5400, full_timeout=3600, repair_rounds=1, eval_only=False, extra_timeout=1800) == 14400
+    # 0 repair rounds => 1 full eval
+    assert sched.compute_launcher_timeout(budget=5400, full_timeout=3600, repair_rounds=0, eval_only=False, extra_timeout=1800) == 10800
+    # eval_only => only full_timeout + extra
+    assert sched.compute_launcher_timeout(budget=5400, full_timeout=3600, repair_rounds=2, eval_only=True, extra_timeout=1800) == 5400
+
+
+
 
 
 

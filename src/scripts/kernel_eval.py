@@ -8,7 +8,9 @@ only full is authoritative.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
@@ -20,6 +22,7 @@ import time
 import uuid
 from collections import Counter
 from pathlib import Path
+from typing import Iterator
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -27,6 +30,125 @@ if str(HERE) not in sys.path:
 from npu_pool import is_auto_device, mark_card_cooldown, npu_lease  # noqa: E402
 
 SCHEMA = "kernelbench.feedback.v1"
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def resolve_eval_timeouts(
+    mode: str,
+    timeout: int = 0,
+    workload_timeout: int = 0,
+    compile_timeout: int = 0,
+) -> tuple[int, int, int]:
+    """Resolve (suite_timeout, workload_timeout, compile_timeout) cleanly.
+
+    Decouples per-workload wait timeout (passed to ``npu-kernelbench eval --timeout``)
+    from the outer suite timeout so raising ``--timeout`` for large L4 suites (e.g. 7200s)
+    does not inflate single-workload hangs to 5400s.
+    """
+    if timeout and timeout > 0:
+        suite_timeout = int(timeout)
+    elif mode == "full":
+        suite_timeout = _env_int("SEAM_FULL_TIMEOUT", 2400)
+    else:
+        suite_timeout = _env_int("SEAM_SMOKE_TIMEOUT", 900)
+
+    if workload_timeout and workload_timeout > 0:
+        per_workload = int(workload_timeout)
+    elif mode == "full":
+        per_workload = _env_int("SEAM_WORKLOAD_TIMEOUT", 900)
+    else:
+        per_workload = _env_int("SEAM_SMOKE_WORKLOAD_TIMEOUT", 300)
+    per_workload = max(10, min(per_workload, suite_timeout))
+
+    if compile_timeout and compile_timeout > 0:
+        compile_t = int(compile_timeout)
+    else:
+        compile_t = _env_int("SEAM_COMPILE_TIMEOUT", 600)
+    compile_t = max(30, compile_t)
+    return suite_timeout, per_workload, compile_t
+
+
+@contextlib.contextmanager
+def workspace_full_lock(
+    task: Path,
+    enabled: bool = True,
+    wait_timeout: float | None = None,
+    owner: str = "",
+) -> Iterator[float]:
+    """Serialize authoritative ``full`` evaluations per workspace via flock.
+
+    Must be acquired BEFORE ``npu_lease`` so a waiting ``full`` does not hold an NPU
+    card idle while another ``full`` on the same workspace is running.
+    Yields the number of seconds spent waiting for the lock.
+    """
+    if not enabled:
+        yield 0.0
+        return
+
+    lock_path = task / ".kernel_eval_full.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    timeout_s = (
+        float(wait_timeout)
+        if wait_timeout is not None
+        else float(_env_int("SEAM_FULL_LOCK_WAIT_TIMEOUT", 3600))
+    )
+    started = time.time()
+    deadline = started + max(0.1, timeout_s)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+    acquired = False
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    holder = ""
+                    try:
+                        holder = lock_path.read_text(encoding="utf-8", errors="replace").strip()[:240]
+                    except OSError:
+                        pass
+                    raise TimeoutError(
+                        f"Timed out after {timeout_s:.0f}s waiting for workspace full lock {lock_path}"
+                        + (f" (held by: {holder})" if holder else "")
+                    )
+                time.sleep(0.5)
+
+        wait_s = round(time.time() - started, 2)
+        try:
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            meta = json.dumps({
+                "pid": os.getpid(),
+                "owner": owner,
+                "acquired_at": time.strftime("%F %T"),
+                "wait_s": wait_s,
+            })
+            os.write(fd, (meta + "\n").encode("utf-8"))
+        except OSError:
+            pass
+        yield wait_s
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def sha256(path: Path) -> str:
@@ -376,12 +498,25 @@ def main() -> int:
     parser.add_argument("--solution", default="")
     parser.add_argument("--device", default="0")
     parser.add_argument("--limit", type=int, default=2)
-    parser.add_argument("--timeout", type=int, default=0)
+    parser.add_argument("--timeout", type=int, default=0,
+                        help="outer suite timeout in seconds (0 = SEAM_FULL_TIMEOUT/2400 for full, 900 for smoke)")
+    parser.add_argument("--workload-timeout", type=int, default=0,
+                        help="per-workload timeout passed to npu-kernelbench eval (0 = SEAM_WORKLOAD_TIMEOUT/900 for full, 300 for smoke)")
+    parser.add_argument("--compile-timeout", type=int, default=0,
+                        help="compile timeout passed to npu-kernelbench eval (0 = SEAM_COMPILE_TIMEOUT/600)")
+    parser.add_argument("--lock-wait-timeout", type=int, default=0,
+                        help="max seconds to wait for per-workspace full lock (0 = max(timeout, SEAM_FULL_LOCK_WAIT_TIMEOUT))")
     parser.add_argument("--kernelbench-root", default="/home/yiding/npu-kernelbench")
     parser.add_argument("--output-dir", default="")
     parser.add_argument("--feedback", default="")
     args = parser.parse_args()
-    args.timeout = args.timeout or (1800 if args.mode == "full" else 900)
+    suite_timeout, workload_timeout, compile_timeout = resolve_eval_timeouts(
+        args.mode,
+        timeout=args.timeout,
+        workload_timeout=args.workload_timeout,
+        compile_timeout=args.compile_timeout,
+    )
+    args.timeout = suite_timeout
 
     task = Path(args.task).expanduser().resolve()
     solution = Path(args.solution).expanduser().resolve() if args.solution else task / "solution.json"
@@ -430,62 +565,86 @@ def main() -> int:
         print(json.dumps(envelope, ensure_ascii=False))
         return 2
 
-    workload_timeout = max(10, int(args.timeout * 0.75))
+    envelope["timeouts"] = {
+        "suite_timeout": args.timeout,
+        "workload_timeout": workload_timeout,
+        "compile_timeout": compile_timeout,
+    }
+
     lease_kind = "full" if args.mode == "full" else "fast"
-    leased_device = 0
-    with npu_lease(args.device, kind=lease_kind, owner=f"kernel_eval:{args.mode}:{task.name}") as actual_device:
-        leased_device = actual_device
-        command = [
-            "uv", "run", "npu-kernelbench", "eval", str(task),
-            "--solution", str(solution),
-            "--runner", "persistent",
-            "--timeout", str(workload_timeout),
-            "--compile-timeout", "600",
-            "-o", str(traces),
-            "--verbose",
-            "--work-dir", str(work),
-            "--profile-dir", str(profile),
-            "--npu-ids", str(actual_device),
-        ]
-        if args.mode == "smoke" and args.limit > 0:
-            command.extend(["--limit", str(args.limit)])
-        envelope["command"] = command
-        envelope["device"] = actual_device
+    leased_device: int | None = None
+    lock_or_launch_error = ""
+    lock_wait_timeout = (
+        float(args.lock_wait_timeout)
+        if args.lock_wait_timeout > 0
+        else float(max(args.timeout, _env_int("SEAM_FULL_LOCK_WAIT_TIMEOUT", 3600)))
+    )
+    try:
+        with workspace_full_lock(
+            task,
+            enabled=(args.mode == "full"),
+            wait_timeout=lock_wait_timeout,
+            owner=eval_id,
+        ) as lock_wait_s:
+            if lock_wait_s > 0:
+                envelope["lock_wait_s"] = lock_wait_s
+            with npu_lease(args.device, kind=lease_kind, owner=f"kernel_eval:{args.mode}:{task.name}") as actual_device:
+                leased_device = actual_device
+                command = [
+                    "uv", "run", "npu-kernelbench", "eval", str(task),
+                    "--solution", str(solution),
+                    "--runner", "persistent",
+                    "--timeout", str(workload_timeout),
+                    "--compile-timeout", str(compile_timeout),
+                    "-o", str(traces),
+                    "--verbose",
+                    "--work-dir", str(work),
+                    "--profile-dir", str(profile),
+                    "--npu-ids", str(actual_device),
+                ]
+                if args.mode == "smoke" and args.limit > 0:
+                    command.extend(["--limit", str(args.limit)])
+                envelope["command"] = command
+                envelope["device"] = actual_device
 
-        env = os.environ.copy()
-        env["ASCEND_RT_VISIBLE_DEVICES"] = str(actual_device)
-        env["PYTHONUNBUFFERED"] = "1"
-        if not env.get("UV_CACHE_DIR"):
-            uv_cache = task / ".uv-cache"
-            uv_cache.mkdir(parents=True, exist_ok=True)
-            env["UV_CACHE_DIR"] = str(uv_cache)
-        env["UV_NO_PROGRESS"] = "1"
-        env.pop("NO_PROXY", None)
-        env.pop("no_proxy", None)
+                env = os.environ.copy()
+                env["ASCEND_RT_VISIBLE_DEVICES"] = str(actual_device)
+                env["PYTHONUNBUFFERED"] = "1"
+                if not env.get("UV_CACHE_DIR"):
+                    uv_cache = task / ".uv-cache"
+                    uv_cache.mkdir(parents=True, exist_ok=True)
+                    env["UV_CACHE_DIR"] = str(uv_cache)
+                env["UV_NO_PROGRESS"] = "1"
+                env.pop("NO_PROXY", None)
+                env.pop("no_proxy", None)
 
-        try:
-            with stdout_path.open("w", encoding="utf-8") as stdout, stderr_path.open("w", encoding="utf-8") as stderr:
-                proc = subprocess.Popen(
-                    command, cwd=str(root), env=env, stdout=stdout, stderr=stderr,
-                    start_new_session=True,
-                )
                 try:
-                    rc = proc.wait(timeout=args.timeout + 60)
-                    envelope["exit_code"] = rc
-                    envelope["status"] = "completed" if rc == 0 else "failure"
-                except subprocess.TimeoutExpired:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                    try:
-                        proc.wait(timeout=15)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                        proc.wait(timeout=10)
-                    envelope["exit_code"] = 124
-                    envelope["status"] = "timeout"
+                    with stdout_path.open("w", encoding="utf-8") as stdout, stderr_path.open("w", encoding="utf-8") as stderr:
+                        proc = subprocess.Popen(
+                            command, cwd=str(root), env=env, stdout=stdout, stderr=stderr,
+                            start_new_session=True,
+                        )
+                        try:
+                            rc = proc.wait(timeout=args.timeout + 60)
+                            envelope["exit_code"] = rc
+                            envelope["status"] = "completed" if rc == 0 else "failure"
+                        except subprocess.TimeoutExpired:
+                            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                            try:
+                                proc.wait(timeout=15)
+                            except subprocess.TimeoutExpired:
+                                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                                proc.wait(timeout=10)
+                            envelope["exit_code"] = 124
+                            envelope["status"] = "timeout"
 
-        except Exception as exc:
-            envelope["status"] = "failure"
-            envelope["summary"] = f"evaluator launch failed: {exc}"
+                except Exception as exc:
+                    envelope["status"] = "failure"
+                    lock_or_launch_error = f"evaluator launch failed: {exc}"
+    except TimeoutError as exc:
+        envelope["exit_code"] = 124
+        envelope["status"] = "timeout"
+        lock_or_launch_error = str(exc)
 
     envelope["duration_s"] = round(time.time() - started, 1)
     stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace") if stdout_path.is_file() else ""
@@ -524,7 +683,7 @@ def main() -> int:
     origins, attribution_value, validity = classify_failure_origins(
         statuses, failures, stderr_text, passed
     )
-    if is_auto_device(args.device) and attribution_value == "environment":
+    if leased_device is not None and is_auto_device(args.device) and attribution_value == "environment":
         mark_card_cooldown(leased_device, seconds=120, reason="kernel_eval_env_fault")
     metrics["failure_origins"] = origins
     metrics["valid_evaluation"] = validity["valid_evaluation"]
@@ -543,7 +702,9 @@ def main() -> int:
             "candidate": "candidate",
         }.get(attribution_value, "candidate"),
     })
-    if args.mode == "smoke":
+    if lock_or_launch_error:
+        envelope["summary"] = lock_or_launch_error
+    elif args.mode == "smoke":
         envelope["summary"] = f"smoke {passed}/{total} passed" + (" (complete)" if complete else " (partial)")
     else:
         envelope["summary"] = f"full {passed}/{total} passed" + (" (complete)" if complete else " (incomplete)")

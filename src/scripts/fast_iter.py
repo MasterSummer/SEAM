@@ -793,7 +793,11 @@ def _run_on_device(
             if culprit_item is None and missing_now:
                 culprit_item = missing_now[0]
             if culprit_item is not None:
-                iso_timeout = max(30, min(int(timeout), 120))
+                try:
+                    iso_cap = max(30, int(os.environ.get("SEAM_ISO_TIMEOUT", "120")))
+                except ValueError:
+                    iso_cap = 120
+                iso_timeout = max(30, min(int(timeout), iso_cap))
                 t_iso, r_iso, out_iso, err_iso, rc_iso, iso_plog = _run_isolated_one(
                     fast, culprit_item, device, env, iso_timeout
                 )
@@ -862,6 +866,10 @@ def _run_on_device(
     missing_uuids = [str(item.get("uuid")) for item in selected if str(item.get("uuid")) not in tested_set]
     run_status = "passed" if traces and not missing_uuids and passed == len(traces) and exit_code == 0 else "failed"
     kb_hints = lookup_run_kb_hints(failures, isolated_repro, plog_root, "\n".join(stderr_chunks)) if run_status == "failed" else {}
+    try:
+        auto_san_cap = max(30, int(os.environ.get("SEAM_AUTO_SAN_TIMEOUT", "90")))
+    except ValueError:
+        auto_san_cap = 90
     auto_sanitizer = (
         maybe_run_auto_sanitizer(
             task=task,
@@ -869,7 +877,7 @@ def _run_on_device(
             device=device,
             kb_hints=kb_hints,
             isolated_repro=isolated_repro,
-            timeout=min(90, max(30, int(timeout))),
+            timeout=min(auto_san_cap, max(30, int(timeout))),
         )
         if (run_status == "failed" and auto_sanitize and not isolate and isolated_repro)
         else None

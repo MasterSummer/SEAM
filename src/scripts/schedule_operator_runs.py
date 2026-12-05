@@ -166,6 +166,26 @@ def load_tasks(path: Path) -> list[tuple[str, str]]:
     return result
 
 
+def compute_launcher_timeout(
+    budget: int,
+    full_timeout: int,
+    repair_rounds: int = 1,
+    eval_only: bool = False,
+    extra_timeout: int = 1800,
+) -> int:
+    """Compute hard outer timeout for one run_operator_agent.sh invocation.
+
+    Accounts for in-budget repair rounds that trigger additional authoritative full
+    evaluations, so the scheduler never kills a legitimate full eval mid-flight.
+    """
+    extra = max(300, int(extra_timeout))
+    full_t = max(60, int(full_timeout))
+    if eval_only:
+        return max(600, full_t + extra)
+    rounds = max(0, int(repair_rounds))
+    return max(600, int(budget) + full_t * (1 + rounds) + extra)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tasks", required=True, help="JSON list of [level, name] or {level, name}")
@@ -191,7 +211,21 @@ def main() -> int:
     parser.add_argument("--extra-budget", type=int, default=3600)
     parser.add_argument("--min-repair-budget", type=int, default=1800)
     parser.add_argument("--max-total-budget", type=int, default=21600)
-    parser.add_argument("--full-timeout", type=int, default=2400)
+    parser.add_argument("--full-timeout", type=int, default=int(os.environ.get("SEAM_FULL_TIMEOUT", "2400")))
+    parser.add_argument("--workload-timeout", type=int, default=int(os.environ.get("SEAM_WORKLOAD_TIMEOUT", "900")),
+                        help="per-workload timeout passed to npu-kernelbench eval")
+    parser.add_argument("--compile-timeout", type=int, default=int(os.environ.get("SEAM_COMPILE_TIMEOUT", "600")),
+                        help="compile timeout passed to npu-kernelbench eval")
+    parser.add_argument("--ref-audit-timeout", type=int, default=int(os.environ.get("SEAM_REF_AUDIT_TIMEOUT", "180")),
+                        help="per-case timeout for pre-flight reference_audit.py")
+    parser.add_argument("--ref-audit-limit", type=int, default=int(os.environ.get("SEAM_REF_AUDIT_LIMIT", "4")),
+                        help="number of sampled cases for pre-flight reference_audit.py")
+    parser.add_argument("--build-gate-timeout", type=int, default=int(os.environ.get("SEAM_BUILD_GATE_TIMEOUT", "600")),
+                        help="final build gate bootstrap timeout")
+    parser.add_argument("--repair-rounds", type=int, default=int(os.environ.get("SEAM_REPAIR_ROUNDS", "1")),
+                        help="in-budget diagnose->repair->full rounds inside each launcher invocation")
+    parser.add_argument("--launcher-extra-timeout", type=int, default=int(os.environ.get("SEAM_LAUNCHER_EXTRA_TIMEOUT", "1800")),
+                        help="extra outer buffer seconds beyond budget + full_timeout*(1+repair_rounds)")
     parser.add_argument("--max-resumes", type=int, default=2)
     parser.add_argument("--skip-ref-audit", action="store_true",
                         help="skip the pre-flight reference audit (use for custom-input tasks)")
@@ -291,6 +325,13 @@ def main() -> int:
                 "--device", device_arg,
                 "--task-budget", str(max(60, budget)),
                 "--full-timeout", str(args.full_timeout),
+                "--workload-timeout", str(args.workload_timeout),
+                "--compile-timeout", str(args.compile_timeout),
+                "--ref-audit-timeout", str(args.ref_audit_timeout),
+                "--ref-audit-limit", str(args.ref_audit_limit),
+                "--build-gate-timeout", str(args.build_gate_timeout),
+                "--repair-rounds", str(args.repair_rounds),
+                "--min-repair-budget", str(args.min_repair_budget),
                 "--provider", args.provider,
                 "--model", args.model,
                 "--base-url", args.base_url,
@@ -311,6 +352,7 @@ def main() -> int:
 
             env = os.environ.copy()
             env.setdefault("NPU_KB_INPUT_CPU", "1")
+            env.setdefault("SEAM_NPU_WAIT_TIMEOUT", str(max(1800, args.full_timeout)))
             if pooled_mode:
                 env["SEAM_NPU_POOL"] = pool_cards_csv
                 env["SEAM_NPU_POOL_DIR"] = str(pool_dir)
@@ -320,6 +362,13 @@ def main() -> int:
                  f"resume={int(task_state.resume)}", f"eval_only={int(task_state.eval_only)}",
                  f"budget={budget}", time.strftime("%F %T"))
             started = time.time()
+            launcher_timeout = compute_launcher_timeout(
+                budget=budget,
+                full_timeout=args.full_timeout,
+                repair_rounds=args.repair_rounds,
+                eval_only=task_state.eval_only,
+                extra_timeout=args.launcher_extra_timeout,
+            )
             try:
                 log_file = task_state.out_dir / f"launcher-a{task_state.attempts}.log"
                 with log_file.open("w", encoding="utf-8") as log:
@@ -328,7 +377,7 @@ def main() -> int:
                         env=env,
                         stdout=log,
                         stderr=subprocess.STDOUT,
-                        timeout=max(600, budget + args.full_timeout + 1800),
+                        timeout=launcher_timeout,
                     )
                 code = proc.returncode
             except subprocess.TimeoutExpired:

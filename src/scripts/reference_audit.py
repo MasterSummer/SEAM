@@ -320,15 +320,48 @@ def run_audit(
                     "error": f"reference audit timed out after {per_case_timeout}s",
                 })
 
+    return classify_audit_cases(cases)
+
+
+def classify_audit_cases(cases: list[dict]) -> dict:
+    """Classify audited reference cases, distinguishing timeouts from deterministic failures.
+
+    Only returns overall_status == 'all_failed' when EVERY audited case deterministically
+    failed (NaN/Inf/exception) with zero timeouts and zero successes. Slow L4 references
+    that time out become 'timeout_inconclusive' (or 'partial_timeout') so pre-flight
+    never falsely early-stops valid tasks.
+    """
+    if not cases:
+        return {
+            "overall_status": "skipped",
+            "audited": 0,
+            "ok_count": 0,
+            "timeout_count": 0,
+            "hard_fail_count": 0,
+            "flagged_count": 0,
+            "flagged_uuids": [],
+            "timeout_uuids": [],
+            "hard_failed_uuids": [],
+            "flagged": [],
+            "cases": [],
+        }
+
     ok_count = sum(1 for c in cases if c.get("status") == "ok")
+    timeout_cases = [c for c in cases if c.get("status") == "reference_timeout"]
+    hard_fail_cases = [c for c in cases if c.get("status") not in ("ok", "reference_timeout")]
+    timeout_count = len(timeout_cases)
+    hard_fail_count = len(hard_fail_cases)
     flagged = [
         {"uuid": c["uuid"], "reason": c.get("reason", ""), "status": c["status"], "error": c.get("error", "")}
         for c in cases
         if c.get("status") != "ok"
     ]
+
     if ok_count == len(cases):
         overall = "ok"
-    elif ok_count == 0:
+    elif hard_fail_count == 0:
+        overall = "timeout_inconclusive" if ok_count == 0 else "partial_timeout"
+    elif ok_count == 0 and timeout_count == 0:
         overall = "all_failed"
     else:
         overall = "partial_invalid"
@@ -337,8 +370,12 @@ def run_audit(
         "overall_status": overall,
         "audited": len(cases),
         "ok_count": ok_count,
+        "timeout_count": timeout_count,
+        "hard_fail_count": hard_fail_count,
         "flagged_count": len(flagged),
         "flagged_uuids": [item["uuid"] for item in flagged],
+        "timeout_uuids": [c["uuid"] for c in timeout_cases],
+        "hard_failed_uuids": [c["uuid"] for c in hard_fail_cases],
         "flagged": flagged,
         "cases": cases,
     }
@@ -349,7 +386,11 @@ def render_markdown(report: dict) -> str:
         "# Reference Pre-flight Audit",
         "",
         f"- overall_status: `{report.get('overall_status')}`",
-        f"- audited: {report.get('audited', 0)} (ok={report.get('ok_count', 0)}, flagged={report.get('flagged_count', 0)})",
+        (
+            f"- audited: {report.get('audited', 0)} "
+            f"(ok={report.get('ok_count', 0)}, timeout={report.get('timeout_count', 0)}, "
+            f"hard_fail={report.get('hard_fail_count', 0)}, flagged={report.get('flagged_count', 0)})"
+        ),
     ]
     if report.get("reason"):
         lines.append(f"- note: {report['reason']}")
@@ -388,8 +429,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", required=True)
     parser.add_argument("--device", default="0", help="NPU device id or 'auto' for dynamic pool")
-    parser.add_argument("--limit", type=int, default=6)
-    parser.add_argument("--per-case-timeout", type=int, default=60)
+    parser.add_argument("--limit", type=int, default=int(os.environ.get("SEAM_REF_AUDIT_LIMIT", "4")))
+    parser.add_argument("--per-case-timeout", type=int, default=int(os.environ.get("SEAM_REF_AUDIT_TIMEOUT", "180")))
     parser.add_argument("--workloads", default="")
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--kernelbench-root", default="/home/yiding/npu-kernelbench")
@@ -421,6 +462,8 @@ def main() -> int:
         "overall_status": report["overall_status"],
         "audited": report["audited"],
         "ok_count": report["ok_count"],
+        "timeout_count": report.get("timeout_count", 0),
+        "hard_fail_count": report.get("hard_fail_count", 0),
         "flagged_uuids": report["flagged_uuids"],
         "json": str(out_json),
         "md": str(out_md),
