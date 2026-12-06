@@ -14,7 +14,19 @@
 
 ## Byte-Granular Tail Load/Store with DataCopyPad (Hardware-Dependent)
 
-- On Ascend 910B / Atlas A2 and newer chips that support `DataCopyPad`, use `DataCopyPad` with `DataCopyExtParams` + `DataCopyPadExtParams` for exact byte-length transfers between GM and UB. *(Older SoCs without `DataCopyPad` support must use aligned-window fallback.)*
+- **CRITICAL CANN 8.3.RC1 Overload Split (4-arg Load vs 3-arg Store — #1 compile error trap!)**:
+  - **Load (GM -> UB): 4 arguments** — takes BOTH `DataCopyExtParams` AND `DataCopyPadExtParams<T>`:
+    ```cpp
+    AscendC::DataCopyExtParams loadParams{1, static_cast<uint32_t>(validElems * sizeof(T)), 0, 0, 0};
+    AscendC::DataCopyPadExtParams<T> padParams{true, 0, rightPadElems, static_cast<T>(0)};
+    AscendC::DataCopyPad(dstUb, srcGm, loadParams, padParams);  // 4 args ONLY for GM -> UB!
+    ```
+  - **Store (UB -> GM): 3 arguments** — takes ONLY `DataCopyExtParams` (**NEVER pass `DataCopyPadExtParams` to a GM-dst store!** Passing 4 args fails compilation with `no matching function for call to 'DataCopyPad'`):
+    ```cpp
+    AscendC::DataCopyExtParams storeParams{1, static_cast<uint32_t>(validElems * sizeof(T)), 0, 0, 0};
+    AscendC::DataCopyPad(dstGm, srcUb, storeParams);  // 3 args ONLY for UB -> GM!
+    ```
+- On Ascend 910B / Atlas A2 and newer chips that support `DataCopyPad`, use `DataCopyPad` for exact byte-length transfers between GM and UB. *(Older SoCs without `DataCopyPad` support must use aligned-window fallback.)*
 - **Verify exact field units** (bytes vs elements vs 32B blocks) directly from local 8.3.RC1 headers via `query_kb.py symbol DataCopyExtParams` and `query_kb.py symbol DataCopyPadExtParams`.
 - **Safe `paddingValue` on Load (GM -> UB)**:
   - Always enable padding with a neutral value so uninitialized UB garbage never enters compute:
@@ -22,7 +34,7 @@
     - Max reduction / TopK: `-inf` (or lowest finite value for integer types)
     - Min reduction: `+inf` (or max finite value for integer types)
 - **Store (UB -> GM)**:
-  - Use `DataCopyPad` with exact valid byte length (`validElems * sizeof(T)`) so adjacent rows/cores are never overwritten.
+  - Use the **3-argument** `DataCopyPad(dstGm, srcUb, storeParams)` with exact valid byte length (`validElems * sizeof(T)`) so adjacent rows/cores are never overwritten.
 
 ## Masking Padding Lanes Before Vector Reductions
 

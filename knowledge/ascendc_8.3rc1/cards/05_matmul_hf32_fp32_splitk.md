@@ -7,12 +7,29 @@
 > `query_kb.py symbol SetHF32Mode`
 > `query_kb.py symbol MatmulConfig`
 
+## CANN 8.3.RC1 Exact Headers & Correctness-First Guidance (Avoid Compile / Deadlock Traps)
+
+- **Correctness-First Rule (CRITICAL when performance is NOT required)**:
+  - Complex Cube+Vector (`mix_aic` + `CrossCoreSetFlag` + double buffering) is the #1 source of L4 `507015` illegal-read and `507014`/`507034` sync-deadlock failures.
+  - Whenever an L4 operator can be implemented cleanly and without timing out using a simpler single-stage Vector/fp32 or straightforward per-(batch, head) sequential Matmul loop (no hand-rolled async double-buffer across AIC/AIV), **prefer the simpler, provably-correct design first**!
+- **Exact CANN 8.3.RC1 Kernel Include (NEVER include `lib/matmul/matmul_intf.h`!)**:
+  - **CORRECT**: `#include "lib/matmul_intf.h"`
+  - **WRONG**: `#include "lib/matmul/matmul_intf.h"` — fails compilation with `fatal error: ../impl/kfc/kfc_register_obj.h: No such file or directory`.
+- **Exact CANN 8.3.RC1 Host Tiling Includes (`MultiCoreMatmulTiling` / `MatmulApiTiling`)**:
+  - Always include BOTH:
+    ```cpp
+    #include "tiling/platform/platform_ascendc.h"
+    #include "tiling/tiling_api.h"
+    ```
+  - Verify exact namespace (`matmul_tiling::MultiCoreMatmulTiling` vs `matmul_tiling::MatmulApiTiling`) via `query_kb.py symbol MultiCoreMatmulTiling` before writing host tiling. Do NOT guess old CANN 7.x header paths (`bmm_tiling.h`, `lib/matmul/...`).
+
 ## High-Level Matmul Call Lifecycle
 
-- Typical Ascend C Cube high-level API flow (`lib/matmul_intf.h` — verify exact template params and overloads with `query_kb.py symbol Matmul` before coding):
+- Typical Ascend C Cube high-level API flow (`#include "lib/matmul_intf.h"` — verify exact template params and overloads with `query_kb.py symbol Matmul` before coding):
   1. Host: configure Matmul tiling (`TCubeTiling`), tensor types/formats/transpose flags, logical `(M, N, K)`, and bias flag, then serialize into `TilingData`.
-  2. Host workspace: always include `sysWorkspaceSize` (>= 16 MB) plus Matmul API workspace.
-  3. Kernel: register the Matmul object with `TPipe` and `GetSysWorkSpacePtr()`, bind A/B/C tensors, set per-block tail `(curM, curN, curK)`, iterate, and call `End()`.
+  2. Host workspace: always include `sysWorkspaceSize` (>= 16 MB) plus Matmul API workspace (`context->GetWorkspaceSizes(1)[0] = sysWorkspaceSize + userWorkspaceSize`).
+  3. Kernel: call `REGIST_MATMUL_OBJ(&pipe, GetSysWorkSpacePtr(), mm, &tiling.cubeTiling)` (check exact macro via `query_kb.py symbol REGIST_MATMUL_OBJ`), bind A/B/C tensors, set per-block tail `(curM, curN, curK)` via `SetTail`, iterate, and call `End()`.
+  4. Verify on a **1-core tiny case FIRST** before enabling multi-core / large-shape tiling branches.
 
 ## HF32 vs True FP32 Precision on Ascend 910B (Critical for L3/L4)
 

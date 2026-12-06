@@ -31,14 +31,50 @@ class TaskState:
     name: str
     out_dir: Path
     attempts: int = 0
+    repair_resumes: int = 0
+    infra_retries: int = 0
+    input_gen_retries: int = 0
+    disable_input_cpu: bool = False
     total_budget_used: int = 0
     bad_cards: set[int] = field(default_factory=set)
     resume: bool = False
     eval_only: bool = False
     eval_only_retries: int = 0
     next_budget_s: int = 10800
+    priority: int = 50
+    last_pass_rate: float = 0.0
     status: str = "queued"
     last_triage: str = ""
+
+
+def compute_task_priority(state: TaskState, triage: dict | None = None) -> int:
+    """Compute PriorityQueue rank (lower = higher priority).
+
+    Harvests near-miss tasks (e.g. 49/50, 39/48) and quick build fixes BEFORE
+    unseen tasks or repeated 0/50 hard tasks.
+    """
+    triage = triage or {}
+    ev = triage.get("evidence") or {}
+    decision = str(triage.get("decision") or state.last_triage or "")
+    diag_stage = str(ev.get("diagnosis_fault_stage") or "")
+    pass_rate = float(ev.get("pass_rate") or state.last_pass_rate or 0.0)
+    full_total = int(ev.get("full_total") or 0)
+    full_passed = int(ev.get("full_passed") or 0)
+    remaining_fail = (full_total - full_passed) if full_total > 0 else -1
+
+    if pass_rate >= 0.8 or (0 < remaining_fail <= 3):
+        return 5
+    if pass_rate >= 0.4:
+        return 15
+    if state.eval_only or diag_stage == "build":
+        return 25
+    if decision in {"retry_api", "retry_clean_card"} or state.disable_input_cpu:
+        return 35
+    if pass_rate > 0.0:
+        return 40
+    if state.attempts == 0:
+        return 50
+    return 65 + min(15, state.repair_resumes * 5)
 
 
 def read_json(path: Path) -> dict:
@@ -60,6 +96,7 @@ def decide_followup(
     default_extra_budget: int,
     min_repair_budget: int = 1800,
     full_timeout: int = 2400,
+    max_infra_retries: int = 3,
 ) -> tuple[str, TaskState | None]:
     """Pure state transition from triage.json -> ('done'|'requeue'|'stop', updated_state)."""
     decision = str(triage.get("decision") or "stop")
@@ -67,10 +104,53 @@ def decide_followup(
     diag_stage = str(ev.get("diagnosis_fault_stage") or "")
     card_healthy = (ev.get("card_probe") or {}).get("healthy")
     state.last_triage = decision
+    if ev.get("pass_rate") is not None:
+        try:
+            state.last_pass_rate = max(state.last_pass_rate, float(ev.get("pass_rate") or 0.0))
+        except (TypeError, ValueError):
+            pass
 
     if decision == "done":
         state.status = "passed"
         return "done", None
+
+    # Allow ONE infra retry with NPU_KB_INPUT_CPU=0 when stage=input_gen stops on default CPU input gen
+    if (
+        decision == "stop"
+        and diag_stage == "input_gen"
+        and state.input_gen_retries < 1
+        and not state.disable_input_cpu
+        and state.infra_retries < max_infra_retries
+    ):
+        has_solution = bool(ev.get("solution") or ev.get("has_best"))
+        build_ok = ev.get("build_gate") in (None, 0)
+        remaining_cap = max_total_budget - state.total_budget_used
+        reserve = max(0, int(full_timeout))
+        usable_budget = remaining_cap - reserve
+        min_budget = max(600, int(min_repair_budget))
+        state.disable_input_cpu = True
+        state.input_gen_retries += 1
+        state.infra_retries += 1
+        if card >= 0:
+            state.bad_cards.add(card)
+        if has_solution and build_ok and ev.get("full_exit") not in (2, 4):
+            if remaining_cap < reserve and remaining_cap < 600:
+                state.status = "stopped_budget_cap"
+                return "stop", None
+            state.eval_only = True
+            state.resume = True
+            state.next_budget_s = 0
+        else:
+            if usable_budget < min_budget:
+                state.status = "stopped_budget_cap"
+                return "stop", None
+            state.eval_only = False
+            state.resume = True
+            req = int(triage.get("extra_budget_s") or default_extra_budget)
+            state.next_budget_s = min(usable_budget, max(min_budget, req))
+        state.priority = compute_task_priority(state, triage)
+        state.status = "requeued_input_gen_npu"
+        return "requeue", state
 
     if decision == "stop":
         state.status = "stopped"
@@ -87,9 +167,16 @@ def decide_followup(
     ):
         decision = "resume"
 
-    if state.attempts > max_resumes:
-        state.status = "stopped_max_resumes"
-        return "stop", None
+    is_infra_retry = decision in {"retry_api", "retry_clean_card"}
+    if is_infra_retry:
+        if state.infra_retries >= max_infra_retries:
+            state.status = "stopped_max_infra_retries"
+            return "stop", None
+    else:
+        effective_repairs = max(state.repair_resumes, max(0, state.attempts - 1 - state.infra_retries))
+        if effective_repairs >= max_resumes:
+            state.status = "stopped_max_resumes"
+            return "stop", None
 
     remaining_cap = max_total_budget - state.total_budget_used
     reserve = max(0, int(full_timeout))
@@ -124,6 +211,8 @@ def decide_followup(
             state.resume = True
             req = int(triage.get("extra_budget_s") or default_extra_budget)
             state.next_budget_s = min(usable_budget, max(min_budget, req))
+        state.infra_retries += 1
+        state.priority = compute_task_priority(state, triage)
         state.status = "requeued_clean_card"
         return "requeue", state
 
@@ -135,6 +224,11 @@ def decide_followup(
         state.eval_only = False
         state.resume = True
         state.next_budget_s = min(usable_budget, max(min_budget, req))
+        if decision == "retry_api":
+            state.infra_retries += 1
+        else:
+            state.repair_resumes += 1
+        state.priority = compute_task_priority(state, triage)
         state.status = f"requeued_{decision}"
         return "requeue", state
 
@@ -226,7 +320,12 @@ def main() -> int:
                         help="in-budget diagnose->repair->full rounds inside each launcher invocation")
     parser.add_argument("--launcher-extra-timeout", type=int, default=int(os.environ.get("SEAM_LAUNCHER_EXTRA_TIMEOUT", "1800")),
                         help="extra outer buffer seconds beyond budget + full_timeout*(1+repair_rounds)")
-    parser.add_argument("--max-resumes", type=int, default=2)
+    parser.add_argument("--max-resumes", type=int, default=2,
+                        help="max candidate repair resumes per task (excludes infra retries)")
+    parser.add_argument("--max-infra-retries", type=int, default=int(os.environ.get("SEAM_MAX_INFRA_RETRIES", "3")),
+                        help="max infrastructure retries (retry_api / retry_clean_card / input_gen) per task")
+    parser.add_argument("--stagger-seconds", type=int, default=int(os.environ.get("SEAM_WORKER_STAGGER_S", "15")),
+                        help="startup stagger between concurrent workers to avoid API thundering herd")
     parser.add_argument("--skip-ref-audit", action="store_true",
                         help="skip the pre-flight reference audit (use for custom-input tasks)")
     parser.add_argument("--python", default=os.environ.get("FAST_PYTHON", sys.executable))
@@ -253,7 +352,15 @@ def main() -> int:
     pool_cards_csv = ",".join(str(c) for c in pool_cards)
 
     lock = threading.Lock()
-    pending: queue.Queue[TaskState] = queue.Queue()
+    seq_counter = {"n": 0}
+    pending: queue.PriorityQueue[tuple[int, int, TaskState]] = queue.PriorityQueue()
+
+    def enqueue(st: TaskState) -> None:
+        with lock:
+            seq_counter["n"] += 1
+            seq = seq_counter["n"]
+        pending.put((int(st.priority), seq, st))
+
     all_states: list[TaskState] = []
     for level, name in task_list:
         st = TaskState(
@@ -263,7 +370,7 @@ def main() -> int:
             next_budget_s=args.initial_budget,
         )
         all_states.append(st)
-        pending.put(st)
+        enqueue(st)
 
     inflight = {"count": len(all_states)}
     done_event = threading.Event()
@@ -275,10 +382,12 @@ def main() -> int:
             with status_tsv.open("a", encoding="utf-8") as stream:
                 stream.write("\t".join(map(str, cols)) + "\n")
 
-    def worker(slot: int) -> None:
+    def worker(slot: int, worker_idx: int) -> None:
+        if args.stagger_seconds > 0 and worker_idx > 0:
+            done_event.wait(timeout=worker_idx * args.stagger_seconds)
         while not done_event.is_set():
             try:
-                task_state = pending.get(timeout=1.0)
+                _prio, _seq, task_state = pending.get(timeout=1.0)
             except queue.Empty:
                 continue
 
@@ -286,7 +395,7 @@ def main() -> int:
                 card = slot
                 # If this card was previously marked bad for this task and other cards exist, defer.
                 if card in task_state.bad_cards and len(task_state.bad_cards) < len(cards):
-                    pending.put(task_state)
+                    enqueue(task_state)
                     time.sleep(2.0)
                     continue
 
@@ -294,7 +403,7 @@ def main() -> int:
                     emit("PROBE_FAIL", card, task_state.level, task_state.name, time.strftime("%F %T"))
                     task_state.bad_cards.add(card)
                     if len(task_state.bad_cards) < len(cards):
-                        pending.put(task_state)
+                        enqueue(task_state)
                     else:
                         task_state.status = "stopped_no_healthy_card"
                         with lock:
@@ -351,7 +460,10 @@ def main() -> int:
                 cmd.append("--resume")
 
             env = os.environ.copy()
-            env.setdefault("NPU_KB_INPUT_CPU", "1")
+            if task_state.disable_input_cpu:
+                env["NPU_KB_INPUT_CPU"] = "0"
+            else:
+                env.setdefault("NPU_KB_INPUT_CPU", "1")
             env.setdefault("SEAM_NPU_WAIT_TIMEOUT", str(max(1800, args.full_timeout)))
             if pooled_mode:
                 env["SEAM_NPU_POOL"] = pool_cards_csv
@@ -359,7 +471,8 @@ def main() -> int:
                 if args.fast_reserve >= 0:
                     env["SEAM_NPU_FAST_RESERVE"] = str(args.fast_reserve)
             emit("START", slot_label, task_state.level, task_state.name, f"attempt={task_state.attempts}",
-                 f"resume={int(task_state.resume)}", f"eval_only={int(task_state.eval_only)}",
+                 f"prio={task_state.priority}", f"resume={int(task_state.resume)}",
+                 f"eval_only={int(task_state.eval_only)}", f"input_cpu={env.get('NPU_KB_INPUT_CPU', '1')}",
                  f"budget={budget}", time.strftime("%F %T"))
             started = time.time()
             launcher_timeout = compute_launcher_timeout(
@@ -395,13 +508,14 @@ def main() -> int:
                 default_extra_budget=args.extra_budget,
                 min_repair_budget=args.min_repair_budget,
                 full_timeout=args.full_timeout,
+                max_infra_retries=args.max_infra_retries,
             )
             emit("END", slot_label, task_state.level, task_state.name, f"attempt={task_state.attempts}",
                  f"exit={code}", f"dur={dur}s", f"triage={task_state.last_triage}",
-                 f"action={action}", time.strftime("%F %T"))
+                 f"action={action}", f"next_prio={task_state.priority}", time.strftime("%F %T"))
 
             if action == "requeue" and next_state is not None:
-                pending.put(next_state)
+                enqueue(next_state)
             else:
                 with lock:
                     inflight["count"] -= 1
@@ -409,7 +523,7 @@ def main() -> int:
                         done_event.set()
 
     worker_slots = list(range(num_workers)) if pooled_mode else list(cards)
-    threads = [threading.Thread(target=worker, args=(s,), daemon=True) for s in worker_slots]
+    threads = [threading.Thread(target=worker, args=(s, idx), daemon=True) for idx, s in enumerate(worker_slots)]
     for t in threads:
         t.start()
     for t in threads:
@@ -421,6 +535,10 @@ def main() -> int:
             "name": s.name,
             "status": s.status,
             "attempts": s.attempts,
+            "repair_resumes": s.repair_resumes,
+            "infra_retries": s.infra_retries,
+            "input_gen_retries": s.input_gen_retries,
+            "last_pass_rate": s.last_pass_rate,
             "total_budget_used": s.total_budget_used,
             "last_triage": s.last_triage,
             "out_dir": str(s.out_dir),

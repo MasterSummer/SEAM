@@ -445,7 +445,7 @@ def test_run_operator_agent_resume_preserves_workspace_and_writes_run_json_befor
 
 
 def test_run_operator_agent_early_stop_on_reference_audit_all_failed(tmp_path: Path):
-    """If task_card/reference_audit.json already marks overall_status=all_failed, runner stops early."""
+    """With --strict-ref-audit, if reference_audit.json marks overall_status=all_failed, runner stops early."""
     task_dir = tmp_path / "BrokenRefOp"
     _make_sample_task(task_dir)
     kb_dir = tmp_path / "kb"
@@ -475,6 +475,7 @@ def test_run_operator_agent_early_stop_on_reference_audit_all_failed(tmp_path: P
             "--operator-output-dir", str(out_dir),
             "--run-id", "test-ref-stop",
             "--resume",
+            "--strict-ref-audit",
         ],
         env=env, capture_output=True, text=True, check=False,
     )
@@ -1806,18 +1807,27 @@ def test_reference_audit_timeout_is_not_all_failed():
     assert part_to["ok_count"] == 1
     assert part_to["timeout_count"] == 1
 
-    # 3. Mix of deterministic failure + timeout -> partial_invalid (do NOT early-stop)
+    # 3. Mix of deterministic crash + timeout -> partial_invalid (do NOT early-stop)
     mixed = ra.classify_audit_cases([
-        {"uuid": "u1", "status": "reference_nan", "error": "NaN"},
+        {"uuid": "u1", "status": "reference_error", "error": "RuntimeError"},
         {"uuid": "u2", "status": "reference_timeout", "error": "timed out"},
     ])
     assert mixed["overall_status"] == "partial_invalid"
     assert mixed["hard_fail_count"] == 1
     assert mixed["timeout_count"] == 1
 
-    # 4. Every case deterministically failed (zero timeouts, zero ok) -> all_failed
+    # 4. NaN/Inf outputs (e.g. -inf in masked attention/indexer) -> nan_inf_detected, NEVER all_failed
+    nan_inf = ra.classify_audit_cases([
+        {"uuid": "u1", "status": "reference_nan_inf", "error": ""},
+        {"uuid": "u2", "status": "reference_nan_inf", "error": ""},
+    ])
+    assert nan_inf["overall_status"] == "nan_inf_detected"
+    assert nan_inf["nan_inf_count"] == 2
+    assert nan_inf["hard_fail_count"] == 0
+
+    # 5. Every case deterministically crashed (zero timeouts, zero nan_inf, zero ok) -> all_failed
     real_fail = ra.classify_audit_cases([
-        {"uuid": "u1", "status": "reference_nan", "error": "NaN"},
+        {"uuid": "u1", "status": "input_gen_error", "error": "ValueError"},
         {"uuid": "u2", "status": "reference_error", "error": "RuntimeError"},
     ])
     assert real_fail["overall_status"] == "all_failed"
@@ -1898,6 +1908,217 @@ def test_scheduler_launcher_timeout_accounts_for_repair_rounds():
     assert sched.compute_launcher_timeout(budget=5400, full_timeout=3600, repair_rounds=0, eval_only=False, extra_timeout=1800) == 10800
     # eval_only => only full_timeout + extra
     assert sched.compute_launcher_timeout(budget=5400, full_timeout=3600, repair_rounds=2, eval_only=True, extra_timeout=1800) == 5400
+
+
+def test_fast_iter_build_pattern_fixes_for_datacopypad_and_matmul():
+    fi = _load_script("fast_iter")
+
+    # 1. DataCopyPad 4-arg store error -> explicit 4-arg load / 3-arg store hint
+    h1 = fi.lookup_build_kb_hints(
+        "op_kernel/sdpa.cpp:131:9: error: no matching function for call to 'DataCopyPad'\n"
+    )
+    assert any("3 args ONLY" in fix and "DataCopyPad" in fix for fix in h1.get("pattern_fixes", []))
+
+    # 2. lib/matmul/matmul_intf.h -> kfc_register_obj.h missing
+    h2 = fi.lookup_build_kb_hints(
+        "lib/matmul/matmul_intf.h:18:10: fatal error: ../impl/kfc/kfc_register_obj.h: No such file or directory\n"
+    )
+    assert any("lib/matmul_intf.h" in fix for fix in h2.get("pattern_fixes", []))
+
+    # 3. MultiCoreMatmulTiling missing header
+    h3 = fi.lookup_build_kb_hints(
+        "op_host/sfa.cpp:206: error: 'MultiCoreMatmulTiling' is not a member of 'matmul_tiling'\n"
+    )
+    assert any("tiling/tiling_api.h" in fix for fix in h3.get("pattern_fixes", []))
+
+
+def test_run_operator_agent_two_phase_repair_reserve_and_full_context_transport_retry(tmp_path: Path):
+    """Verify:
+    1. Advisory reference_audit (default) does NOT hard-stop on all_failed.
+    2. Even if Phase 1 hits exit 124 (timeout), reserved REPAIR_RESERVE triggers the in-run repair round!
+    3. Transport retry prompt preserves full original task context (Target SoC, fast_iter.py, etc.).
+    """
+    task_dir = tmp_path / "SlaOp"
+    _make_sample_task(task_dir)
+    kb_dir = tmp_path / "kb"
+    kb_dir.mkdir()
+    out_dir = tmp_path / "out_two_phase"
+    ws = out_dir / "workspace"
+    _make_sample_task(ws)
+    _load_script("make_task_card").make_card(ws, ws / "task_card")
+    (ws / "task_card" / "reference_audit.json").write_text(
+        json.dumps({"overall_status": "all_failed", "audited": 2, "ok_count": 0, "flagged_uuids": ["u-tiny"]}),
+        encoding="utf-8",
+    )
+
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    counter = tmp_path / "dsh_n.txt"
+    (fake_bin / "timeout").write_text(
+        "#!/usr/bin/env bash\n"
+        "while [[ \"$1\" == -* ]]; do shift; done\n"
+        "shift\n"
+        "exec \"$@\"\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "timeout").chmod(0o755)
+    # Call 1: transient TRANSPORT error -> triggers transport retry with full context
+    # Call 2: exits 124 (simulating Phase 1 hitting timeout after writing solution.json)
+    # Call 3 (repair round!): runs because REPAIR_RESERVE was protected from Phase 1!
+    (fake_bin / "dsh").write_text(
+        "#!/usr/bin/env bash\n"
+        f"N=0; [[ -f \"{counter}\" ]] && N=$(cat \"{counter}\")\n"
+        "N=$((N + 1))\n"
+        f"echo \"$N\" > \"{counter}\"\n"
+        "if [[ \"$N\" -eq 1 ]]; then\n"
+        "  echo 'dsh: TRANSPORT: Connection error.' >&2\n"
+        "  exit 1\n"
+        "elif [[ \"$N\" -eq 2 ]]; then\n"
+        "  echo '{\"sources\": []}' > solution.json\n"
+        "  exit 124\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "dsh").chmod(0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["CHUANGZHI_KEY"] = "dummy-key"
+    env["SEAM_TMPDIR"] = str(tmp_path / "tmp")
+    env["UV_CACHE_DIR"] = str(tmp_path / "uv")
+    env["PIP_CACHE_DIR"] = str(tmp_path / "pip")
+    env["MODELSCOPE_CACHE"] = str(tmp_path / "ms")
+    env["SEAM_ASCENDC_KB"] = str(tmp_path / "kb_2p.sqlite")
+    env["SEAM_TRANSPORT_BACKOFF_S"] = "0"
+
+    proc = subprocess.run(
+        [
+            "bash", str(SCRIPTS_DIR / "run_operator_agent.sh"),
+            str(task_dir), str(kb_dir),
+            "--target-soc", "Ascend910B3", "--device", "0",
+            "--operator-output-dir", str(out_dir),
+            "--run-id", "test-two-phase",
+            "--resume",
+            "--task-budget", "3600",
+            "--repair-rounds", "1",
+            "--min-repair-budget", "900",
+            "--no-diagnose-agent", "--no-triage-agent", "--no-sanitize",
+        ],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    # 3 dsh calls: 1 (transport fail) + 1 (Phase 1 timeout 124) + 1 (post-full repair round!)
+    assert int(counter.read_text(encoding="utf-8").strip()) == 3
+    run_meta = json.loads((out_dir / "run.json").read_text(encoding="utf-8"))
+    assert run_meta["repair_rounds_used"] == 1
+    assert run_meta["full_exit"] != 5  # advisory ref audit did NOT early-stop
+
+    # Transport retry prompt preserved full original task context
+    tretry_txt = (out_dir / "transport-retry-1.prompt.txt").read_text(encoding="utf-8")
+    assert "Target SoC: Ascend910B3" in tretry_txt
+    assert "fast_iter.py" in tretry_txt
+    assert "ORIGINAL TASK CONTEXT" in tretry_txt
+
+
+def test_scheduler_priority_separate_infra_retries_and_input_gen_toggle(tmp_path: Path):
+    sched = _load_script("schedule_operator_runs")
+    ta = _load_script("triage_agent")
+
+    # 1. API retry does NOT burn max_resumes=1
+    st = sched.TaskState(level="level4", name="ChunkKdaBwd", out_dir=tmp_path / "kda", attempts=1, total_budget_used=1200)
+    act1, nxt1 = sched.decide_followup(
+        st, {"decision": "retry_api", "extra_budget_s": 3600, "evidence": {"diagnosis_fault_stage": "process"}},
+        card=0, max_resumes=1, max_total_budget=21600, default_extra_budget=3600, max_infra_retries=3,
+    )
+    assert act1 == "requeue" and nxt1 is not None
+    assert nxt1.infra_retries == 1 and nxt1.repair_resumes == 0
+
+    # Subsequent candidate resume on 49/50 STILL allowed under max_resumes=1 and gets top priority!
+    nxt1.attempts += 1
+    nxt1.total_budget_used += 3600
+    act2, nxt2 = sched.decide_followup(
+        nxt1,
+        {"decision": "resume", "extra_budget_s": 3600,
+         "evidence": {"diagnosis_fault_stage": "candidate_numerical", "pass_rate": 0.98, "full_passed": 49, "full_total": 50}},
+        card=1, max_resumes=1, max_total_budget=21600, default_extra_budget=3600, max_infra_retries=3,
+    )
+    assert act2 == "requeue" and nxt2 is not None
+    assert nxt2.repair_resumes == 1
+    assert nxt2.priority == 5
+
+    # Priority ordering: 49/50 (5) < FFN 21/53 (15) < build fail (25) < fresh (50) < 0/50 multi-attempt (65+)
+    p_near = sched.compute_task_priority(nxt2, {"decision": "resume", "evidence": {"pass_rate": 0.98, "full_passed": 49, "full_total": 50}})
+    p_mid = sched.compute_task_priority(sched.TaskState("l4", "FFN", tmp_path), {"decision": "resume", "evidence": {"pass_rate": 0.4}})
+    p_build = sched.compute_task_priority(sched.TaskState("l4", "SDPA", tmp_path), {"decision": "resume", "evidence": {"diagnosis_fault_stage": "build"}})
+    p_fresh = sched.compute_task_priority(sched.TaskState("l4", "New", tmp_path))
+    p_zero = sched.compute_task_priority(sched.TaskState("l4", "Hard", tmp_path, attempts=2, repair_resumes=1), {"decision": "resume", "evidence": {"pass_rate": 0.0}})
+    assert p_near < p_mid < p_build < p_fresh < p_zero
+
+    # 2. stage=input_gen gets ONE retry with disable_input_cpu=True (NPU_KB_INPUT_CPU=0), then stops
+    st_ig = sched.TaskState(level="level4", name="Flux", out_dir=tmp_path / "flux", attempts=1, total_budget_used=3000)
+    ig_triage = {"decision": "stop", "evidence": {"diagnosis_fault_stage": "input_gen", "solution": True, "build_gate": 0, "full_exit": 1}}
+    a_ig1, n_ig1 = sched.decide_followup(
+        st_ig, ig_triage, card=0, max_resumes=1, max_total_budget=21600, default_extra_budget=3600,
+    )
+    assert a_ig1 == "requeue" and n_ig1 is not None
+    assert n_ig1.disable_input_cpu is True and n_ig1.input_gen_retries == 1 and n_ig1.eval_only is True
+    n_ig1.attempts += 1
+    a_ig2, n_ig2 = sched.decide_followup(
+        n_ig1, ig_triage, card=1, max_resumes=1, max_total_budget=21600, default_extra_budget=3600,
+    )
+    assert a_ig2 == "stop" and n_ig2 is None
+
+    # 3. BlockSparseAttnFwd regression: no-solution 124 timeout with incidental ENV_MARKERS in log -> resume (NOT retry_clean_card)
+    ev_bs = {
+        "operator_passed": False,
+        "agent_exit": 124,
+        "solution": False,
+        "notes_bytes": 500,
+        "diagnosis_fault_stage": "process",
+        "attribution": "harness",
+        "card_probe": {"probed": True, "healthy": True},
+        "_log_tail": "reading card: device fault 507015 notes",
+    }
+    assert ta.deterministic_triage(ev_bs)["decision"] == "resume"
+
+
+def test_fast_iter_bisect_and_replay_size_boundary(tmp_path: Path):
+    fi = _load_script("fast_iter")
+    rf = _load_script("replay_full")
+
+    workloads = [
+        {"uuid": "u-64", "axes": {"B": 1, "S": 64, "D": 64}},
+        {"uuid": "u-256", "axes": {"B": 1, "S": 256, "D": 64}},
+        {"uuid": "u-1024", "axes": {"B": 1, "S": 1024, "D": 64}},
+        {"uuid": "u-2048", "axes": {"B": 1, "S": 2048, "D": 64}},
+        {"uuid": "u-8192", "axes": {"B": 1, "S": 8192, "D": 64}},
+    ]
+    # Fails whenever S >= 1024 (Olmo tiny PASS / large FAIL pattern)
+    res = fi.bisect_workloads(
+        workloads,
+        lambda w: {"passed": w["axes"]["S"] < 1024, "status": "PASSED" if w["axes"]["S"] < 1024 else "RUNTIME_ERROR"},
+    )
+    assert res["status"] == "boundary_found"
+    assert res["last_pass"]["uuid"] == "u-256"
+    assert res["first_fail"]["uuid"] == "u-1024"
+    assert res["param_diff"] == {"axis.S": {"pass": 256, "fail": 1024}}
+    assert res["tested_count"] <= 4
+
+    # Surface bisect boundary inside replay_full --print-next-action
+    ws = tmp_path / "OlmoOp"
+    (ws / "fast_eval").mkdir(parents=True)
+    (ws / "analysis").mkdir(parents=True)
+    (ws / "fast_eval" / "bisect.json").write_text(json.dumps(res), encoding="utf-8")
+    (ws / "replay.json").write_text(json.dumps({"failed_uuids": ["u-1024", "u-2048"]}), encoding="utf-8")
+    (ws / "final-feedback.jsonl").write_text(
+        json.dumps({"metrics": {"passed_workloads": 2, "total_workloads": 5}, "failures": [{"workload": "u-1024", "status": "RUNTIME_ERROR"}]}) + "\n",
+        encoding="utf-8",
+    )
+    next_act = rf.format_next_action_prompt(ws, REPO_ROOT, device="auto")
+    assert "Critical size boundary" in next_act
+    assert "u-256" in next_act and "u-1024" in next_act
+
 
 
 

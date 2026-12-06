@@ -38,10 +38,12 @@ Options:
   --resume                   Continue in existing workspace (preserve sources/checkpoints/notes/analysis)
   --eval-only                Skip agent run; only run final build gate, full eval, diagnosis, and triage
   --skip-ref-audit           Skip pre-flight reference_audit.py
+  --strict-ref-audit         Early-stop task if pre-flight reference_audit returns all_failed (default: advisory only)
   --no-diagnose-agent        Disable autonomous dsh inside post-run diagnose_agent.py
   --no-triage-agent          Disable autonomous dsh inside post-run triage_agent.py
   --no-sanitize              Disable conditional mssanitizer inside post-run diagnosis
   --repair-rounds N          In-budget diagnose->repair->full closed-loop rounds (default 1)
+  --repair-reserve SEC       Budget reserved for post-full repair phase (default: auto min(budget/3, max(min_repair, 2400)))
   --min-repair-budget SEC    Minimum remaining budget to start a repair round (default 900)
   --npu-pool CARDS           Comma-separated NPU pool when --device auto (default SEAM_NPU_POOL or 0..7)
   --build-jobs N             Default cmake --build -j parallelism (exported as SEAM_BUILD_JOBS)
@@ -69,10 +71,12 @@ ENSURE_KEY=0
 RESUME=0
 EVAL_ONLY=0
 SKIP_REF_AUDIT=0
+STRICT_REF_AUDIT="${SEAM_STRICT_REF_AUDIT:-0}"
 NO_DIAGNOSE_AGENT=0
 NO_TRIAGE_AGENT=0
 NO_SANITIZE=0
 REPAIR_ROUNDS="${SEAM_REPAIR_ROUNDS:-1}"
+REPAIR_RESERVE="${SEAM_REPAIR_RESERVE:-}"
 MIN_REPAIR_BUDGET="${SEAM_MIN_REPAIR_BUDGET:-900}"
 NPU_POOL="${SEAM_NPU_POOL:-0,1,2,3,4,5,6,7}"
 BUILD_JOBS="${SEAM_BUILD_JOBS:-}"
@@ -99,10 +103,12 @@ while [[ $# -gt 0 ]]; do
     --resume) RESUME=1; shift ;;
     --eval-only) EVAL_ONLY=1; RESUME=1; shift ;;
     --skip-ref-audit) SKIP_REF_AUDIT=1; shift ;;
+    --strict-ref-audit) STRICT_REF_AUDIT=1; shift ;;
     --no-diagnose-agent) NO_DIAGNOSE_AGENT=1; shift ;;
     --no-triage-agent) NO_TRIAGE_AGENT=1; shift ;;
     --no-sanitize) NO_SANITIZE=1; shift ;;
     --repair-rounds) REPAIR_ROUNDS="$2"; shift 2 ;;
+    --repair-reserve) REPAIR_RESERVE="$2"; shift 2 ;;
     --min-repair-budget) MIN_REPAIR_BUDGET="$2"; shift 2 ;;
     --npu-pool) NPU_POOL="$2"; shift 2 ;;
     --build-jobs) BUILD_JOBS="$2"; shift 2 ;;
@@ -284,8 +290,8 @@ FULL_RC=2
 FULL_DUR=0
 REPAIR_ROUNDS_USED=0
 
-if [[ "$REF_AUDIT_RC" -eq 2 || "$REF_AUDIT_STATUS" == "all_failed" ]]; then
-  echo "early stop: pre-flight reference audit failed on all sampled cases" >> "$OUT/agent.log"
+if [[ "$STRICT_REF_AUDIT" == "1" && ( "$REF_AUDIT_RC" -eq 2 || "$REF_AUDIT_STATUS" == "all_failed" ) ]]; then
+  echo "early stop (strict): pre-flight reference audit failed on all sampled cases" >> "$OUT/agent.log"
   FULL_RC=5
   write_run_json "" "$REF_AUDIT_STATUS"
   python3 "$REPO_ROOT/src/scripts/triage_agent.py" \
@@ -294,6 +300,8 @@ if [[ "$REF_AUDIT_RC" -eq 2 || "$REF_AUDIT_STATUS" == "all_failed" ]]; then
   write_run_json "$TRIAGE_DECISION" "$REF_AUDIT_STATUS"
   echo "early stop (reference audit all_failed) triage=$TRIAGE_DECISION log=$OUT/agent.log"
   exit 0
+elif [[ "$REF_AUDIT_STATUS" == "all_failed" || "$REF_AUDIT_STATUS" == "nan_inf_detected" || "$REF_AUDIT_STATUS" == "timeout_inconclusive" ]]; then
+  echo "advisory reference audit status=$REF_AUDIT_STATUS (continuing; see task_card/reference_audit.md)" >> "$OUT/agent.log"
 fi
 
 PATCH="$OUT/$RUN_ID.patch.yml"
@@ -325,7 +333,25 @@ cat > "$PATCH" <<EOF
 EOF
 
 NOW=$(date +%s)
-DEADLINE=$((NOW + TASK_BUDGET))
+# Hard two-phase budget split: reserve post-full repair budget when REPAIR_ROUNDS >= 1 so
+# Phase 1 + long full eval can never starve the closed-loop diagnose->repair->re-full round.
+if [[ -z "$REPAIR_RESERVE" ]]; then
+  if [[ "$EVAL_ONLY" != "1" && "$REPAIR_ROUNDS" -ge 1 && "$TASK_BUDGET" -ge $((MIN_REPAIR_BUDGET * 2)) ]]; then
+    THIRD=$((TASK_BUDGET / 3))
+    TARGET_RES=$((MIN_REPAIR_BUDGET > 2400 ? MIN_REPAIR_BUDGET : 2400))
+    REPAIR_RESERVE=$((THIRD < TARGET_RES ? THIRD : TARGET_RES))
+    if (( REPAIR_RESERVE < MIN_REPAIR_BUDGET )); then
+      REPAIR_RESERVE="$MIN_REPAIR_BUDGET"
+    fi
+  else
+    REPAIR_RESERVE=0
+  fi
+fi
+if (( REPAIR_RESERVE >= TASK_BUDGET )); then
+  REPAIR_RESERVE=0
+fi
+PHASE1_BUDGET=$((TASK_BUDGET - REPAIR_RESERVE))
+DEADLINE=$((NOW + PHASE1_BUDGET))
 DEADLINE_HUMAN=$(python3 -c "import datetime; print(datetime.datetime.fromtimestamp($DEADLINE).strftime('%Y-%m-%d %H:%M:%S'))")
 
 RESUME_SECTION=""
@@ -399,13 +425,16 @@ $PREFLIGHT_LINE
 1. Read task_card/checklist.md, task_card/boundary_profile.json, task_card/kb_context.md (preloaded CANN 8.3.RC1 cards, manifest & official operator examples), task_card/reference_audit.md (if present),
    invalid_rules.md, api_desc.md, cases.csv, and required_cases.csv first, then definition.json and workload.jsonl.
    If task_card/reference_audit.md flags UUIDs as reference_nan_inf/reference_error, do NOT distort candidate math to match a broken reference.
-2. Write a valid KernelBench solution.json plus main.py / op_host / op_kernel.
+2. Write a valid KernelBench solution.json plus main.py / op_host / op_kernel EARLY (scaffold a minimal compilable solution.json within the first 15 minutes so timeout never leaves solution.json missing).
    Use task_card/question/op_host and task_card/question/op_kernel as signatures/registration skeletons only, and
    /opt/data/npu_kernelbench_runs/llm-cat/workspace only as a packaging reference.
-3. No torch.cat/reference bypass, no CPU fallback, no fake success. Follow docs/operator_constraints.example.json.
+3. Correctness-First (CRITICAL — performance is NOT required):
+   - No torch.cat/reference bypass, no CPU fallback, no fake success. Follow docs/operator_constraints.example.json.
+   - Prefer the SIMPLEST provably-correct Ascend C design (fp32 accumulation, simple outer parallelism, explicit null-pointer guards for optional inputs). Avoid unnecessary complex mix_aic / hand-rolled async double buffering unless required to avoid timeout.
+   - CANN 8.3.RC1 API traps: DataCopyPad Load (GM->UB) takes 4 args (with padParams) while Store (UB->GM) takes 3 args ONLY (NO padParams); Matmul kernel header is \`#include "lib/matmul_intf.h"\` (NEVER \`lib/matmul/matmul_intf.h\`); Host Matmul tiling needs \`#include "tiling/platform/platform_ascendc.h"\` + \`#include "tiling/tiling_api.h"\`.
 4. Iteration loop:
    - Build and run the 4-tier boundary ladder (\`--suite gate\`: tiny -> small edges -> medium -> largest).
-     Use \`--suite auto\` after a failed full (prioritizes replay.json), and \`--workloads <uuid> --isolate\` for a single failure.
+     Use \`--suite auto\` after a failed full (prioritizes replay.json), \`--workloads <uuid> --isolate\` for a single failure, and \`fast_iter.py bisect --task $WORKSPACE --device $DEVICE\` when tiny passes but large fails.
    - Snapshot locally passing milestones with \`checkpoint.py --task $WORKSPACE --label <stage>\`.
    - On failure (especially runtime/timeout, NaN, or 2 consecutive failed edits), run \`diagnose_agent.py\` and read
      \`analysis/diagnosis.md\` + \`analysis/failure-card.md\`. Before editing, write \`analysis/unknowns.md\` with known facts,
@@ -433,8 +462,8 @@ echo "Model: $PROVIDER/$MODEL"
 echo "Reference audit: $REF_AUDIT_STATUS"
 echo "Deadline: $DEADLINE_HUMAN"
 
-MAX_TRANSPORT_RETRIES="${SEAM_TRANSPORT_RETRIES:-2}"
-TRANSPORT_BACKOFF_S="${SEAM_TRANSPORT_BACKOFF_S:-20}"
+MAX_TRANSPORT_RETRIES="${SEAM_TRANSPORT_RETRIES:-5}"
+TRANSPORT_BACKOFF_S="${SEAM_TRANSPORT_BACKOFF_S:-15}"
 TRANSPORT_RETRIES_TOTAL=0
 
 run_dsh_once() {
@@ -468,6 +497,7 @@ run_dsh_once() {
 run_dsh_with_transport_retry() {
   local init_timeout="$1"
   local init_prompt="$2"
+  local phase_deadline="${3:-$DEADLINE}"
   local retries_here=0
   local log_offset
   log_offset=$(wc -c < "$OUT/agent.log" 2>/dev/null | tr -d ' ' || echo 0)
@@ -478,36 +508,55 @@ run_dsh_with_transport_retry() {
     if ! tail -c +$((log_offset + 1)) "$OUT/agent.log" 2>/dev/null | tail -n 80 | grep -Eqi "transport|connection error|stream idle|request timed out|rate_limit|429|connection reset|bad gateway"; then
       break
     fi
-    REMAIN=$(( DEADLINE - $(date +%s) ))
+    REMAIN=$(( phase_deadline - $(date +%s) ))
     if (( REMAIN <= 300 )); then
       break
     fi
     retries_here=$((retries_here + 1))
     TRANSPORT_RETRIES_TOTAL=$((TRANSPORT_RETRIES_TOTAL + 1))
     ATTEMPTS=$((ATTEMPTS + 1))
-    echo "transport retry ${retries_here}/${MAX_TRANSPORT_RETRIES}: previous dsh exited rc=${RC} on transient API/transport error; sleeping ${TRANSPORT_BACKOFF_S}s (remaining=${REMAIN}s)" >> "$OUT/agent.log"
-    (( TRANSPORT_BACKOFF_S > 0 )) && sleep "$TRANSPORT_BACKOFF_S"
-    REMAIN=$(( DEADLINE - $(date +%s) ))
+    # Exponential backoff (1x, 2x, 4x, 6x, 8x, capped at 120s; respects SEAM_TRANSPORT_BACKOFF_S=0 in tests)
+    local sleep_s=0
+    if (( TRANSPORT_BACKOFF_S > 0 )); then
+      local mult=1
+      case "$retries_here" in
+        1) mult=1 ;;
+        2) mult=2 ;;
+        3) mult=4 ;;
+        4) mult=6 ;;
+        *) mult=8 ;;
+      esac
+      sleep_s=$((TRANSPORT_BACKOFF_S * mult))
+      (( sleep_s > 120 )) && sleep_s=120
+    fi
+    echo "transport retry ${retries_here}/${MAX_TRANSPORT_RETRIES}: previous dsh exited rc=${RC} on transient API/transport error; sleeping ${sleep_s}s (remaining=${REMAIN}s)" >> "$OUT/agent.log"
+    (( sleep_s > 0 )) && sleep "$sleep_s"
+    REMAIN=$(( phase_deadline - $(date +%s) ))
     if (( REMAIN <= 300 )); then
       break
     fi
     local tretry_prompt="$OUT/transport-retry-${TRANSPORT_RETRIES_TOTAL}.prompt.txt"
-    cat > "$tretry_prompt" <<'TRETRY'
-The previous session disconnected due to a transient API/transport error.
-Continue the same task in this workspace — DO NOT restart from scratch.
-Read notes.md, experiments.md, research.md, task_card/kb_context.md, and existing
-op_host/op_kernel/main.py/solution.json files first, then resume building, testing,
-and verifying until the task passes or the deadline is reached. Do not ask questions.
+    {
+      cat <<TRETRY
+IMPORTANT — TRANSPORT RECONNECT (attempt ${retries_here}/${MAX_TRANSPORT_RETRIES}, remaining phase budget: ${REMAIN}s):
+The previous dsh session disconnected due to a transient API/transport error.
+Continue the SAME task in this workspace — DO NOT restart from scratch.
+Read notes.md, experiments.md, research.md, and existing op_host/op_kernel/main.py/solution.json FIRST, then immediately resume building, testing, and verifying.
+
+--- ORIGINAL TASK CONTEXT ---
 TRETRY
+      cat "$init_prompt"
+    } > "$tretry_prompt"
     log_offset=$(wc -c < "$OUT/agent.log" 2>/dev/null | tr -d ' ' || echo 0)
     run_dsh_once "$REMAIN" "$tretry_prompt"
   done
 }
 
 START=$(date +%s)
+PHASE1_ELAPSED=0
 if [[ "$EVAL_ONLY" != "1" ]]; then
   ATTEMPTS=1
-  run_dsh_with_transport_retry "$TASK_BUDGET" "$PROMPT"
+  run_dsh_with_transport_retry "$PHASE1_BUDGET" "$PROMPT" "$DEADLINE"
 
   # Headless dsh exits 0 when the model ends a turn without a tool call. If that
   # happened before solution.json existed, continue in the same workspace once
@@ -516,18 +565,30 @@ if [[ "$EVAL_ONLY" != "1" ]]; then
     REMAIN=$(( DEADLINE - $(date +%s) ))
     if (( REMAIN > 300 )); then
       ATTEMPTS=$((ATTEMPTS + 1))
-      cat > "$OUT/retry.prompt.txt" <<'RETRY'
-The previous session ended before writing solution.json. Continue the same task
-in this workspace. Read notes.md, experiments.md, research.md and existing files;
-do not restart from scratch. Write solution.json as soon as possible, then build
-and smoke. Do not ask questions; work until the deadline.
+      {
+        cat <<'RETRY'
+IMPORTANT — CONTINUE EXISTING WORKSPACE (previous session ended before writing solution.json):
+Read notes.md, experiments.md, research.md and existing files; DO NOT restart from scratch.
+Write a valid compilable solution.json immediately, then build and test.
+
+--- ORIGINAL TASK CONTEXT ---
 RETRY
+        cat "$PROMPT"
+      } > "$OUT/retry.prompt.txt"
       echo "retry: previous session produced no solution; remaining=${REMAIN}s" >> "$OUT/agent.log"
-      run_dsh_with_transport_retry "$REMAIN" "$OUT/retry.prompt.txt"
+      run_dsh_with_transport_retry "$REMAIN" "$OUT/retry.prompt.txt" "$DEADLINE"
     fi
   fi
+  PHASE1_ELAPSED=$(( $(date +%s) - START ))
 fi
-DUR=$(( $(date +%s) - START ))
+DUR="$PHASE1_ELAPSED"
+
+# Dedicated agent repair budget: reserved REPAIR_RESERVE + any unused Phase 1 time,
+# NEVER eroded by how long the post-agent authoritative full eval took!
+UNUSED_PHASE1=$(( PHASE1_BUDGET - PHASE1_ELAPSED ))
+(( UNUSED_PHASE1 < 0 )) && UNUSED_PHASE1=0
+AGENT_BUDGET_REMAIN=$(( REPAIR_RESERVE + UNUSED_PHASE1 ))
+(( AGENT_BUDGET_REMAIN > TASK_BUDGET )) && AGENT_BUDGET_REMAIN="$TASK_BUDGET"
 
 run_final_eval_and_diagnose() {
   REVIEW_RC=0
@@ -640,9 +701,9 @@ run_final_eval_and_diagnose
 # and enough task budget remains, feed analysis/diagnosis.md + replay.json + kb_context.md
 # back into a focused repair session and re-run authoritative full!
 while [[ "$EVAL_ONLY" != "1" && "$IS_PASS" != "1" && "$REPAIR_ROUNDS_USED" -lt "$REPAIR_ROUNDS" ]]; do
-  REMAIN=$(( DEADLINE - $(date +%s) ))
+  REMAIN="$AGENT_BUDGET_REMAIN"
   if (( REMAIN < MIN_REPAIR_BUDGET )); then
-    echo "in-budget repair skipped: remaining=${REMAIN}s < min_repair_budget=${MIN_REPAIR_BUDGET}s" >> "$OUT/agent.log"
+    echo "in-budget repair skipped: remaining_agent_budget=${REMAIN}s < min_repair_budget=${MIN_REPAIR_BUDGET}s" >> "$OUT/agent.log"
     break
   fi
   DIAG_STAGE=$(python3 - "$WORKSPACE/analysis/diagnosis.json" "$WORKSPACE/analysis/evidence.json" <<'PY' 2>/dev/null || echo ""
@@ -693,9 +754,14 @@ Required steps (in order):
 Do not modify definition.json or workload.jsonl. Do not ask questions.
 REPAIR_EOF
 
-  echo "starting in-budget repair round ${REPAIR_ROUNDS_USED}/${REPAIR_ROUNDS} (stage=${DIAG_STAGE:-unknown}, remaining=${REMAIN}s)..." >> "$OUT/agent.log"
-  run_dsh_with_transport_retry "$REMAIN" "$REPAIR_PROMPT"
-  DUR=$(( $(date +%s) - START ))
+  echo "starting in-budget repair round ${REPAIR_ROUNDS_USED}/${REPAIR_ROUNDS} (stage=${DIAG_STAGE:-unknown}, repair_budget=${REMAIN}s, reserve=${REPAIR_RESERVE}s)..." >> "$OUT/agent.log"
+  REPAIR_START=$(date +%s)
+  REPAIR_DEADLINE=$((REPAIR_START + REMAIN))
+  run_dsh_with_transport_retry "$REMAIN" "$REPAIR_PROMPT" "$REPAIR_DEADLINE"
+  REPAIR_USED=$(( $(date +%s) - REPAIR_START ))
+  AGENT_BUDGET_REMAIN=$(( AGENT_BUDGET_REMAIN - REPAIR_USED ))
+  (( AGENT_BUDGET_REMAIN < 0 )) && AGENT_BUDGET_REMAIN=0
+  DUR=$(( DUR + REPAIR_USED ))
   run_final_eval_and_diagnose
 done
 

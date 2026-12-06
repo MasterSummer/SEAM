@@ -117,6 +117,23 @@ def format_next_action_prompt(task: Path, repo_root: Path, device: str = "0") ->
         if patterns:
             lines.append(f"- Pass vs Fail traits: {'; '.join(str(p) for p in patterns[:3])}")
 
+        bisect_info = _read_json(task / "fast_eval" / "bisect.json")
+        if bisect_info.get("status") == "boundary_found":
+            lp = bisect_info.get("last_pass") or {}
+            ff = bisect_info.get("first_fail") or {}
+            pdiff = bisect_info.get("param_diff") or {}
+            lines.append(
+                f"- Critical size boundary (from fast_iter bisect): "
+                f"last_pass=`{lp.get('uuid')}` (size={lp.get('size')}) -> "
+                f"first_fail=`{ff.get('uuid')}` (size={ff.get('size')}, status={ff.get('status')}); "
+                f"diff={json.dumps(pdiff, ensure_ascii=False)[:220]}"
+            )
+        elif passed > 0 and len(failed_uuids) >= 3:
+            lines.append(
+                f"- Size-threshold tip: if small cases pass and large cases fail, run: "
+                f"python3 {fast_iter} bisect --task {task} --device {device}"
+            )
+
         lines.append(
             f"- STEP 1 (run THIS exact single-case command first — do NOT run full suites until `{target_uuid}` passes):\n"
             f"  python3 {fast_iter} run --task {task} --workloads {target_uuid} --limit 1 --device {device} --isolate"

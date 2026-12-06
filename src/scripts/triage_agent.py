@@ -195,8 +195,12 @@ def deterministic_triage(ev: dict) -> dict:
             "resume_goal": "",
         }
 
-    # 2. Invalid reference on all audited cases -> stop early
-    if ev.get("reference_audit_status") == "all_failed":
+    # 2. Invalid reference on all audited cases (only when pre-flight actually stopped the run or no solution exists)
+    if (
+        ev.get("reference_audit_status") == "all_failed"
+        and not ev.get("solution")
+        and ev.get("full_exit") in (None, 5)
+    ):
         return {
             "decision": "stop",
             "reason": "pre-flight reference audit failed on all sampled cases (invalid benchmark/reference)",
@@ -240,12 +244,24 @@ def deterministic_triage(ev: dict) -> dict:
         }
 
     api_hit = (agent_exit not in (0, None)) and any(marker in log_tail for marker in API_MARKERS)
+    no_solution_timeout = (
+        agent_exit == 124
+        and not ev.get("solution")
+        and card_healthy is not False
+        and diag_stage in {"", "process"}
+        and attribution != "environment"
+    )
     env_hit = (
         card_healthy is False
         or diag_stage == "environment"
         or (diag_stage == "input_gen" and card_healthy is not True)
         or (attribution == "environment" and not candidate_confirmed and not reference_confirmed)
-        or (not candidate_confirmed and not reference_confirmed and any(marker in log_tail for marker in ENV_MARKERS))
+        or (
+            not no_solution_timeout
+            and not candidate_confirmed
+            and not reference_confirmed
+            and any(marker in log_tail for marker in ENV_MARKERS)
+        )
     )
 
     progress = bool(

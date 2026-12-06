@@ -250,7 +250,8 @@ def run_audit(
     with npu_lease(device, kind="fast", owner=f"ref_audit:{task.name}") as actual_device:
         env = os.environ.copy()
         env["ASCEND_RT_VISIBLE_DEVICES"] = str(actual_device)
-        env["ASCEND_LAUNCH_BLOCKING"] = "1"
+        if os.environ.get("SEAM_REF_AUDIT_BLOCKING", "").strip() == "1":
+            env["ASCEND_LAUNCH_BLOCKING"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
         kb_src_s = str(Path(kernelbench_root) / "src")
         if Path(kb_src_s).is_dir():
@@ -324,12 +325,13 @@ def run_audit(
 
 
 def classify_audit_cases(cases: list[dict]) -> dict:
-    """Classify audited reference cases, distinguishing timeouts from deterministic failures.
+    """Classify audited reference cases, separating timeouts and NaN/Inf from hard crashes.
 
     Only returns overall_status == 'all_failed' when EVERY audited case deterministically
-    failed (NaN/Inf/exception) with zero timeouts and zero successes. Slow L4 references
-    that time out become 'timeout_inconclusive' (or 'partial_timeout') so pre-flight
-    never falsely early-stops valid tasks.
+    crashed with an exception (reference_error / input_gen_error) and zero ok, zero timeouts,
+    and zero nan_inf outputs. Slow L4 references become 'timeout_inconclusive', and valid
+    masked/overflowing outputs (e.g. -inf in attention/indexer masks) become 'nan_inf_detected'
+    so pre-flight never falsely kills valid tasks.
     """
     if not cases:
         return {
@@ -337,10 +339,12 @@ def classify_audit_cases(cases: list[dict]) -> dict:
             "audited": 0,
             "ok_count": 0,
             "timeout_count": 0,
+            "nan_inf_count": 0,
             "hard_fail_count": 0,
             "flagged_count": 0,
             "flagged_uuids": [],
             "timeout_uuids": [],
+            "nan_inf_uuids": [],
             "hard_failed_uuids": [],
             "flagged": [],
             "cases": [],
@@ -348,8 +352,13 @@ def classify_audit_cases(cases: list[dict]) -> dict:
 
     ok_count = sum(1 for c in cases if c.get("status") == "ok")
     timeout_cases = [c for c in cases if c.get("status") == "reference_timeout"]
-    hard_fail_cases = [c for c in cases if c.get("status") not in ("ok", "reference_timeout")]
+    nan_inf_cases = [c for c in cases if c.get("status") in ("reference_nan_inf", "reference_nan", "reference_inf")]
+    hard_fail_cases = [
+        c for c in cases
+        if c.get("status") not in ("ok", "reference_timeout", "reference_nan_inf", "reference_nan", "reference_inf")
+    ]
     timeout_count = len(timeout_cases)
+    nan_inf_count = len(nan_inf_cases)
     hard_fail_count = len(hard_fail_cases)
     flagged = [
         {"uuid": c["uuid"], "reason": c.get("reason", ""), "status": c["status"], "error": c.get("error", "")}
@@ -359,9 +368,11 @@ def classify_audit_cases(cases: list[dict]) -> dict:
 
     if ok_count == len(cases):
         overall = "ok"
-    elif hard_fail_count == 0:
+    elif hard_fail_count == 0 and nan_inf_count == 0:
         overall = "timeout_inconclusive" if ok_count == 0 else "partial_timeout"
-    elif ok_count == 0 and timeout_count == 0:
+    elif hard_fail_count == 0 and nan_inf_count > 0:
+        overall = "nan_inf_detected"
+    elif ok_count == 0 and timeout_count == 0 and nan_inf_count == 0:
         overall = "all_failed"
     else:
         overall = "partial_invalid"
@@ -371,10 +382,12 @@ def classify_audit_cases(cases: list[dict]) -> dict:
         "audited": len(cases),
         "ok_count": ok_count,
         "timeout_count": timeout_count,
+        "nan_inf_count": nan_inf_count,
         "hard_fail_count": hard_fail_count,
         "flagged_count": len(flagged),
         "flagged_uuids": [item["uuid"] for item in flagged],
         "timeout_uuids": [c["uuid"] for c in timeout_cases],
+        "nan_inf_uuids": [c["uuid"] for c in nan_inf_cases],
         "hard_failed_uuids": [c["uuid"] for c in hard_fail_cases],
         "flagged": flagged,
         "cases": cases,

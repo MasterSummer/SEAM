@@ -63,8 +63,9 @@ def _load_query_kb():
 
 
 def lookup_build_kb_hints(build_output: str) -> dict:
-    """Extract failing C++ symbols from build output and attach live CANN 8.3.RC1 signatures."""
-    error_lines = [ln.strip() for ln in (build_output or "").splitlines() if "error:" in ln.lower()][:6]
+    """Extract failing C++ symbols from build output and attach live CANN 8.3.RC1 signatures & fixes."""
+    raw_text = build_output or ""
+    error_lines = [ln.strip() for ln in raw_text.splitlines() if "error:" in ln.lower()][:8]
     if not error_lines:
         return {}
     syms: list[str] = []
@@ -79,17 +80,39 @@ def lookup_build_kb_hints(build_output: str) -> dict:
                     break
         if len(syms) >= 4:
             break
+
+    pattern_fixes: list[str] = []
+    low = raw_text.lower()
+    if "datacopypad" in low and ("no matching function" in low or "no viable" in low or "candidate function" in low):
+        pattern_fixes.append(
+            "DataCopyPad CANN 8.3 overload rule: GM->UB load takes 4 args "
+            "DataCopyPad(dstUb, srcGm, DataCopyExtParams, DataCopyPadExtParams); "
+            "UB->GM store takes 3 args ONLY: DataCopyPad(dstGm, srcUb, DataCopyExtParams) — remove the 4th padParams arg on GM-dst stores!"
+        )
+    if "kfc_register_obj.h" in low or "lib/matmul/matmul_intf.h" in low:
+        pattern_fixes.append(
+            "Matmul header rule: replace '#include \"lib/matmul/matmul_intf.h\"' with '#include \"lib/matmul_intf.h\"' "
+            "(including the internal subdir path breaks relative ../impl/kfc/kfc_register_obj.h resolution)."
+        )
+    if "multicorematmultiling" in low or ("matmul_tiling" in low and "not a member" in low):
+        pattern_fixes.append(
+            "Host Matmul tiling header rule: include BOTH '#include \"tiling/platform/platform_ascendc.h\"' and "
+            "'#include \"tiling/tiling_api.h\"' in op_host/*.cpp, and run 'query_kb.py symbol MultiCoreMatmulTiling' to verify exact namespace/type."
+        )
+
     hints: dict = {"error_excerpt": error_lines[:4]}
+    if pattern_fixes:
+        hints["pattern_fixes"] = pattern_fixes
     qmod = _load_query_kb()
     db = Path(os.environ.get("SEAM_ASCENDC_KB", str(qmod.DEFAULT_DB))).expanduser() if qmod else None
     matched_syms = []
     if qmod and db and db.is_file():
         for sym in syms:
             try:
-                res = qmod.query_symbol(db, sym, limit=1)
+                res = qmod.query_symbol(db, sym, limit=3)
             except Exception:  # noqa: BLE001
                 continue
-            for r in (res.get("results") or [])[:1]:
+            for r in (res.get("results") or [])[:3]:
                 matched_syms.append({
                     "name": r["name"],
                     "kind": r["kind"],
@@ -97,9 +120,9 @@ def lookup_build_kb_hints(build_output: str) -> dict:
                     "line_no": r["line_no"],
                     "signature": str(r["signature"])[:500],
                 })
-                if len(matched_syms) >= 3:
+                if len(matched_syms) >= 5:
                     break
-            if len(matched_syms) >= 3:
+            if len(matched_syms) >= 5:
                 break
     if matched_syms:
         hints["symbols"] = matched_syms
@@ -913,11 +936,167 @@ def _run_on_device(
     return out_payload
 
 
+def workload_size_key(item: dict) -> tuple[int, str]:
+    """Deterministic problem-size proxy for sorting workloads from tiny to largest."""
+    score = 1
+    axes = item.get("axes")
+    found = False
+    if isinstance(axes, dict):
+        for v in axes.values():
+            if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                score *= v
+                found = True
+    if not found:
+        inputs = item.get("inputs")
+        total = 0
+        if isinstance(inputs, dict):
+            for spec in inputs.values():
+                if isinstance(spec, dict):
+                    shape = spec.get("shape")
+                    if isinstance(shape, list) and shape:
+                        p = 1
+                        for d in shape:
+                            if isinstance(d, int) and d > 0:
+                                p *= d
+                        total += p
+        score = total if total > 0 else 0
+    return (score, str(item.get("uuid") or ""))
+
+
+def diff_workload_params(pass_item: dict, fail_item: dict) -> dict:
+    """Return exact differing axes/scalar params between a passing and failing workload."""
+    diff: dict[str, dict] = {}
+    p_axes = pass_item.get("axes") if isinstance(pass_item.get("axes"), dict) else {}
+    f_axes = fail_item.get("axes") if isinstance(fail_item.get("axes"), dict) else {}
+    for k in sorted(set(p_axes) | set(f_axes)):
+        if p_axes.get(k) != f_axes.get(k):
+            diff[f"axis.{k}"] = {"pass": p_axes.get(k), "fail": f_axes.get(k)}
+    p_in = pass_item.get("inputs") if isinstance(pass_item.get("inputs"), dict) else {}
+    f_in = fail_item.get("inputs") if isinstance(fail_item.get("inputs"), dict) else {}
+    for k in sorted(set(p_in) | set(f_in)):
+        pv = p_in.get(k)
+        fv = f_in.get(k)
+        if isinstance(pv, dict) and isinstance(fv, dict):
+            if pv.get("value") != fv.get("value"):
+                diff[f"input.{k}.value"] = {"pass": pv.get("value"), "fail": fv.get("value")}
+            if pv.get("shape") != fv.get("shape"):
+                diff[f"input.{k}.shape"] = {"pass": pv.get("shape"), "fail": fv.get("shape")}
+            if pv.get("dtype") != fv.get("dtype"):
+                diff[f"input.{k}.dtype"] = {"pass": pv.get("dtype"), "fail": fv.get("dtype")}
+        elif pv != fv:
+            diff[f"input.{k}"] = {"pass": pv, "fail": fv}
+    return diff
+
+
+def bisect_workloads(workloads: list[dict], tester) -> dict:
+    """Binary-search workloads sorted by size to pinpoint exact PASS -> FAIL boundary.
+
+    ``tester(workload_dict)`` must return a dict with ``{"passed": bool, "status": str, ...}``.
+    """
+    ordered = sorted(workloads, key=workload_size_key)
+    if not ordered:
+        return {"status": "empty", "tested_count": 0, "steps": []}
+
+    steps: list[dict] = []
+    cache: dict[int, dict] = {}
+
+    def probe(idx: int) -> dict:
+        if idx not in cache:
+            w = ordered[idx]
+            res = tester(w) or {}
+            entry = {
+                "index": idx,
+                "uuid": str(w.get("uuid") or ""),
+                "size": workload_size_key(w)[0],
+                "passed": bool(res.get("passed")),
+                "status": str(res.get("status") or ("PASSED" if res.get("passed") else "FAILED")),
+                "error": str(res.get("error") or "")[:240],
+            }
+            cache[idx] = entry
+            steps.append(entry)
+        return cache[idx]
+
+    first_res = probe(0)
+    if not first_res["passed"]:
+        return {
+            "status": "smallest_failed",
+            "first_fail": first_res,
+            "tested_count": len(steps),
+            "steps": steps,
+        }
+    if len(ordered) == 1:
+        return {
+            "status": "largest_passed",
+            "last_pass": first_res,
+            "tested_count": len(steps),
+            "steps": steps,
+        }
+
+    last_idx = len(ordered) - 1
+    last_res = probe(last_idx)
+    if last_res["passed"]:
+        return {
+            "status": "largest_passed",
+            "last_pass": last_res,
+            "tested_count": len(steps),
+            "steps": steps,
+        }
+
+    lo, hi = 0, last_idx
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if probe(mid)["passed"]:
+            lo = mid
+        else:
+            hi = mid
+
+    return {
+        "status": "boundary_found",
+        "last_pass": cache[lo],
+        "first_fail": cache[hi],
+        "param_diff": diff_workload_params(ordered[lo], ordered[hi]),
+        "tested_count": len(steps),
+        "steps": steps,
+    }
+
+
+def run_bisect(task: Path, staged: Path, device: str, timeout: int) -> dict:
+    """Run size-sorted binary search on workspace workloads using isolated single-case probes."""
+    workloads = [
+        json.loads(line)
+        for line in (task / "workload.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    fast = task / "fast_eval"
+    fast.mkdir(parents=True, exist_ok=True)
+    sync_sources(task, staged)
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    per_case_t = max(30, min(int(timeout), 180))
+    with npu_lease(device, kind="fast", owner=f"fast_iter:bisect:{task.name}") as actual_device:
+        def _test_one(w: dict) -> dict:
+            traces, records, _out, _err, rc, _plog = _run_isolated_one(fast, w, actual_device, env, per_case_t)
+            rec = records[0] if records else {}
+            st = str(rec.get("status") or ("PASSED" if rc == 0 and traces else "FAILED"))
+            return {
+                "passed": (st == "PASSED"),
+                "status": st,
+                "error": rec.get("error") or rec.get("candidate_error") or "",
+            }
+
+        result = bisect_workloads(workloads, _test_one)
+        result["device"] = actual_device
+    out_path = fast / "bisect.json"
+    out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    result["artifact"] = str(out_path)
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     default_jobs = int(os.environ.get("SEAM_BUILD_JOBS", str(min(8, os.cpu_count() or 1))))
-    for name in ("build", "run", "bootstrap"):
+    for name in ("build", "run", "bootstrap", "bisect"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--task", required=True)
         cmd.add_argument("--solution", default="")
@@ -941,6 +1120,10 @@ def main() -> int:
         build_res = build(task, staged, args.jobs)
         print(json.dumps(build_res, ensure_ascii=False))
         return 0 if build_res["status"] == "success" else 1
+    if args.command == "bisect":
+        bisect_res = run_bisect(task, staged, args.device, args.timeout)
+        print(json.dumps(bisect_res, ensure_ascii=False))
+        return 0 if bisect_res.get("status") == "largest_passed" else 1
     result = run(
         task, staged, args.limit, args.workloads, args.device, args.timeout, args.suite,
         isolate=args.isolate, auto_isolate=not args.no_auto_isolate, auto_sanitize=not args.no_auto_sanitize,

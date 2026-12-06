@@ -421,7 +421,11 @@ def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
     if has_empty_any:
         checks.append("Empty tensors (dim==0) exist in this task: guard in Host/main without zero-block/zero-tile launch.")
     if has_tail_any:
-        checks.append("Non-32B-aligned tail exists in this task: use exact-byte DataCopyPad (with safe pad value) for load/store; mask padding lanes before reduction.")
+        checks.append(
+            "Non-32B-aligned tail exists in this task: use DataCopyPad with 4 args for GM->UB load "
+            "(dstUb, srcGm, DataCopyExtParams, DataCopyPadExtParams) and 3 args ONLY for UB->GM store "
+            "(dstGm, srcUb, DataCopyExtParams — NO padParams on store!); mask padding lanes before reduction."
+        )
     if has_non_last_any:
         checks.append("Non-last-dim cases exist: treat as (Outer, Axis, Inner) with contiguous innerTile DMA; do not use 1-element-stride DataCopyPad.")
     if int32_risk:
