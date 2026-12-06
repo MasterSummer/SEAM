@@ -34,7 +34,29 @@ PYTHON = os.environ.get(
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
-from npu_pool import is_auto_device, mark_card_cooldown, npu_lease  # noqa: E402
+from npu_pool import (  # noqa: E402
+    install_sigterm_exit,
+    is_auto_device,
+    mark_card_cooldown,
+    npu_lease,
+    run_with_pg_timeout,
+)
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def _kb_src_path() -> str:
+    root = os.environ.get("KERNELBENCH_ROOT", "").strip() or "/home/yiding/npu-kernelbench"
+    return str(Path(root) / "src")
 
 BOOTSTRAP = HERE / "fast_bootstrap.py"
 PROBE = HERE / "fast_probe.py"
@@ -233,27 +255,27 @@ def bootstrap(task: Path, timeout: int = 900, solution: str = "") -> dict:
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
-    cmd = [PYTHON, str(BOOTSTRAP), str(task), str(work)]
-    if solution:
-        cmd.append(str(Path(solution).expanduser().resolve()))
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(task),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=max(30, int(timeout)),
-        )
-    except subprocess.TimeoutExpired as exc:
-        out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-        err = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+    # Clear stale plogs and bisect results when bootstrapping a fresh build
+    for stale in (task / "fast_eval" / "plog", task / "fast_eval" / "bisect.json"):
+        if stale.is_dir():
+            shutil.rmtree(stale, ignore_errors=True)
+        elif stale.is_file():
+            stale.unlink(missing_ok=True)
+    sol_arg = str(Path(solution).expanduser().resolve()) if solution else ""
+    t_sec = max(30, int(timeout))
+    cmd = [PYTHON, str(BOOTSTRAP), str(task), str(work), sol_arg, str(t_sec)]
+    env = os.environ.copy()
+    kb_src = _kb_src_path()
+    if Path(kb_src).is_dir():
+        env["PYTHONPATH"] = kb_src + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    rc, out_s, err_s, timed_out = run_with_pg_timeout(cmd, cwd=task, env=env, timeout=t_sec)
+    if timed_out:
         (task / "fast_bootstrap.log").write_text(
-            out + "\n" + err + f"\nbootstrap timed out after {timeout}s\n", encoding="utf-8"
+            out_s + "\n" + err_s + f"\nbootstrap timed out after {t_sec}s\n", encoding="utf-8"
         )
-        raise SystemExit(f"fast bootstrap timed out after {timeout}s; see fast_bootstrap.log")
-    (task / "fast_bootstrap.log").write_text(proc.stdout + "\n" + proc.stderr, encoding="utf-8")
-    if proc.returncode != 0:
+        raise SystemExit(f"fast bootstrap timed out after {t_sec}s; see fast_bootstrap.log")
+    (task / "fast_bootstrap.log").write_text(out_s + "\n" + err_s, encoding="utf-8")
+    if rc != 0:
         raise SystemExit("fast bootstrap failed; see fast_bootstrap.log")
     return {"status": "success", "work": str(work), "log": str(task / "fast_bootstrap.log")}
 
@@ -277,10 +299,16 @@ def copy_source(task: Path, staged: Path) -> None:
         shutil.copy2(main, staged / "sources" / "main.py")
 
 
-def sync_eval_dir(task: Path, staged: Path, selected: list[dict], device: int) -> Path:
-    fast = task / "fast_eval"
+def sync_eval_dir(
+    task: Path,
+    staged: Path,
+    selected: list[dict],
+    device: int,
+    eval_dir_name: str = "fast_eval",
+) -> Path:
+    fast = task / (eval_dir_name or "fast_eval")
     if fast.exists():
-        # Preserve fast_eval/plog/ across runs so earlier isolated UUID plogs (e.g. before tiny bisection) are not wiped.
+        # Preserve plog/ across runs so earlier isolated UUID plogs (e.g. before tiny bisection) are not wiped.
         for child in list(fast.iterdir()):
             if child.name == "plog":
                 continue
@@ -316,13 +344,15 @@ def sync_eval_dir(task: Path, staged: Path, selected: list[dict], device: int) -
 
 def materialize(task: Path, work: Path) -> None:
     import json as _json
-    solution = _json.loads((task / "solution.json").read_text())
+    sol_src = task / "solution.json"
+    solution = _json.loads(sol_src.read_text(encoding="utf-8"))
+    shutil.copy2(sol_src, work / "solution.json")
     sources = work / "sources"
     sources.mkdir(parents=True, exist_ok=True)
     for entry in solution.get("sources") or []:
         path = sources / entry["path"]
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(entry.get("content", ""))
+        path.write_text(entry.get("content", ""), encoding="utf-8")
 
 
 def _is_corrupt_cmake_build(output: str) -> bool:
@@ -356,18 +386,21 @@ def maybe_run_auto_sanitizer(
     if "507015" not in codes and "507015" not in err_txt and "aicore exception" not in err_txt.lower():
         return None
     out_json = task / "fast_eval" / "sanitizer.json"
+    out_json.unlink(missing_ok=True)
+    san_timeout = max(30, int(timeout))
     cmd = [
         sys.executable, str(SANITIZER),
         "--task", str(task),
         "--uuid", str(uuid),
         "--tool", "memcheck",
         "--device", str(device),
-        "--timeout", str(max(30, int(timeout))),
+        "--timeout", str(san_timeout),
         "--output", str(out_json),
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=max(45, int(timeout) + 20))
-        raw = out_json.read_text(encoding="utf-8") if out_json.is_file() else (proc.stdout or "")
+        # Outer budget includes -g debug rebuild headroom (+180s) and kills entire process group on timeout.
+        rc, out_s, _err_s, _to = run_with_pg_timeout(cmd, cwd=task, timeout=san_timeout + 180)
+        raw = out_json.read_text(encoding="utf-8") if out_json.is_file() else (out_s or "")
         data = json.loads(raw) if raw.strip() else {}
     except Exception:  # noqa: BLE001
         return None
@@ -390,36 +423,63 @@ def maybe_run_auto_sanitizer(
     }
 
 
-def build(task: Path, staged: Path, jobs: int) -> dict:
+def build(task: Path, staged: Path, jobs: int, timeout: int = 600) -> dict:
+    # Clear stale plogs/bisect and stale kernel.so so a failed build can NEVER execute an older binary.
+    for stale in (staged / "kernel.so", task / "fast_eval" / "plog", task / "fast_eval" / "bisect.json"):
+        if stale.is_dir():
+            shutil.rmtree(stale, ignore_errors=True)
+        elif stale.is_file():
+            stale.unlink(missing_ok=True)
+    build_timeout = max(30, int(timeout))
     if staged.name == "fast_build":
         materialize(task, staged)
         build_dir = staged / "build"
         if not (build_dir / "Makefile").is_file():
-            bootstrap(task)
-            return {
-                "status": "success",
-                "exit_code": 0,
-                "duration_s": 0.0,
-                "log": str(task / "fast_bootstrap.log"),
-                "kernel": str(staged / "kernel.so"),
-            }
+            started = time.time()
+            try:
+                bootstrap(task, timeout=build_timeout)
+                return {
+                    "status": "success",
+                    "exit_code": 0,
+                    "duration_s": round(time.time() - started, 1),
+                    "log": str(task / "fast_bootstrap.log"),
+                    "kernel": str(staged / "kernel.so"),
+                }
+            except SystemExit:
+                boot_log = task / "fast_bootstrap.log"
+                boot_txt = boot_log.read_text(encoding="utf-8", errors="replace") if boot_log.is_file() else ""
+                res_b: dict = {
+                    "status": "failed",
+                    "exit_code": 1,
+                    "duration_s": round(time.time() - started, 1),
+                    "log": str(boot_log),
+                    "kernel": None,
+                }
+                kb_hints = lookup_build_kb_hints(boot_txt)
+                if kb_hints:
+                    res_b["kb_hints"] = kb_hints
+                return res_b
         started = time.time()
-        proc = subprocess.run(
+        rc, out_s, err_s, timed_out = run_with_pg_timeout(
             ["cmake", "--build", "build", "-j", str(jobs)],
-            cwd=staged, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            cwd=staged,
+            timeout=build_timeout,
         )
+        combined_out = (out_s or "") + ("\n" + err_s if err_s else "")
+        if timed_out:
+            combined_out += f"\ncmake build timed out after {build_timeout}s\n"
         log = staged / "fast-build.log"
-        log.write_text(proc.stdout, encoding="utf-8")
+        log.write_text(combined_out, encoding="utf-8")
         lib = build_dir / "libkernel.so"
         kernel_out = None
-        if proc.returncode == 0 and lib.is_file():
+        if rc == 0 and lib.is_file():
             shutil.copy2(lib, staged / "kernel.so")
             kernel_out = str(staged / "kernel.so")
-        ok = proc.returncode == 0 and kernel_out is not None
-        if not ok and _is_corrupt_cmake_build(proc.stdout):
+        ok = rc == 0 and kernel_out is not None
+        if not ok and _is_corrupt_cmake_build(combined_out):
             # Auto-recover from half-written/corrupted incremental CMake trees (e.g. missing .o.d)
             try:
-                bootstrap(task)
+                bootstrap(task, timeout=build_timeout)
                 if (staged / "kernel.so").is_file():
                     return {
                         "status": "success",
@@ -431,7 +491,7 @@ def build(task: Path, staged: Path, jobs: int) -> dict:
                     }
             except SystemExit:
                 boot_log = task / "fast_bootstrap.log"
-                boot_txt = boot_log.read_text(encoding="utf-8", errors="replace") if boot_log.is_file() else proc.stdout
+                boot_txt = boot_log.read_text(encoding="utf-8", errors="replace") if boot_log.is_file() else combined_out
                 res_fail: dict = {
                     "status": "failed",
                     "exit_code": 1,
@@ -446,42 +506,43 @@ def build(task: Path, staged: Path, jobs: int) -> dict:
                 return res_fail
         res: dict = {
             "status": "success" if ok else "failed",
-            "exit_code": proc.returncode,
+            "exit_code": rc,
             "duration_s": round(time.time() - started, 1),
             "log": str(log),
             "kernel": kernel_out,
         }
         if not ok:
-            kb_hints = lookup_build_kb_hints(proc.stdout)
+            kb_hints = lookup_build_kb_hints(combined_out)
             if kb_hints:
                 res["kb_hints"] = kb_hints
         return res
     copy_source(task, staged)
     started = time.time()
-    proc = subprocess.run(
+    rc, out_s, err_s, timed_out = run_with_pg_timeout(
         ["cmake", "--build", "build", "-j", str(jobs)],
         cwd=staged,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
+        timeout=build_timeout,
     )
+    combined_out = (out_s or "") + ("\n" + err_s if err_s else "")
+    if timed_out:
+        combined_out += f"\ncmake build timed out after {build_timeout}s\n"
     log = staged / "fast-build.log"
-    log.write_text(proc.stdout, encoding="utf-8")
+    log.write_text(combined_out, encoding="utf-8")
     lib = staged / "build" / "libkernel.so"
     kernel_out = None
-    if proc.returncode == 0 and lib.is_file():
+    if rc == 0 and lib.is_file():
         shutil.copy2(lib, staged / "kernel.so")
         kernel_out = str(staged / "kernel.so")
-    ok = proc.returncode == 0 and kernel_out is not None
+    ok = rc == 0 and kernel_out is not None
     res = {
         "status": "success" if ok else "failed",
-        "exit_code": proc.returncode,
+        "exit_code": rc,
         "duration_s": round(time.time() - started, 1),
         "log": str(log),
         "kernel": kernel_out,
     }
     if not ok:
-        kb_hints = lookup_build_kb_hints(proc.stdout)
+        kb_hints = lookup_build_kb_hints(combined_out)
         if kb_hints:
             res["kb_hints"] = kb_hints
     return res
@@ -560,6 +621,8 @@ def select_suite(task: Path, all_workloads: list[dict], suite: str, limit: int, 
                                int(pick.get("tail") or 0) + int(pick.get("empty") or 0) + int(pick.get("non_last") or 0),
                                item))
     candidates.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
+    if not candidates:
+        return all_workloads[:max(1, limit)]
     return [item for _, _, item in candidates[:max(1, limit)]]
 
 
@@ -587,7 +650,7 @@ def _parse_probe_output(stdout_text: str, is_fast_build: bool) -> tuple[list[dic
                         },
                         "error_details": item.get("error_details"),
                         "input_summary": item.get("input_summary"),
-                        "log": item.get("error") or item.get("log") or "",
+                        "log": item.get("error") or item.get("candidate_error") or item.get("log") or "",
                     },
                 })
             else:
@@ -607,33 +670,8 @@ def _run_with_pg_timeout(
     env: dict[str, str],
     timeout: int,
 ) -> tuple[int, str, str, bool]:
-    """Run subprocess in its own process group so timeouts kill all child NPU processes cleanly."""
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(cwd),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        out, err = proc.communicate(timeout=timeout)
-        return proc.returncode, out or "", err or "", False
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            out, err = proc.communicate(timeout=10)
-        except Exception:  # noqa: BLE001
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                out, err = proc.communicate(timeout=5)
-            except Exception:  # noqa: BLE001
-                out, err = "", ""
-        return 124, out or "", err or "", True
+    """Run subprocess in its own process group so timeouts & SIGTERM kill all child NPU processes cleanly."""
+    return run_with_pg_timeout(cmd, cwd=cwd, env=env, timeout=timeout, capture_output=True)
 
 
 def _run_isolated_one(
@@ -717,6 +755,7 @@ def run(
     isolate: bool = False,
     auto_isolate: bool = True,
     auto_sanitize: bool = True,
+    eval_dir_name: str = "fast_eval",
 ) -> dict:
     all_workloads = [
         json.loads(line) for line in (task / "workload.jsonl").read_text(encoding="utf-8").splitlines()
@@ -737,6 +776,7 @@ def run(
             isolate=isolate,
             auto_isolate=auto_isolate,
             auto_sanitize=auto_sanitize,
+            eval_dir_name=eval_dir_name,
         )
 
 
@@ -751,14 +791,16 @@ def _run_on_device(
     isolate: bool,
     auto_isolate: bool,
     auto_sanitize: bool,
+    eval_dir_name: str = "fast_eval",
 ) -> dict:
-    fast = sync_eval_dir(task, staged, selected, device)
+    fast = sync_eval_dir(task, staged, selected, device, eval_dir_name=eval_dir_name)
     plog_root = fast / "plog"
     plog_root.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["ASCEND_RT_VISIBLE_DEVICES"] = str(device)
     env["PYTHONUNBUFFERED"] = "1"
-    env["PYTHONPATH"] = "/home/yiding/npu-kernelbench/src" + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    kb_src = _kb_src_path()
+    env["PYTHONPATH"] = kb_src + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     started = time.time()
     is_fast_build = staged.name == "fast_build"
     stdout_chunks: list[str] = []
@@ -907,6 +949,7 @@ def _run_on_device(
     )
     out_payload: dict = {
         "status": run_status,
+        "candidate_id": sha256(task / "solution.json")[:16],
         "device": device,
         "duration_s": round(time.time() - started, 1),
         "suite": suite,
@@ -1074,7 +1117,8 @@ def run_bisect(task: Path, staged: Path, device: str, timeout: int) -> dict:
         env = os.environ.copy()
         env["ASCEND_RT_VISIBLE_DEVICES"] = str(actual_device)
         env["PYTHONUNBUFFERED"] = "1"
-        env["PYTHONPATH"] = "/home/yiding/npu-kernelbench/src" + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        kb_src = _kb_src_path()
+        env["PYTHONPATH"] = kb_src + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
 
         def _test_one(w: dict) -> dict:
             traces, records, _out, _err, rc, _plog = _run_isolated_one(fast, w, actual_device, env, per_case_t)
@@ -1100,9 +1144,10 @@ def run_bisect(task: Path, staged: Path, device: str, timeout: int) -> dict:
 
 
 def main() -> int:
+    install_sigterm_exit()
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    default_jobs = int(os.environ.get("SEAM_BUILD_JOBS", str(min(8, os.cpu_count() or 1))))
+    default_jobs = _env_int("SEAM_BUILD_JOBS", min(8, os.cpu_count() or 1))
     for name in ("build", "run", "bootstrap", "bisect"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--task", required=True)
@@ -1113,6 +1158,7 @@ def main() -> int:
         cmd.add_argument("--device", default="0", help="NPU device id or 'auto' for dynamic pool")
         cmd.add_argument("--timeout", type=int, default=300)
         cmd.add_argument("--feedback", default="")
+        cmd.add_argument("--eval-dir", default="fast_eval", help="eval subdir under workspace (default fast_eval)")
         cmd.add_argument("--suite", choices=["auto", "gate", "first", "matrix", "edge", "all"], default="first")
         cmd.add_argument("--isolate", action="store_true", help="run each workload in an isolated blocking subprocess")
         cmd.add_argument("--no-auto-isolate", action="store_true", help="disable automatic single-case isolated repro on runtime/timeout failures")
@@ -1124,18 +1170,21 @@ def main() -> int:
         return 0
     staged = find_staged(task)
     if args.command == "build":
-        build_res = build(task, staged, args.jobs)
+        build_res = build(task, staged, args.jobs, timeout=args.timeout)
         print(json.dumps(build_res, ensure_ascii=False))
         return 0 if build_res["status"] == "success" else 1
     if args.command == "bisect":
         bisect_res = run_bisect(task, staged, args.device, args.timeout)
         print(json.dumps(bisect_res, ensure_ascii=False))
         return 0 if bisect_res.get("status") == "largest_passed" else 1
+    eval_dir_name = args.eval_dir or "fast_eval"
     result = run(
         task, staged, args.limit, args.workloads, args.device, args.timeout, args.suite,
         isolate=args.isolate, auto_isolate=not args.no_auto_isolate, auto_sanitize=not args.no_auto_sanitize,
+        eval_dir_name=eval_dir_name,
     )
-    (task / "fast_eval" / "result.json").write_text(
+    res_path = task / eval_dir_name / "result.json"
+    res_path.write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     if args.feedback:

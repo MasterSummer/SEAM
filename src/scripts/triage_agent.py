@@ -19,10 +19,25 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from npu_pool import run_with_pg_timeout  # noqa: E402
+
 CONFIG_FALLBACK = Path("/home/yiding/seam/.opencode/opencode.jsonc")
-API_MARKERS = ("transport", "stream idle", "request timed out", "rate_limit", "429", "connection reset", "bad gateway")
+API_MARKERS = ("transport", "connection error", "stream idle", "request timed out", "rate_limit", "429", "connection reset", "bad gateway")
 ENV_MARKERS = ("device fault", "rtstreamsynchronizewithtimeout", "suspect remote error", "dcmi module initialize failed", "get device count of npu failed")
 ALLOWED_DECISIONS = {"done", "retry_clean_card", "resume", "retry_api", "stop"}
+ALLOWED_LLM_DECISIONS = {"retry_clean_card", "resume", "retry_api", "stop"}
+
+
+def _safe_int(val: object, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        m = re.search(r"-?\d+", str(val))
+        return int(m.group(0)) if m else default
 
 
 def read_json(path: Path) -> dict:
@@ -135,7 +150,11 @@ def _feedback_trajectory(task: Path) -> list[dict]:
 
 def collect_evidence(task: Path, device: int | None = None, probe: bool = False) -> dict:
     run = read_json(task.parent / "run.json")
-    final = last_jsonl(task / "final-feedback.jsonl")
+    full_skipped_or_blocked = (
+        run.get("full_exit") in (2, 4, 5)
+        or run.get("build_gate") not in (None, 0)
+    )
+    final = {} if full_skipped_or_blocked else last_jsonl(task / "final-feedback.jsonl")
     metrics = final.get("metrics", {}) or {}
     local = read_json(task / "fast_eval" / "result.json")
     best_score = read_json(task / "best" / "score.json")
@@ -147,6 +166,10 @@ def collect_evidence(task: Path, device: int | None = None, probe: bool = False)
     if log_path.is_file():
         raw = log_path.read_text(encoding="utf-8", errors="replace")
         log_tail = raw[-8192:].lower()
+    dsh_last_path = task.parent / "dsh-last.log"
+    dsh_tail = ""
+    if dsh_last_path.is_file():
+        dsh_tail = dsh_last_path.read_text(encoding="utf-8", errors="replace")[-8192:].lower()
 
     notes = task / "notes.md"
     checkpoints_dir = task / "checkpoints"
@@ -156,10 +179,12 @@ def collect_evidence(task: Path, device: int | None = None, probe: bool = False)
 
     return {
         "agent_exit": run.get("agent_exit"),
+        "dsh_api_error": bool(run.get("dsh_api_error")),
         "duration_s": run.get("agent_duration_s"),
         "build_gate": run.get("build_gate"),
         "full_exit": run.get("full_exit"),
         "operator_passed": bool(metrics.get("operator_passed")),
+        "valid_evaluation": bool(metrics.get("valid_evaluation", bool(metrics.get("total_workloads")))),
         "attribution": final.get("attribution"),
         "solution": solution_exists,
         "has_best": (task / "best" / "solution.json").is_file(),
@@ -181,6 +206,7 @@ def collect_evidence(task: Path, device: int | None = None, probe: bool = False)
         "recent_activity": _recent_source_activity(task),
         "trajectory": _feedback_trajectory(task),
         "_log_tail": log_tail,
+        "_dsh_tail": dsh_tail,
     }
 
 
@@ -210,16 +236,19 @@ def deterministic_triage(ev: dict) -> dict:
         }
 
     log_tail = str(ev.get("_log_tail") or "")
+    dsh_tail = str(ev.get("_dsh_tail") or "")
     agent_exit = ev.get("agent_exit")
     statuses = ev.get("statuses") or {}
     card_healthy = (ev.get("card_probe") or {}).get("healthy")
     diag_stage = str(ev.get("diagnosis_fault_stage") or "")
     attribution = str(ev.get("attribution") or "")
+    has_eval_traces = int(ev.get("full_total") or 0) > 0
 
     # Candidate or reference fault explicitly confirmed -> do NOT misclassify as environment
     candidate_confirmed = (
         diag_stage in {"build", "candidate_runtime", "candidate_shape", "candidate_numerical"}
-        or attribution in {"build", "candidate"}
+        or attribution == "build"
+        or (attribution == "candidate" and has_eval_traces)
     )
     reference_confirmed = (
         diag_stage == "reference"
@@ -234,16 +263,20 @@ def deterministic_triage(ev: dict) -> dict:
             "extra_budget_s": 0,
             "resume_goal": "",
         }
-    if diag_stage == "input_gen" and card_healthy is True:
+    if diag_stage == "input_gen" and card_healthy is not False:
         return {
             "decision": "stop",
-            "reason": "input_gen failure reproduced on a healthy card (benchmark/input generator defect)",
+            "reason": "input_gen failure detected without unhealthy card (scheduler may retry once with NPU_KB_INPUT_CPU=0)",
             "resume_recommended": False,
             "extra_budget_s": 0,
             "resume_goal": "",
         }
 
-    api_hit = (agent_exit not in (0, None)) and any(marker in log_tail for marker in API_MARKERS)
+    api_source = dsh_tail if dsh_tail else log_tail
+    api_hit = bool(ev.get("dsh_api_error")) or (
+        agent_exit not in (0, 124, None)
+        and any(marker in api_source for marker in API_MARKERS)
+    )
     no_solution_timeout = (
         agent_exit == 124
         and not ev.get("solution")
@@ -254,7 +287,7 @@ def deterministic_triage(ev: dict) -> dict:
     env_hit = (
         card_healthy is False
         or diag_stage == "environment"
-        or (diag_stage == "input_gen" and card_healthy is not True)
+        or (diag_stage == "input_gen" and card_healthy is False)
         or (attribution == "environment" and not candidate_confirmed and not reference_confirmed)
         or (
             not no_solution_timeout
@@ -281,7 +314,7 @@ def deterministic_triage(ev: dict) -> dict:
         decision = "retry_clean_card"
         reason = "device/stream/environment failure detected; move same workspace to a clean card"
         extra_budget_s = 3600
-    elif api_hit and not ev.get("full_passed"):
+    elif api_hit:
         decision = "retry_api"
         reason = "agent exited on API transport/idle/rate-limit error; resume same workspace"
         extra_budget_s = 7200
@@ -436,7 +469,7 @@ Rules (STRICT):
    - If exit was caused by API transport/429 outage -> `retry_api`.
 4. Write valid JSON to `{agent_out}`:
 {{
-  "decision": "done|retry_clean_card|resume|retry_api|stop",
+  "decision": "retry_clean_card|resume|retry_api|stop",
   "reason": "concrete reason citing observed evidence",
   "extra_budget_s": 0,
   "resume_goal": "single concrete goal if resuming, else empty string",
@@ -459,32 +492,30 @@ Finish quickly (budget {timeout_s}s). Do not ask questions.
 
     log_path = task / "triage_agent.log"
     try:
-        proc = subprocess.run(
+        rc, out_s, err_s, timed_out = run_with_pg_timeout(
             [dsh_bin, "--profile", profile, "--patch", str(patch_path), prompt],
-            cwd=str(task),
+            cwd=task,
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
             timeout=max(30, int(timeout_s)),
+            capture_output=True,
         )
-        log_path.write_text(proc.stdout or "", encoding="utf-8")
-    except subprocess.TimeoutExpired as exc:
-        out_s = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-        log_path.write_text(out_s + f"\n[triage_agent timed out after {timeout_s}s]\n", encoding="utf-8")
+        combined = (out_s or "") + ("\n" + err_s if err_s else "")
+        if timed_out:
+            combined += f"\n[triage_agent timed out after {timeout_s}s]\n"
+        log_path.write_text(combined, encoding="utf-8")
     finally:
         patch_path.unlink(missing_ok=True)
 
     parsed = read_json(agent_out)
     agent_out.unlink(missing_ok=True)
-    if parsed and parsed.get("decision") in ALLOWED_DECISIONS:
+    if parsed and parsed.get("decision") in ALLOWED_LLM_DECISIONS:
         dec = parsed["decision"]
         return {
             "decision": dec,
             "reason": str(parsed.get("reason") or baseline["reason"]),
             "resume_recommended": dec in {"resume", "retry_api", "retry_clean_card"},
-            "extra_budget_s": int(parsed.get("extra_budget_s") or 0) if dec not in {"done", "stop"} else 0,
-            "resume_goal": str(parsed.get("resume_goal") or baseline["resume_goal"]) if dec not in {"done", "stop"} else "",
+            "extra_budget_s": _safe_int(parsed.get("extra_budget_s"), 0) if dec != "stop" else 0,
+            "resume_goal": str(parsed.get("resume_goal") or baseline["resume_goal"]) if dec != "stop" else "",
             "checks_performed": list(parsed.get("checks_performed") or []),
             "agent_used": True,
         }
@@ -550,7 +581,11 @@ def main() -> int:
             # Post-LLM invariant guards: keep diagnosis_fault_stage and triage decision consistent
             diag_stage = str(ev.get("diagnosis_fault_stage") or "")
             card_healthy = (ev.get("card_probe") or {}).get("healthy")
-            if diag_stage == "reference" and card_healthy is not False and chosen["decision"] == "retry_clean_card":
+            if chosen["decision"] == "done" and not ev.get("operator_passed"):
+                chosen = dict(baseline)
+                chosen["agent_used"] = True
+                chosen["reason"] = f"rejected invalid LLM 'done' on non-passing run; fell back to baseline ({baseline['decision']})"
+            elif diag_stage == "reference" and card_healthy is not False and chosen["decision"] == "retry_clean_card":
                 chosen["decision"] = "stop"
                 chosen["resume_recommended"] = False
                 chosen["extra_budget_s"] = 0
@@ -563,7 +598,7 @@ def main() -> int:
             ):
                 chosen["decision"] = "resume"
                 chosen["resume_recommended"] = True
-                chosen["extra_budget_s"] = max(3600, int(chosen.get("extra_budget_s") or 3600))
+                chosen["extra_budget_s"] = max(3600, _safe_int(chosen.get("extra_budget_s"), 3600))
                 chosen["reason"] = f"guarded candidate {diag_stage} to resume (was retry_clean_card): {chosen['reason']}"
 
     result = {

@@ -36,16 +36,56 @@ def load_workloads(task: Path) -> list[dict]:
     return result
 
 
-def tensor_specs(workload: dict) -> list[tuple[str, list[int], str]]:
+def _resolve_symbolic_shape(raw_shape: list, axes: dict) -> list[int] | None:
+    resolved: list[int] = []
+    for dim in raw_shape:
+        if isinstance(dim, int) and not isinstance(dim, bool):
+            resolved.append(dim)
+        elif isinstance(dim, str):
+            val = axes.get(dim)
+            if isinstance(val, int) and not isinstance(val, bool):
+                resolved.append(val)
+            else:
+                return None
+        else:
+            return None
+    return resolved
+
+
+def tensor_specs(workload: dict, definition: dict | None = None) -> list[tuple[str, list[int], str]]:
     result = []
     inputs = workload.get("inputs") or {}
+    axes = workload.get("axes") if isinstance(workload.get("axes"), dict) else {}
+    def_inputs = (definition.get("inputs") or {}) if isinstance(definition, dict) else {}
+    seen_names: set[str] = set()
     for name, spec in inputs.items():
         if not isinstance(spec, dict):
             continue
         shape = spec.get("shape")
         dtype = spec.get("dtype", "")
+        if not isinstance(shape, list) and name in def_inputs and isinstance(def_inputs[name], dict):
+            raw_def_shape = def_inputs[name].get("shape")
+            if isinstance(raw_def_shape, list):
+                shape = _resolve_symbolic_shape(raw_def_shape, axes)
+            if not dtype:
+                dtype = str(def_inputs[name].get("dtype") or "")
         if isinstance(shape, list) and dtype:
-            result.append((name, [int(dim) for dim in shape], str(dtype)))
+            try:
+                result.append((name, [int(dim) for dim in shape], str(dtype)))
+                seen_names.add(name)
+            except (TypeError, ValueError):
+                pass
+    # Also resolve definition inputs that are defined purely via axes (omitted from workload['inputs'])
+    if axes and def_inputs:
+        for name, dspec in def_inputs.items():
+            if name in seen_names or not isinstance(dspec, dict):
+                continue
+            raw_def_shape = dspec.get("shape")
+            dtype = str(dspec.get("dtype") or "")
+            if isinstance(raw_def_shape, list) and dtype:
+                resolved = _resolve_symbolic_shape(raw_def_shape, axes)
+                if resolved is not None:
+                    result.append((name, resolved, dtype))
     return result
 
 
@@ -57,8 +97,8 @@ def attrs(workload: dict) -> dict[str, Any]:
     return result
 
 
-def classify(workload: dict) -> dict:
-    specs = tensor_specs(workload)
+def classify(workload: dict, definition: dict | None = None) -> dict:
+    specs = tensor_specs(workload, definition=definition)
     ranks = sorted({len(shape) for _, shape, _ in specs})
     dtypes = sorted({dtype for _, _, dtype in specs})
     tail = False
@@ -78,6 +118,17 @@ def classify(workload: dict) -> dict:
         for dim in shape:
             numel *= dim
         max_numel = max(max_numel, numel)
+    if max_numel == 0 and isinstance(workload.get("axes"), dict):
+        prod = 1
+        found = False
+        for v in workload["axes"].values():
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                if v == 0:
+                    empty = True
+                prod *= v
+                found = True
+        if found:
+            max_numel = prod
     return {
         "shapes": specs,
         "dtypes": dtypes,
@@ -310,7 +361,7 @@ def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
     matrix_groups: dict[tuple, list[str]] = {}
     check_rows = []
     for index, workload in enumerate(workloads):
-        info = classify(workload)
+        info = classify(workload, definition=definition)
         uuid = str(workload.get("uuid") or f"case-{index:03d}")
         shapes = "; ".join(f"{name}:{shape}" for name, shape, _ in info["shapes"])
         dtypes = ",".join(info["dtypes"])

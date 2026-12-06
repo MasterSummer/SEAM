@@ -27,7 +27,13 @@ from typing import Iterator
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
-from npu_pool import is_auto_device, mark_card_cooldown, npu_lease  # noqa: E402
+from npu_pool import (  # noqa: E402
+    install_sigterm_exit,
+    is_auto_device,
+    kill_process_group,
+    mark_card_cooldown,
+    npu_lease,
+)
 
 SCHEMA = "kernelbench.feedback.v1"
 
@@ -492,6 +498,7 @@ def attribution(stdout: str, stderr: str, traces: Path) -> str:
     return "candidate"
 
 def main() -> int:
+    install_sigterm_exit()
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["smoke", "full"])
     parser.add_argument("--task", required=True, help="operator workspace/task dir")
@@ -629,14 +636,13 @@ def main() -> int:
                             envelope["exit_code"] = rc
                             envelope["status"] = "completed" if rc == 0 else "failure"
                         except subprocess.TimeoutExpired:
-                            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                            try:
-                                proc.wait(timeout=15)
-                            except subprocess.TimeoutExpired:
-                                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                                proc.wait(timeout=10)
+                            kill_process_group(proc, grace_s=15.0)
                             envelope["exit_code"] = 124
                             envelope["status"] = "timeout"
+                        except BaseException:
+                            if proc.poll() is None:
+                                kill_process_group(proc, grace_s=5.0)
+                            raise
 
                 except Exception as exc:
                     envelope["status"] = "failure"
@@ -674,6 +680,7 @@ def main() -> int:
         "smoke_passed": smoke_passed,
         "operator_passed": full_passed,
         "statuses": dict(statuses),
+        "tested_uuids": list(tested.keys()),
         "failure_count": len(failures),
         "failure_uuids": [item.get("workload") for item in failures],
         "max_abs": errors["max_abs"],
@@ -683,6 +690,12 @@ def main() -> int:
     origins, attribution_value, validity = classify_failure_origins(
         statuses, failures, stderr_text, passed
     )
+    if not failures and not statuses:
+        if lock_or_launch_error:
+            low_err = lock_or_launch_error.lower()
+            attribution_value = "environment" if ("npu" in low_err or "card" in low_err or "slot" in low_err) else "harness"
+        else:
+            attribution_value = attribution(stdout_text, stderr_text, traces)
     if leased_device is not None and is_auto_device(args.device) and attribution_value == "environment":
         mark_card_cooldown(leased_device, seconds=120, reason="kernel_eval_env_fault")
     metrics["failure_origins"] = origins

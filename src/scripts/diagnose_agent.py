@@ -18,6 +18,10 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from npu_pool import is_auto_device, run_with_pg_timeout  # noqa: E402
+
 REPO_ROOT = HERE.parent.parent
 CONFIG_FALLBACK = Path("/home/yiding/seam/.opencode/opencode.jsonc")
 ALLOWED_STAGES = {
@@ -77,6 +81,17 @@ def _enforce_readonly(task: Path, snap: dict[Path, bytes]) -> list[str]:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
             reverted.append(str(path.relative_to(task)))
+    # Also remove any stray files newly created inside op_host/ or op_kernel/ by the diagnostic subagent
+    for sub in ("op_host", "op_kernel"):
+        d = task / sub
+        if d.is_dir():
+            for p in list(d.rglob("*")):
+                if p.is_file() and p not in snap:
+                    try:
+                        p.unlink()
+                        reverted.append(f"removed:{p.relative_to(task)}")
+                    except OSError:
+                        pass
     return reverted
 
 
@@ -93,7 +108,8 @@ def _deterministic_diagnosis(evidence: dict) -> dict:
     }
     first = evidence.get("first_failure") or {}
     raw_stage = str(first.get("stage") or "")
-    if raw_stage in ("input_gen", "reference"):
+    # Never let an isolated probe's input_gen/reference stage override confirmed candidate build/shape/numerical classes
+    if raw_stage in ("input_gen", "reference") and klass not in ("E0_build", "E2_shape", "E3_numerical"):
         fault_stage = raw_stage
     else:
         fault_stage = stage_map.get(klass, "process")
@@ -208,6 +224,7 @@ def _run_dsh_diagnostic(
     api_key_env: str,
     api_key: str,
     profile: str,
+    fallback_stage: str = "process",
 ) -> dict | None:
     dsh_bin = shutil.which("dsh")
     if not dsh_bin or not api_key:
@@ -218,6 +235,13 @@ def _run_dsh_diagnostic(
         diag_json.unlink()
 
     cards_dir = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "cards"
+    auto_dev = is_auto_device(device)
+    dev_line = (
+        f"NPU device: auto (dynamic NPU pool — pass --device auto to fast_iter.py / run_sanitizer.py; "
+        f"wrap any ad-hoc torch_npu command with `python {HERE / 'npu_pool.py'} run -- <cmd>`; NEVER set ASCEND_RT_VISIBLE_DEVICES=auto)"
+        if auto_dev
+        else f"NPU device: {device} (ASCEND_RT_VISIBLE_DEVICES={device})"
+    )
     patch_text = (
         "- id: tool-bash\n"
         "  disabled: false\n"
@@ -247,7 +271,7 @@ def _run_dsh_diagnostic(
 Your ONLY job is to diagnose the root cause of the current failure with concrete evidence and write `{diag_json}`.
 
 Workspace: {task}
-NPU device: {device} (ASCEND_RT_VISIBLE_DEVICES={device})
+{dev_line}
 Time budget: {timeout_s} seconds (be fast and focused!)
 
 Start by reading these lab-sheet artifacts:
@@ -300,7 +324,7 @@ Finish as soon as `{diag_json}` is written. Do not ask questions.
 
     env = os.environ.copy()
     env[api_key_env] = api_key
-    if str(device).strip().lower() == "auto":
+    if is_auto_device(device):
         env.pop("ASCEND_RT_VISIBLE_DEVICES", None)
     else:
         env["ASCEND_RT_VISIBLE_DEVICES"] = str(device)
@@ -310,26 +334,36 @@ Finish as soon as `{diag_json}` is written. Do not ask questions.
 
     log_path = out_dir / "diagnose_agent.log"
     try:
-        proc = subprocess.run(
+        rc, out_s, err_s, timed_out = run_with_pg_timeout(
             [dsh_bin, "--profile", profile, "--patch", str(patch_path), prompt],
-            cwd=str(task),
+            cwd=task,
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
             timeout=max(30, int(timeout_s)),
+            capture_output=True,
         )
-        log_path.write_text(proc.stdout or "", encoding="utf-8")
-    except subprocess.TimeoutExpired as exc:
-        out_s = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-        log_path.write_text(out_s + f"\n[diagnose_agent timed out after {timeout_s}s]\n", encoding="utf-8")
+        combined = (out_s or "") + ("\n" + err_s if err_s else "")
+        if timed_out:
+            combined += f"\n[diagnose_agent timed out after {timeout_s}s]\n"
+        log_path.write_text(combined, encoding="utf-8")
     finally:
         patch_path.unlink(missing_ok=True)
 
     parsed = _read_json(diag_json)
     if parsed and parsed.get("root_cause"):
-        if parsed.get("fault_stage") not in ALLOWED_STAGES:
-            parsed["fault_stage"] = "process"
+        stage_alias = {
+            "E0_build": "build",
+            "E1_runtime": "candidate_runtime",
+            "E2_shape": "candidate_shape",
+            "E3_numerical": "candidate_numerical",
+            "E4_environment": "environment",
+            "E5_reference": "reference",
+            "E6_process": "process",
+        }
+        st = str(parsed.get("fault_stage") or "")
+        st = stage_alias.get(st, st)
+        if st not in ALLOWED_STAGES:
+            st = fallback_stage if fallback_stage in ALLOWED_STAGES else "process"
+        parsed["fault_stage"] = st
         parsed["agent_used"] = True
         return parsed
     return None
@@ -357,6 +391,10 @@ def main() -> int:
     out_dir = Path(args.output).expanduser().resolve() if args.output else task / "analysis"
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Clear stale lab-sheet artifacts before generating fresh diagnosis
+    for stale_name in ("evidence.json", "sanitizer.json", "diagnosis.json"):
+        (out_dir / stale_name).unlink(missing_ok=True)
+
     # 1. Generate deterministic lab sheet first via explain_failure.py
     explain_cmd = [
         sys.executable, str(HERE / "explain_failure.py"),
@@ -372,7 +410,8 @@ def main() -> int:
             explain_cmd.append("--sanitize")
     if args.no_notes:
         explain_cmd.append("--no-notes")
-    subprocess.run(explain_cmd, cwd=str(task), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    explain_timeout = max(180, int(args.timeout) + (420 if args.probe else 60))
+    run_with_pg_timeout(explain_cmd, cwd=task, timeout=explain_timeout, capture_output=True)
 
     evidence = _read_json(out_dir / "evidence.json")
     fallback_diag = _deterministic_diagnosis(evidence)
@@ -394,6 +433,7 @@ def main() -> int:
             api_key_env=args.api_key_env,
             api_key=api_key,
             profile=args.profile,
+            fallback_stage=str(fallback_diag.get("fault_stage") or "process"),
         )
         reverted = _enforce_readonly(task, snap)
 

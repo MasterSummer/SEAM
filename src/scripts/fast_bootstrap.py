@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -16,6 +17,19 @@ def main() -> int:
     task = Path(sys.argv[1]).resolve()
     work = Path(sys.argv[2]).resolve()
     solution_path = Path(sys.argv[3]).resolve() if len(sys.argv) > 3 and sys.argv[3] else task / "solution.json"
+    compile_timeout = 600
+    if len(sys.argv) > 4 and sys.argv[4]:
+        try:
+            compile_timeout = max(30, int(sys.argv[4]))
+        except ValueError:
+            pass
+    else:
+        raw_ct = os.environ.get("SEAM_COMPILE_TIMEOUT", "").strip()
+        if raw_ct:
+            try:
+                compile_timeout = max(30, int(raw_ct))
+            except ValueError:
+                pass
     solution = Solution.model_validate(json.loads(solution_path.read_text()))
     definition = Definition.model_validate(json.loads((task / "definition.json").read_text()))
     work.mkdir(parents=True, exist_ok=True)
@@ -26,7 +40,7 @@ def main() -> int:
         dst = sources_dir / entry.path
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_text(entry.content)
-    AscendCBuilder().build(definition, solution, work_dir=str(work), compile_timeout=600)
+    AscendCBuilder().build(definition, solution, work_dir=str(work), compile_timeout=compile_timeout)
     print(json.dumps({
         "status": "success",
         "work": str(work),

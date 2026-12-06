@@ -22,7 +22,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
-from npu_pool import npu_lease  # noqa: E402
+from npu_pool import (  # noqa: E402
+    install_sigterm_exit,
+    kill_process_group,
+    npu_lease,
+    run_with_pg_timeout,
+)
 
 PROBE = HERE / "fast_probe.py"
 DEFAULT_VENV_PYTHON = "/home/yiding/npu-kernelbench/.venv/bin/python"
@@ -296,27 +301,42 @@ def resolve_gm_addresses(raw_text: str, gm_map: dict, task: Path | None = None) 
 
 def patch_cmake_for_debug(cmake_text: str) -> str:
     """Inject -g debug symbols into a copied CMakeLists.txt for mssanitizer file:line resolution."""
-    if "-g" in cmake_text and ("RelWithDebInfo" in cmake_text or "add_compile_options(-g)" in cmake_text):
-        return cmake_text
-    lines = cmake_text.splitlines()
-    patched: list[str] = []
-    inserted = False
-    for ln in lines:
-        patched.append(ln)
-        if not inserted and ln.strip().lower().startswith("project("):
-            patched.append("add_compile_options(-g)")
-            inserted = True
-    if not inserted:
-        patched.insert(0, "add_compile_options(-g)")
-    out = "\n".join(patched) + "\n"
-    # Also add -g to ascendc_compile_options(...) if present and not already containing -g
+    out = cmake_text
+    if "add_compile_options(-g)" not in out:
+        lines = out.splitlines()
+        patched: list[str] = []
+        inserted = False
+        for ln in lines:
+            patched.append(ln)
+            if not inserted and ln.strip().lower().startswith("project("):
+                patched.append("add_compile_options(-g)")
+                inserted = True
+        if not inserted:
+            patched.insert(0, "add_compile_options(-g)")
+        out = "\n".join(patched) + "\n"
+
+    # Always ensure ascendc_compile_options(...) has -g (handles multiline & trailing comments safely)
     def _add_g_ascendc(m: re.Match) -> str:
         body = m.group(1)
         if re.search(r"(?:^|\s)-g(?:\s|$)", body):
             return m.group(0)
-        return f"ascendc_compile_options({body} -g)"
+        sep = "\n  " if ("\n" in body or "#" in body) else " "
+        return f"ascendc_compile_options({body}{sep}-g)"
+
     out = re.sub(r"ascendc_compile_options\(([^)]*)\)", _add_g_ascendc, out)
     return out
+
+
+def _hash_sources_dir(sources_dir: Path) -> str:
+    h = hashlib.sha256()
+    if not sources_dir.is_dir():
+        return ""
+    for p in sorted(p for p in sources_dir.rglob("*") if p.is_file()):
+        h.update(str(p.relative_to(sources_dir)).encode("utf-8"))
+        h.update(b"\0")
+        h.update(p.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()[:16]
 
 
 def _try_build_debug_kernel(task: Path, san_dir: Path, timeout: int = 120) -> tuple[bool, str]:
@@ -326,8 +346,8 @@ def _try_build_debug_kernel(task: Path, san_dir: Path, timeout: int = 120) -> tu
     if not cmake_src.is_file() or not (staged / "sources").is_dir():
         return False, "no_cmakelists"
 
-    sol_path = task / "solution.json"
-    sol_hash = hashlib.sha256(sol_path.read_bytes()).hexdigest()[:16] if sol_path.is_file() else ""
+    # Hash the ACTUAL staged sources being compiled (not task/solution.json which may differ on best/ fallback)
+    sol_hash = _hash_sources_dir(staged / "sources")
     dbg_dir = task / "fast_build_san"
     stamp = dbg_dir / ".sol_hash"
     cached_so = dbg_dir / "kernel.so"
@@ -350,18 +370,20 @@ def _try_build_debug_kernel(task: Path, san_dir: Path, timeout: int = 120) -> tu
         patched_cmake = patch_cmake_for_debug(cmake_src.read_text(encoding="utf-8", errors="replace"))
         (dbg_dir / "CMakeLists.txt").write_text(patched_cmake, encoding="utf-8")
 
-        p1 = subprocess.run(
+        rc1, _, _, _ = run_with_pg_timeout(
             ["cmake", "-B", "build", "-DCMAKE_BUILD_TYPE=RelWithDebInfo"],
-            cwd=str(dbg_dir), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=min(60, timeout),
+            cwd=dbg_dir,
+            timeout=min(60, timeout),
         )
-        if p1.returncode != 0:
+        if rc1 != 0:
             return False, "cmake_configure_failed"
-        p2 = subprocess.run(
+        rc2, _, _, _ = run_with_pg_timeout(
             ["cmake", "--build", "build", "-j", "4"],
-            cwd=str(dbg_dir), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout,
+            cwd=dbg_dir,
+            timeout=timeout,
         )
         lib = dbg_dir / "build" / "libkernel.so"
-        if p2.returncode == 0 and lib.is_file():
+        if rc2 == 0 and lib.is_file():
             shutil.copy2(lib, cached_so)
             if sol_hash:
                 stamp.write_text(sol_hash + "\n", encoding="utf-8")
@@ -496,15 +518,11 @@ def run_sanitizer(
             except subprocess.TimeoutExpired:
                 timed_out = True
                 rc = 124
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                    proc.wait(timeout=10)
-                except Exception:  # noqa: BLE001
-                    try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                        proc.wait(timeout=5)
-                    except Exception:  # noqa: BLE001
-                        pass
+                kill_process_group(proc, grace_s=10.0)
+            except BaseException:
+                if proc.poll() is None:
+                    kill_process_group(proc, grace_s=5.0)
+                raise
     combined = raw_log.read_text(encoding="utf-8", errors="replace")
     if timed_out:
         combined += f"\n[mssanitizer --tool={tool} timed out after {timeout}s]\n"
@@ -539,6 +557,7 @@ def run_sanitizer(
 
 
 def main() -> int:
+    install_sigterm_exit()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", required=True)
     parser.add_argument("--uuid", required=True)

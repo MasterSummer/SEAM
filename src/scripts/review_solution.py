@@ -38,8 +38,16 @@ def static_boundary_warnings(task: Path) -> list[str]:
         except json.JSONDecodeError:
             profile = {}
 
+    def _iter_cpp_headers(directory: Path) -> list[Path]:
+        if not directory.is_dir():
+            return []
+        files = []
+        for pat in ("*.cpp", "*.h", "*.hpp"):
+            files.extend(directory.glob(pat))
+        return sorted(set(files))
+
     kernel_texts = []
-    for path in sorted((task / "op_kernel").glob("*.cpp")) if (task / "op_kernel").is_dir() else []:
+    for path in _iter_cpp_headers(task / "op_kernel"):
         text = path.read_text(errors="replace")
         kernel_texts.append((path.name, text))
         # High-risk deadlock pattern: FetchEventID inside loop without ReleaseEventID
@@ -50,7 +58,7 @@ def static_boundary_warnings(task: Path) -> list[str]:
             warnings.append(f"potential cross-core deadlock (SyncAll inside GetBlockIdx branch): {path.name}")
 
     all_cpp = "\n".join(text for _, text in kernel_texts)
-    for path in sorted((task / "op_host").glob("*.cpp")) if (task / "op_host").is_dir() else []:
+    for path in _iter_cpp_headers(task / "op_host"):
         all_cpp += "\n" + path.read_text(errors="replace")
 
     if profile.get("has_tail") and kernel_texts:
@@ -97,7 +105,14 @@ def main() -> int:
         critical.append("solution.json missing")
         solution = {}
     else:
-        solution = json.loads(solution_path.read_text())
+        try:
+            parsed_sol = json.loads(solution_path.read_text(encoding="utf-8", errors="replace"))
+            solution = parsed_sol if isinstance(parsed_sol, dict) else {}
+            if not isinstance(parsed_sol, dict):
+                critical.append("solution.json is not a JSON object")
+        except (json.JSONDecodeError, OSError) as exc:
+            critical.append(f"solution.json invalid JSON: {exc}")
+            solution = {}
 
     # 1. solution sources vs workspace files
     for entry in solution.get("sources") or []:
@@ -132,8 +147,17 @@ def main() -> int:
     local = {}
     result_path = task / "fast_eval" / "result.json"
     if result_path.is_file():
-        local = json.loads(result_path.read_text())
-        if local.get("status") != "passed":
+        try:
+            parsed_local = json.loads(result_path.read_text(encoding="utf-8", errors="replace"))
+            local = parsed_local if isinstance(parsed_local, dict) else {}
+        except (json.JSONDecodeError, OSError):
+            warnings.append("fast_eval/result.json is malformed JSON")
+            local = {}
+        local_cid = str(local.get("candidate_id") or "")
+        if local and candidate_id and local_cid and local_cid != candidate_id:
+            warnings.append("fast_eval/result.json belongs to an older candidate_id (re-run fast_iter.py run)")
+            local = {}
+        elif local and local.get("status") != "passed":
             warnings.append("latest local smoke did not pass")
     else:
         warnings.append("no fast_eval/result.json")

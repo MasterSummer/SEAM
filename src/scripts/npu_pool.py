@@ -161,6 +161,103 @@ def _default_fast_reserve(num_cards: int) -> int:
     return 2 if num_cards >= 4 else 0
 
 
+def kill_process_group(proc: subprocess.Popen, grace_s: float = 10.0) -> None:
+    """Terminate an entire child process group (SIGTERM -> grace -> SIGKILL)."""
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        pgid = None
+    if pgid is not None:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=max(0.5, float(grace_s)))
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    if pgid is not None:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+    else:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5.0)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def install_sigterm_exit() -> None:
+    """Convert SIGTERM into SystemExit(143) so context managers & finally blocks run cleanup."""
+    def _handler(_signum, _frame):
+        raise SystemExit(143)
+
+    try:
+        signal.signal(signal.SIGTERM, _handler)
+    except (ValueError, OSError):
+        pass
+
+
+def run_with_pg_timeout(
+    cmd: list[str],
+    *,
+    cwd: Path | str | None = None,
+    env: dict | None = None,
+    timeout: float | None = None,
+    capture_output: bool = True,
+    grace_s: float = 10.0,
+) -> tuple[int, str, str, bool]:
+    """Run command in its own process group; kill entire group on timeout OR SIGTERM/KeyboardInterrupt."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd) if cwd is not None else None,
+        env=env,
+        stdout=subprocess.PIPE if capture_output else None,
+        stderr=subprocess.PIPE if capture_output else None,
+        text=True if capture_output else None,
+        start_new_session=True,
+    )
+    timed_out = False
+    out_s = ""
+    err_s = ""
+    try:
+        if capture_output:
+            try:
+                out_s, err_s = proc.communicate(timeout=timeout)
+                rc = int(proc.returncode or 0)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                kill_process_group(proc, grace_s=grace_s)
+                try:
+                    out_s, err_s = proc.communicate(timeout=3.0)
+                except Exception:  # noqa: BLE001
+                    pass
+                rc = 124
+        else:
+            try:
+                rc = int(proc.wait(timeout=timeout))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                kill_process_group(proc, grace_s=grace_s)
+                rc = 124
+        return rc, out_s or "", err_s or "", timed_out
+    except BaseException:
+        if proc.poll() is None:
+            kill_process_group(proc, grace_s=min(5.0, grace_s))
+        raise
+
+
 @contextlib.contextmanager
 def acquire_npu(
     cards: list[int] | None = None,
@@ -190,53 +287,53 @@ def acquire_npu(
     slot_fd: int | None = None
     acquired_card: int | None = None
 
-    while True:
-        # 1. If this is a long 'full' job, first reserve a full-lane slot so fast jobs are never starved.
-        if use_full_slots:
-            for slot_i in range(max_full_slots):
-                slot_fd = _try_lock(_full_slot_path(pdir, slot_i))
-                if slot_fd is not None:
+    try:
+        while True:
+            # 1. If this is a long 'full' job, first reserve a full-lane slot so fast jobs are never starved.
+            if use_full_slots:
+                for slot_i in range(max_full_slots):
+                    slot_fd = _try_lock(_full_slot_path(pdir, slot_i))
+                    if slot_fd is not None:
+                        break
+                if slot_fd is None:
+                    if time.time() >= deadline:
+                        raise TimeoutError(f"timed out waiting for full-lane NPU slot ({max_full_slots} busy)")
+                    time.sleep(random.uniform(0.15, 0.5))
+                    continue
+
+            # 2. Try non-cooldown cards first (randomized order spreads wear evenly), then cooldown cards only if ALL are cooling.
+            order = list(card_list)
+            random.shuffle(order)
+            healthy_order = [c for c in order if get_card_cooldown_remaining(c, pdir) <= 0.0]
+            try_order = healthy_order if healthy_order else order
+
+            for cid in try_order:
+                fd = _try_lock(_card_lock_path(pdir, cid))
+                if fd is not None:
+                    card_fd = fd
+                    acquired_card = cid
+                    meta = {
+                        "card": cid,
+                        "kind": kind,
+                        "pid": os.getpid(),
+                        "owner": owner or Path(sys.argv[0]).name,
+                        "acquired_at": round(time.time(), 2),
+                    }
+                    _write_lock_meta(card_fd, meta)
+                    if slot_fd is not None:
+                        _write_lock_meta(slot_fd, meta)
                     break
-            if slot_fd is None:
-                if time.time() >= deadline:
-                    raise TimeoutError(f"timed out waiting for full-lane NPU slot ({max_full_slots} busy)")
-                time.sleep(random.uniform(0.15, 0.5))
-                continue
 
-        # 2. Try non-cooldown cards first (randomized order spreads wear evenly), then cooldown cards only if ALL are cooling.
-        order = list(card_list)
-        random.shuffle(order)
-        healthy_order = [c for c in order if get_card_cooldown_remaining(c, pdir) <= 0.0]
-        try_order = healthy_order if healthy_order else order
-
-        for cid in try_order:
-            fd = _try_lock(_card_lock_path(pdir, cid))
-            if fd is not None:
-                card_fd = fd
-                acquired_card = cid
-                meta = {
-                    "card": cid,
-                    "kind": kind,
-                    "pid": os.getpid(),
-                    "owner": owner or Path(sys.argv[0]).name,
-                    "acquired_at": round(time.time(), 2),
-                }
-                _write_lock_meta(card_fd, meta)
-                if slot_fd is not None:
-                    _write_lock_meta(slot_fd, meta)
+            if acquired_card is not None:
                 break
 
-        if acquired_card is not None:
-            break
+            # Release full-lane slot before sleeping so we never deadlock or hoard a slot without a card.
+            _release_fd(slot_fd)
+            slot_fd = None
+            if time.time() >= deadline:
+                raise TimeoutError(f"timed out after {timeout_s:.1f}s waiting for a free NPU from {card_list}")
+            time.sleep(random.uniform(0.15, 0.5))
 
-        # Release full-lane slot before sleeping so we never deadlock or hoard a slot without a card.
-        _release_fd(slot_fd)
-        slot_fd = None
-        if time.time() >= deadline:
-            raise TimeoutError(f"timed out after {timeout_s:.1f}s waiting for a free NPU from {card_list}")
-        time.sleep(random.uniform(0.15, 0.5))
-
-    try:
         yield acquired_card
     finally:
         _release_fd(card_fd)
@@ -333,24 +430,17 @@ def main() -> int:
         print("npu_pool.py run requires a command after --", file=sys.stderr)
         return 2
 
+    install_sigterm_exit()
     with acquire_npu(cards=cards, pool_dir=pdir, kind=args.kind, wait_timeout=args.wait_timeout, owner=args.owner) as card:
         env = os.environ.copy()
         env["ASCEND_RT_VISIBLE_DEVICES"] = str(card)
-        proc = subprocess.Popen(cmd, env=env, start_new_session=True)
-        try:
-            rc = proc.wait(timeout=args.cmd_timeout if args.cmd_timeout > 0 else None)
-            return int(rc)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                proc.wait(timeout=10)
-            except Exception:  # noqa: BLE001
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                    proc.wait(timeout=5)
-                except Exception:  # noqa: BLE001
-                    pass
-            return 124
+        rc, _, _, _ = run_with_pg_timeout(
+            cmd,
+            env=env,
+            timeout=args.cmd_timeout if args.cmd_timeout > 0 else None,
+            capture_output=False,
+        )
+        return int(rc)
 
 
 if __name__ == "__main__":

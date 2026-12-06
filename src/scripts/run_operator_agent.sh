@@ -237,11 +237,11 @@ write_run_json() {
   local ref_status="${2:-}"
   python3 - "$OUT/run.json" "$RUN_ID" "$TASK_NAME" "$ATTEMPTS" "$RC" "$DUR" \
     "$REVIEW_RC" "$BUILD_GATE" "$triage_dec" "$FULL_RC" "$FULL_DUR" \
-    "$WORKSPACE" "$ref_status" "$RESUME" "$EVAL_ONLY" "$REPAIR_ROUNDS_USED" <<'PY'
+    "$WORKSPACE" "$ref_status" "$RESUME" "$EVAL_ONLY" "$REPAIR_ROUNDS_USED" "${DSH_API_ERROR:-0}" <<'PY'
 import json, sys
 (
     path, run_id, task, attempts, rc, dur, review_rc, build_gate,
-    triage_dec, full_rc, full_dur, workspace, ref_status, resume, eval_only, repair_rounds_used,
+    triage_dec, full_rc, full_dur, workspace, ref_status, resume, eval_only, repair_rounds_used, dsh_api_error,
 ) = sys.argv[1:]
 data = {
     "run_id": run_id,
@@ -256,6 +256,7 @@ data = {
     "full_exit": int(full_rc),
     "full_duration_s": int(full_dur),
     "repair_rounds_used": int(repair_rounds_used),
+    "dsh_api_error": bool(int(dsh_api_error)),
     "resume": bool(int(resume)),
     "eval_only": bool(int(eval_only)),
     "workspace": workspace,
@@ -267,7 +268,19 @@ PY
 # Pre-flight Reference Audit (Idea 3): catch broken/NaN reference before burning budget.
 REF_AUDIT_STATUS="skipped"
 REF_AUDIT_RC=0
-if [[ "$SKIP_REF_AUDIT" != "1" && "$EVAL_ONLY" != "1" && ! -f "$WORKSPACE/task_card/reference_audit.json" ]]; then
+EXISTING_REF_STATUS=""
+if [[ -f "$WORKSPACE/task_card/reference_audit.json" ]]; then
+  EXISTING_REF_STATUS=$(python3 -c "import json; print(json.load(open('$WORKSPACE/task_card/reference_audit.json')).get('overall_status',''))" 2>/dev/null || echo "")
+fi
+NEED_REF_AUDIT=0
+if [[ "$SKIP_REF_AUDIT" != "1" && "$EVAL_ONLY" != "1" ]]; then
+  if [[ ! -f "$WORKSPACE/task_card/reference_audit.json" ]]; then
+    NEED_REF_AUDIT=1
+  elif [[ "$STRICT_REF_AUDIT" != "1" && "$EXISTING_REF_STATUS" == "timeout_inconclusive" ]]; then
+    NEED_REF_AUDIT=1
+  fi
+fi
+if [[ "$NEED_REF_AUDIT" == "1" ]]; then
   echo "pre-flight reference audit..." >> "$OUT/agent.log"
   set +e
   python3 "$REPO_ROOT/src/scripts/reference_audit.py" \
@@ -289,6 +302,7 @@ BUILD_GATE=0
 FULL_RC=2
 FULL_DUR=0
 REPAIR_ROUNDS_USED=0
+DSH_API_ERROR=0
 
 if [[ "$STRICT_REF_AUDIT" == "1" && ( "$REF_AUDIT_RC" -eq 2 || "$REF_AUDIT_STATUS" == "all_failed" ) ]]; then
   echo "early stop (strict): pre-flight reference audit failed on all sampled cases" >> "$OUT/agent.log"
@@ -358,6 +372,9 @@ RESUME MODE (continue from existing workspace — DO NOT restart from scratch):
 ${RESUME_NEXT_ACTION}
 "
 fi
+# Remove any prior attempt's triage.json so a timeout/crash in this attempt can NEVER
+# be mistaken for the previous attempt's decision by schedule_operator_runs.py.
+rm -f "$WORKSPACE/triage.json" "$OUT/dsh-last.log"
 
 if [[ "$DEVICE" == "auto" ]]; then
   NPU_LINE="NPU: auto (dynamic NPU pool: $NPU_POOL — fast_iter.py / kernel_eval.py / run_sanitizer.py lease a free card automatically; wrap any ad-hoc torch_npu command with 'python3 $REPO_ROOT/src/scripts/npu_pool.py run -- <cmd>')"
@@ -488,15 +505,21 @@ run_dsh_with_transport_retry() {
   local init_prompt="$2"
   local phase_deadline="${3:-$DEADLINE}"
   local retries_here=0
-  local log_offset
+  local log_offset tail_slice
+  DSH_API_ERROR=0
   log_offset=$(wc -c < "$OUT/agent.log" 2>/dev/null | tr -d ' ' || echo 0)
   run_dsh_once "$init_timeout" "$init_prompt"
 
+  # Capture latest dsh output slice safely without pipefail+SIGPIPE on grep -q
+  tail_slice=$(tail -c +$((log_offset + 1)) "$OUT/agent.log" 2>/dev/null | tail -n 80 || true)
+  printf '%s\n' "$tail_slice" > "$OUT/dsh-last.log"
+
   # In-place retry on transient API/transport disconnects (scoped ONLY to the latest dsh log slice!)
   while [[ "$RC" -ne 0 && "$RC" -ne 124 && "$retries_here" -lt "$MAX_TRANSPORT_RETRIES" ]]; do
-    if ! tail -c +$((log_offset + 1)) "$OUT/agent.log" 2>/dev/null | tail -n 80 | grep -Eqi "transport|connection error|stream idle|request timed out|rate_limit|429|connection reset|bad gateway"; then
+    if ! grep -Eqi "transport|connection error|stream idle|request timed out|rate_limit|429|connection reset|bad gateway" <<<"$tail_slice"; then
       break
     fi
+    DSH_API_ERROR=1
     REMAIN=$(( phase_deadline - $(date +%s) ))
     if (( REMAIN <= 300 )); then
       break
@@ -538,7 +561,16 @@ TRETRY
     } > "$tretry_prompt"
     log_offset=$(wc -c < "$OUT/agent.log" 2>/dev/null | tr -d ' ' || echo 0)
     run_dsh_once "$REMAIN" "$tretry_prompt"
+    tail_slice=$(tail -c +$((log_offset + 1)) "$OUT/agent.log" 2>/dev/null | tail -n 80 || true)
+    printf '%s\n' "$tail_slice" > "$OUT/dsh-last.log"
   done
+  if [[ "$RC" -eq 0 ]]; then
+    DSH_API_ERROR=0
+  elif [[ "$RC" -ne 124 ]] && grep -Eqi "transport|connection error|stream idle|request timed out|rate_limit|429|connection reset|bad gateway" <<<"$tail_slice"; then
+    DSH_API_ERROR=1
+  else
+    DSH_API_ERROR=0
+  fi
 }
 
 START=$(date +%s)
@@ -629,6 +661,11 @@ run_final_eval_and_diagnose() {
       >> "$OUT/agent.log" 2>&1 || BUILD_GATE=$?
   fi
 
+  local pre_fb_lines=0
+  if [[ -f "$WORKSPACE/final-feedback.jsonl" ]]; then
+    pre_fb_lines=$(wc -l < "$WORKSPACE/final-feedback.jsonl" 2>/dev/null | tr -d ' ' || echo 0)
+  fi
+  local full_ran=0
   if [[ -z "$FINAL_SOLUTION" ]]; then
     echo "final full skipped: solution.json missing" >> "$OUT/agent.log"
     FULL_RC=2
@@ -636,6 +673,7 @@ run_final_eval_and_diagnose() {
     echo "final full blocked: final build gate failed on $FINAL_SOLUTION" >> "$OUT/agent.log"
     FULL_RC=4
   else
+    full_ran=1
     echo "final authoritative full eval (suite_timeout=${FULL_TIMEOUT}s, workload_timeout=${WORKLOAD_TIMEOUT}s, solution=$FINAL_SOLUTION)..." >> "$OUT/agent.log"
     FULL_START=$(date +%s)
     set +e
@@ -656,12 +694,20 @@ run_final_eval_and_diagnose() {
   # build_gate, duration_s, and full_exit accurately!
   write_run_json "" "$REF_AUDIT_STATUS"
 
+  local post_fb_lines=0
   if [[ -f "$WORKSPACE/final-feedback.jsonl" ]]; then
+    post_fb_lines=$(wc -l < "$WORKSPACE/final-feedback.jsonl" 2>/dev/null | tr -d ' ' || echo 0)
+  fi
+  if [[ "$full_ran" == "1" && "$post_fb_lines" -gt "$pre_fb_lines" ]]; then
     python3 "$REPO_ROOT/src/scripts/replay_full.py" \
       --task "$WORKSPACE" \
+      --device "$DEVICE" \
       --feedback "$WORKSPACE/final-feedback.jsonl" \
       --output "$WORKSPACE/replay.json" >> "$OUT/agent.log" 2>&1 || true
     IS_PASS=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/final-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; print(1 if e.get('metrics',{}).get('operator_passed') else 0)" 2>/dev/null || echo 0)
+  else
+    IS_PASS=0
+    rm -f "$WORKSPACE/replay.json"
   fi
 
   # Run Diagnostic Subagent on ANY non-passed outcome (including build-gate failure & timeout).

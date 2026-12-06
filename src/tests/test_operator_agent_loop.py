@@ -120,17 +120,13 @@ def test_fast_iter_build_failure_exits_nonzero_and_does_not_copy_stale_so(tmp_pa
 
     fi = _load_script("fast_iter")
 
-    class FakeProc:
-        returncode = 2
-        stdout = "error: undeclared identifier"
-
-    monkeypatch.setattr(fi.subprocess, "run", lambda *a, **kw: FakeProc())
+    monkeypatch.setattr(fi, "run_with_pg_timeout", lambda *a, **kw: (2, "error: undeclared identifier", "", False))
     res = fi.build(task, staged, jobs=2)
     assert res["status"] == "failed"
     assert res["exit_code"] == 2
     assert res["kernel"] is None
-    # Stale libkernel.so must NOT overwrite kernel.so on failed build
-    assert (staged / "kernel.so").read_bytes() == b"PREVIOUS_SO"
+    # Stale kernel.so must be unlinked so a failed build can never silently execute an older binary
+    assert not (staged / "kernel.so").exists()
 
 
 def test_kernel_eval_fault_kernel_attribution_not_environment():
@@ -1354,16 +1350,16 @@ def test_fast_iter_corrupt_cmake_recovery_and_live_507015_auto_sanitizer(tmp_pat
 
     boot_called = []
 
-    def fake_run(cmd, cwd=None, stdout=None, stderr=None, text=None):
-        return subprocess.CompletedProcess(cmd, returncode=2, stdout=zh_err)
+    def fake_pg_run(cmd, cwd=None, env=None, timeout=None, capture_output=True, grace_s=10.0):
+        return (2, zh_err, "", False)
 
-    def fake_bootstrap(t):
+    def fake_bootstrap(t, timeout=900, solution=""):
         boot_called.append(t)
         (staged / "kernel.so").write_bytes(b"recovered-so")
         (task / "fast_bootstrap.log").write_text("ok\n", encoding="utf-8")
         return {"status": "success"}
 
-    monkeypatch.setattr(fi.subprocess, "run", fake_run)
+    monkeypatch.setattr(fi, "run_with_pg_timeout", fake_pg_run)
     monkeypatch.setattr(fi, "bootstrap", fake_bootstrap)
     res = fi.build(task, staged, jobs=4)
     assert res["status"] == "success"
@@ -1375,7 +1371,7 @@ def test_fast_iter_corrupt_cmake_recovery_and_live_507015_auto_sanitizer(tmp_pat
         task, "u-1", 0, {"ascend_codes": ["507015"]}, {"stage": "reference", "error": "507015"}
     ) is None
 
-    def fake_san_run(cmd, capture_output=True, text=True, timeout=None):
+    def fake_san_run(cmd, cwd=None, env=None, timeout=None, capture_output=True, grace_s=10.0):
         out_idx = cmd.index("--output") + 1
         Path(cmd[out_idx]).parent.mkdir(parents=True, exist_ok=True)
         Path(cmd[out_idx]).write_text(json.dumps({
@@ -1389,9 +1385,9 @@ def test_fast_iter_corrupt_cmake_recovery_and_live_507015_auto_sanitizer(tmp_pat
             "first_error": "illegal write of size 1",
             "summary_lines": ["ERROR: illegal write of size 1 at op_kernel/ffn.cpp:88"],
         }), encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+        return (0, "", "", False)
 
-    monkeypatch.setattr(fi.subprocess, "run", fake_san_run)
+    monkeypatch.setattr(fi, "run_with_pg_timeout", fake_san_run)
     san = fi.maybe_run_auto_sanitizer(
         task, "FFN-003", 0, {"ascend_codes": ["507015"]}, {"stage": "candidate", "error": "507015"}, timeout=60
     )
@@ -2144,6 +2140,207 @@ def test_fast_iter_bisect_and_replay_size_boundary(tmp_path: Path, monkeypatch):
     assert captured and all(c["vis"] == "3" and "npu-kernelbench/src" in c["pyp"] and c["t"] == 420 for c in captured)
     restored = [json.loads(ln) for ln in (ws / "fast_eval" / "workload.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert len(restored) == len(workloads)
+
+
+def test_pipeline_audit_sigpipe_transport_stale_feedback_and_triage_guards(tmp_path: Path):
+    ta = _load_script("triage_agent")
+    sched = _load_script("schedule_operator_runs")
+    npu = _load_script("npu_pool")
+
+    # 1. SIGPIPE regression: large (>150KB) dsh output containing TRANSPORT error must STILL retry under pipefail
+    task_dir = tmp_path / "BigLogOp"
+    _make_sample_task(task_dir)
+    kb_dir = tmp_path / "kb"
+    kb_dir.mkdir()
+    out_dir = tmp_path / "out_sigpipe"
+    ws = out_dir / "workspace"
+    _make_sample_task(ws)
+    # Seed a STALE final-feedback.jsonl claiming operator_passed=True!
+    (ws / "final-feedback.jsonl").write_text(
+        json.dumps({"metrics": {"operator_passed": True, "passed_workloads": 50, "total_workloads": 50}}) + "\n",
+        encoding="utf-8",
+    )
+
+    fake_bin = tmp_path / "fakebin_sp"
+    fake_bin.mkdir()
+    cnt = tmp_path / "cnt_sp.txt"
+    (fake_bin / "timeout").write_text(
+        "#!/usr/bin/env bash\nwhile [[ \"$1\" == -* ]]; do shift; done\nshift\nexec \"$@\"\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "timeout").chmod(0o755)
+    # Call 1 prints TRANSPORT error THEN >150KB of JSON padding inside the last 80 lines (triggers SIGPIPE in old pipe!)
+    # Call 2 exits 0 WITHOUT writing solution.json (so FULL_RC=2 must NOT falsely mark IS_PASS=1 from stale final-feedback!)
+    (fake_bin / "dsh").write_text(
+        "#!/usr/bin/env bash\n"
+        f"N=0; [[ -f \"{cnt}\" ]] && N=$(cat \"{cnt}\")\n"
+        "N=$((N + 1))\n"
+        f"echo \"$N\" > \"{cnt}\"\n"
+        "if [[ \"$N\" -eq 1 ]]; then\n"
+        "  echo 'dsh: TRANSPORT: Connection error.' >&2\n"
+        "  python3 -c 'for i in range(40): print(\"X\" * 5000)'\n"
+        "  exit 1\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "dsh").chmod(0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["CHUANGZHI_KEY"] = "dummy-key"
+    env["SEAM_TMPDIR"] = str(tmp_path / "tmp")
+    env["UV_CACHE_DIR"] = str(tmp_path / "uv")
+    env["PIP_CACHE_DIR"] = str(tmp_path / "pip")
+    env["MODELSCOPE_CACHE"] = str(tmp_path / "ms")
+    env["SEAM_ASCENDC_KB"] = str(tmp_path / "kb_sp.sqlite")
+    env["SEAM_TRANSPORT_BACKOFF_S"] = "0"
+
+    proc = subprocess.run(
+        [
+            "bash", str(SCRIPTS_DIR / "run_operator_agent.sh"),
+            str(task_dir), str(kb_dir),
+            "--target-soc", "Ascend910B3", "--device", "0",
+            "--operator-output-dir", str(out_dir),
+            "--run-id", "test-sigpipe",
+            "--resume", "--task-budget", "3600", "--repair-rounds", "0",
+            "--skip-ref-audit", "--no-diagnose-agent", "--no-triage-agent", "--no-sanitize",
+        ],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    assert int(cnt.read_text(encoding="utf-8").strip()) >= 2  # transport retry actually fired!
+    assert (out_dir / "dsh-last.log").is_file()
+    # Stale final-feedback.jsonl MUST NOT cause false triage='done' when FULL_RC=2 (no solution)
+    triage_out = json.loads((ws / "triage.json").read_text(encoding="utf-8"))
+    assert triage_out["decision"] != "done"
+
+    # 2. Triage pooled input_gen + api_hit guards + safe int parsing
+    # Pooled mode (card_healthy=None) + input_gen -> stop (so scheduler activates NPU_KB_INPUT_CPU=0!)
+    ev_pool_ig = {
+        "operator_passed": False,
+        "diagnosis_fault_stage": "input_gen",
+        "attribution": "environment",
+        "card_probe": {"probed": False, "card": None, "healthy": None},
+    }
+    assert ta.deterministic_triage(ev_pool_ig)["decision"] == "stop"
+
+    # Scheduler also handles pooled input_gen even if decision came as retry_clean_card
+    st_ig = sched.TaskState("level4", "Flux", tmp_path / "flux", attempts=1, total_budget_used=1000)
+    a_ig, n_ig = sched.decide_followup(
+        st_ig,
+        {"decision": "retry_clean_card", "extra_budget_s": "3600s",
+         "evidence": {"diagnosis_fault_stage": "input_gen", "solution": False, "card_probe": {"healthy": None}}},
+        card=-1, max_resumes=1, max_total_budget=21600, default_extra_budget=3600,
+    )
+    assert a_ig == "requeue" and n_ig is not None and n_ig.disable_input_cpu is True
+
+    # 124 timeout with 'transport retry' text in log must NOT be misclassified as retry_api
+    ev_124 = {
+        "operator_passed": False,
+        "agent_exit": 124,
+        "dsh_api_error": False,
+        "solution": False,
+        "notes_bytes": 0,
+        "_log_tail": "transport retry 1/5: previous dsh exited rc=1",
+        "_dsh_tail": "",
+    }
+    assert ta.deterministic_triage(ev_124)["decision"] == "stop"
+
+    # Resumed partial solution (full_passed=40) dying on API outage -> retry_api (NOT burning repair resume)
+    ev_partial_api = {
+        "operator_passed": False,
+        "agent_exit": 1,
+        "dsh_api_error": True,
+        "solution": True,
+        "full_passed": 40,
+        "full_total": 50,
+    }
+    assert ta.deterministic_triage(ev_partial_api)["decision"] == "retry_api"
+
+    # 3. run_with_pg_timeout kills child group cleanly on timeout
+    rc, _o, _e, to = npu.run_with_pg_timeout([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.3, grace_s=0.5)
+    assert to is True and rc == 124
+
+
+def test_pipeline_audit_explain_diagnose_replay_task_card_and_review(tmp_path: Path):
+    import torch
+
+    ef = _load_script("explain_failure")
+    da = _load_script("diagnose_agent")
+    rf = _load_script("replay_full")
+    mtc = _load_script("make_task_card")
+    fp = _load_script("fast_probe")
+    rs = _load_script("run_sanitizer")
+
+    # 1. diagnose_agent never lets probe input_gen override E3_numerical
+    d_num = da._deterministic_diagnosis({
+        "class": "E3_numerical",
+        "reason": "45 INCORRECT_NUMERICAL",
+        "first_failure": {"uuid": "u1", "status": "INCORRECT_NUMERICAL", "stage": "input_gen"},
+    })
+    assert d_num["fault_stage"] == "candidate_numerical"
+
+    # 2. pass_vs_fail_diff excludes untested missing_workloads on incomplete final eval
+    ws = tmp_path / "PartialFull"
+    _make_sample_task(ws)
+    mtc.make_card(ws, ws / "task_card")
+    diff = ef.pass_vs_fail_diff(ws, {
+        "feedback_source": "final",
+        "tested_uuids": [],
+        "missing_workloads": ["u-large", "u-empty", "u-nonlast", "u-tail", "u-med"],
+        "failures": [{"workload": "u-tiny", "status": "RUNTIME_ERROR"}],
+    })
+    assert diff["passed_count"] == 0 and diff["failed_count"] == 1
+
+    # 3. replay_full routes to build FIRST when build_gate failed even if stale replay.json has failed_uuids
+    out_root = tmp_path / "BuildBroken"
+    bws = out_root / "workspace"
+    (bws / "analysis").mkdir(parents=True)
+    (out_root / "run.json").write_text(json.dumps({"build_gate": 1}), encoding="utf-8")
+    (bws / "replay.json").write_text(json.dumps({"failed_uuids": ["old-u1"]}), encoding="utf-8")
+    (bws / "analysis" / "diagnosis.json").write_text(json.dumps({"fault_stage": "build", "root_cause": "DataCopyPad 4-arg"}), encoding="utf-8")
+    (bws / "analysis" / "evidence.json").write_text(json.dumps({"class": "E0_build", "build_error": {"file": "k.cpp", "line": 42, "message": "err"}}), encoding="utf-8")
+    na = rf.format_next_action_prompt(bws, REPO_ROOT, device="auto")
+    assert "fast_iter.py build" in na and "old-u1" not in na
+
+    # 4. make_task_card resolves symbolic axes-based L4 workloads
+    l4_def = {
+        "name": "ChunkKda",
+        "inputs": {"q": {"shape": ["B", "S", "H", "D"], "dtype": "float16"}},
+        "outputs": {"o": {"shape": ["B", "S", "H", "D"], "dtype": "float16"}},
+    }
+    l4_wl = {"uuid": "kda-1", "axes": {"B": 2, "S": 128, "H": 4, "D": 65}, "inputs": {}}
+    c_info = mtc.classify(l4_wl, definition=l4_def)
+    assert c_info["max_numel"] == 2 * 128 * 4 * 65
+    assert c_info["tail"] is True  # 65 * 2 bytes = 130 % 32 != 0
+    assert c_info["dtypes"] == ["float16"] and c_info["ranks"] == [4]
+
+    # 5. fast_probe catches +inf vs -inf sign mismatch
+    c_t = torch.tensor([float("inf"), 1.0])
+    r_t = torch.tensor([float("-inf"), 1.0])
+    err_sum = fp.summarize_tensor_error([c_t], [r_t], atol=1e-3, rtol=1e-3)[0]
+    assert err_sum["mismatch_count"] == 1 and err_sum["max_error_coord"] == [0]
+
+    # 6. patch_cmake_for_debug injects -g into multiline/commented ascendc_compile_options even if host -g exists
+    cm = "add_compile_options(-g)\nascendc_compile_options(kernel\n  -O2 # opt\n)\n"
+    patched = rs.patch_cmake_for_debug(cm)
+    assert "\n  -g)" in patched
+
+    # 7. review_solution handles malformed solution.json + stale candidate_id in fast_eval/result.json
+    rws = tmp_path / "RevOp"
+    (rws / "op_kernel").mkdir(parents=True)
+    (rws / "fast_eval").mkdir(parents=True)
+    (rws / "solution.json").write_text("{broken json", encoding="utf-8")
+    (rws / "fast_eval" / "result.json").write_text(json.dumps({"status": "passed", "candidate_id": "oldhash", "tested_uuids": ["u1"]}), encoding="utf-8")
+    p_rev = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "review_solution.py"), "--task", str(rws), "--output", str(rws / "review.json")],
+        capture_output=True, text=True, check=False,
+    )
+    assert p_rev.returncode == 1
+    rev_data = json.loads((rws / "review.json").read_text(encoding="utf-8"))
+    assert any("invalid JSON" in c for c in rev_data["critical"])
+
 
 
 

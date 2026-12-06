@@ -22,7 +22,18 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
-from npu_pool import npu_lease  # noqa: E402
+from npu_pool import install_sigterm_exit, npu_lease, run_with_pg_timeout  # noqa: E402
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
 
 DEFAULT_VENV_PYTHON = "/home/yiding/npu-kernelbench/.venv/bin/python"
 PYTHON = os.environ.get(
@@ -81,8 +92,11 @@ def _select_workloads(task: Path, limit: int, workloads_arg: str, audit_all: boo
         if len(all_workloads) > 1:
             selected.append(("last", all_workloads[-1]))
     if limit > 0 and len(selected) > limit:
-        # Always preserve first (tiny) and last (largest) when truncating
-        selected = selected[: limit - 1] + [selected[-1]]
+        if limit == 1:
+            selected = selected[:1]
+        else:
+            # Always preserve first (tiny) and last (largest) when truncating
+            selected = selected[: limit - 1] + [selected[-1]]
     return selected
 
 
@@ -264,51 +278,16 @@ def run_audit(
                 self_path,
                 "--task", str(task),
                 "--device", str(actual_device),
-                "--worker-case", json.dumps(workload, ensure_ascii=False),
+                "--worker-uuid", uid,
             ]
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(task),
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=max(10, int(per_case_timeout)),
-                )
-                parsed = None
-                for line in reversed(proc.stdout.splitlines()):
-                    line = line.strip()
-                    if line.startswith("{"):
-                        try:
-                            parsed = json.loads(line)
-                            break
-                        except json.JSONDecodeError:
-                            continue
-                if parsed is None:
-                    err = (proc.stderr or proc.stdout or f"worker exited {proc.returncode}")[-500:]
-                    if "No module named" in err and ("npu_kernelbench" in err or "torch" in err):
-                        return {
-                            "overall_status": "skipped",
-                            "reason": f"missing runtime dependency: {err.splitlines()[-1][:200]}",
-                            "audited": 0,
-                            "ok_count": 0,
-                            "flagged_uuids": [],
-                            "cases": [],
-                        }
-                    parsed = {
-                        "uuid": uid,
-                        "status": "reference_error",
-                        "stage": "unknown",
-                        "duration_s": 0.0,
-                        "has_nan": False,
-                        "has_inf": False,
-                        "outputs": [],
-                        "error": err,
-                    }
-                parsed["reason"] = reason
-                cases.append(parsed)
-            except subprocess.TimeoutExpired:
+            rc, out_s, err_s, timed_out = run_with_pg_timeout(
+                cmd,
+                cwd=task,
+                env=env,
+                timeout=max(10, int(per_case_timeout)),
+                capture_output=True,
+            )
+            if timed_out:
                 cases.append({
                     "uuid": uid,
                     "reason": reason,
@@ -320,6 +299,39 @@ def run_audit(
                     "outputs": [],
                     "error": f"reference audit timed out after {per_case_timeout}s",
                 })
+                continue
+            parsed = None
+            for line in reversed((out_s or "").splitlines()):
+                line = line.strip()
+                if line.startswith("{"):
+                    try:
+                        parsed = json.loads(line)
+                        break
+                    except json.JSONDecodeError:
+                        continue
+            if parsed is None:
+                err = (err_s or out_s or f"worker exited {rc}")[-500:]
+                if "No module named" in err and ("npu_kernelbench" in err or "torch" in err):
+                    return {
+                        "overall_status": "skipped",
+                        "reason": f"missing runtime dependency: {err.splitlines()[-1][:200]}",
+                        "audited": 0,
+                        "ok_count": 0,
+                        "flagged_uuids": [],
+                        "cases": [],
+                    }
+                parsed = {
+                    "uuid": uid,
+                    "status": "reference_error",
+                    "stage": "unknown",
+                    "duration_s": 0.0,
+                    "has_nan": False,
+                    "has_inf": False,
+                    "outputs": [],
+                    "error": err,
+                }
+            parsed["reason"] = reason
+            cases.append(parsed)
 
     return classify_audit_cases(cases)
 
@@ -439,19 +451,38 @@ def render_markdown(report: dict) -> str:
 
 
 def main() -> int:
+    install_sigterm_exit()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", required=True)
     parser.add_argument("--device", default="0", help="NPU device id or 'auto' for dynamic pool")
-    parser.add_argument("--limit", type=int, default=int(os.environ.get("SEAM_REF_AUDIT_LIMIT", "4")))
-    parser.add_argument("--per-case-timeout", type=int, default=int(os.environ.get("SEAM_REF_AUDIT_TIMEOUT", "180")))
+    parser.add_argument("--limit", type=int, default=_env_int("SEAM_REF_AUDIT_LIMIT", 4))
+    parser.add_argument("--per-case-timeout", type=int, default=_env_int("SEAM_REF_AUDIT_TIMEOUT", 180))
     parser.add_argument("--workloads", default="")
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--kernelbench-root", default="/home/yiding/npu-kernelbench")
     parser.add_argument("--output", default="")
     parser.add_argument("--worker-case", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--worker-uuid", default="", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     task = Path(args.task).expanduser().resolve()
+    if args.worker_uuid:
+        wl_line = ""
+        for ln in (task / "workload.jsonl").read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                if str(json.loads(ln).get("uuid")) == args.worker_uuid:
+                    wl_line = ln
+                    break
+            except json.JSONDecodeError:
+                continue
+        if not wl_line:
+            print(json.dumps({"uuid": args.worker_uuid, "status": "input_gen_error", "stage": "input_gen", "error": "uuid not found in workload.jsonl"}, ensure_ascii=False), flush=True)
+            return 0
+        result = _worker_run_one(task, wl_line, "npu:0")
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        return 0
     if args.worker_case:
         result = _worker_run_one(task, args.worker_case, "npu:0")
         print(json.dumps(result, ensure_ascii=False), flush=True)

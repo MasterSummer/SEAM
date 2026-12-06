@@ -262,12 +262,13 @@ def summarize_tensor_error(
 
             abs_diff = (c - r).abs()
             tol = atol + rtol * r.abs()
-            mismatch = (abs_diff > tol) | (c_nan != r_nan) | (c_inf != r_inf)
+            inf_sign_bad = c_inf & r_inf & (torch.sign(c) != torch.sign(r))
+            mismatch = (abs_diff > tol) | (c_nan != r_nan) | (c_inf != r_inf) | inf_sign_bad
             if max_error_cap is not None:
                 mismatch = mismatch | (abs_diff > float(max_error_cap))
 
             # Always locate the worst error (NaN/Inf mismatch first, else max finite abs_diff)
-            nan_inf_bad = (c_nan != r_nan) | (c_inf != r_inf)
+            nan_inf_bad = (c_nan != r_nan) | (c_inf != r_inf) | inf_sign_bad
             if bool(nan_inf_bad.any().item()):
                 max_flat = int(torch.nonzero(nan_inf_bad.reshape(-1), as_tuple=False)[0].item())
                 probe_max_abs = float("nan")
@@ -446,10 +447,10 @@ def main() -> int:
     )
     evaluator = DefaultEvaluator()
     for workload in workloads:
-        if workload.uuid in checks:
-            workload = workload.model_copy(update={"tolerance": ToleranceSpec(**checks[workload.uuid])})
         stage = "input_gen"
         try:
+            if checks.get(workload.uuid):
+                workload = workload.model_copy(update={"tolerance": ToleranceSpec(**checks[workload.uuid])})
             inputs = None
             if callable(prepare):
                 inputs = prepare(workload, "npu:0", config.seed)
@@ -472,9 +473,9 @@ def main() -> int:
                 _npu_sync()
 
             ref_tensors = [
-                baseline.outputs[k] for k in output_keys
-                if isinstance(baseline.outputs, dict) and k in baseline.outputs and torch.is_tensor(baseline.outputs[k])
-            ] if isinstance(baseline.outputs, dict) else []
+                t for t in _normalize_outputs(baseline.outputs, output_keys)
+                if torch.is_tensor(t)
+            ]
             reference_outputs = [
                 {"shape": list(t.shape), "dtype": str(t.dtype).replace("torch.", "")}
                 for t in ref_tensors
@@ -495,15 +496,16 @@ def main() -> int:
                     _write_gm_map(gm_map_path, gm_state)
                 try:
                     val = fn(*args, **kwargs)
+                    norm = _normalize_outputs(val, output_keys)
+                    # Record output GM pointers BEFORE _npu_sync() so async 507015/OOB crashes still map outputs!
+                    if gm_map_path:
+                        out_entries = collect_gm_entries(list(norm), output_keys, role="output")
+                        gm_state["entries"] = list(gm_state["entries"]) + out_entries
+                        _write_gm_map(gm_map_path, gm_state)
                     _npu_sync()
                 except Exception as exc:  # noqa: BLE001
                     captured["error"] = f"{type(exc).__name__}: {exc}"[:300]
                     raise
-                norm = _normalize_outputs(val, output_keys)
-                if gm_map_path:
-                    out_entries = collect_gm_entries(list(norm), output_keys, role="output")
-                    gm_state["entries"] = list(gm_state["entries"]) + out_entries
-                    _write_gm_map(gm_map_path, gm_state)
                 captured["tensors"] = [t.detach().cpu() for t in norm if torch.is_tensor(t)]
                 captured["outputs"] = [
                     {"shape": list(t.shape), "dtype": str(t.dtype).replace("torch.", "")}

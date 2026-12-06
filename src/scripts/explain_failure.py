@@ -11,6 +11,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from npu_pool import run_with_pg_timeout  # noqa: E402
+
 ERROR_RE = re.compile(r"(?P<file>[^\s:]+\.(?:cpp|cc|cxx|h|hpp)):(?P<line>\d+)(?::(?P<col>\d+))?:\s*(?P<msg>.+)")
 FAULT_KERNEL_RE = re.compile(r"(?:fault\s+)?kernel_name\s*=\s*([A-Za-z0-9_.-]+)", re.IGNORECASE)
 GLOBAL_KERNEL_ENTRY_RE = re.compile(r"__global__\s+__aicore__\s+void\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
@@ -77,15 +82,51 @@ def last_jsonl(path: Path) -> dict:
     return result
 
 
+def _file_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime if path.is_file() else 0.0
+    except OSError:
+        return 0.0
+
+
 def load_active_feedback(task: Path) -> tuple[str, dict]:
-    """Load the most authoritative available feedback (final > feedback.jsonl > fast_eval)."""
-    final = last_jsonl(task / "final-feedback.jsonl")
+    """Load the most authoritative fresh feedback (final unless newer feedback/local exists)."""
+    final_path = task / "final-feedback.jsonl"
+    fb_path = task / "feedback.jsonl"
+    local_path = task / "fast_eval" / "result.json"
+
+    final = last_jsonl(final_path)
+    fb = last_jsonl(fb_path)
+    local = read_json(local_path)
+
+    # Prefer final-feedback.jsonl unless a newer mid-run feedback/local result was produced
+    # after final-feedback.jsonl (e.g. mid-session diagnosis during Repair Round 1 or --resume).
+    final_mt = _file_mtime(final_path)
+    fb_mt = _file_mtime(fb_path)
+    local_mt = _file_mtime(local_path)
+
+    if final and final_mt >= fb_mt and final_mt >= local_mt:
+        return "final", final
+    if fb and fb_mt >= local_mt and fb_mt > final_mt:
+        return str(fb.get("kind") or "feedback"), fb
+    if local and local_mt > final_mt:
+        return "local_smoke", {
+            "kind": "local_smoke",
+            "status": local.get("status"),
+            "summary": f"local smoke {local.get('passed', 0)}/{local.get('tested', 0)} passed",
+            "attribution": "local",
+            "metrics": {
+                "statuses": local.get("statuses") or {},
+                "tested_uuids": local.get("tested_uuids") or [],
+                "passed_workloads": local.get("passed", 0),
+                "total_workloads": local.get("tested", 0),
+            },
+            "failures": local.get("failures") or [],
+        }
     if final:
         return "final", final
-    fb = last_jsonl(task / "feedback.jsonl")
     if fb:
         return str(fb.get("kind") or "feedback"), fb
-    local = read_json(task / "fast_eval" / "result.json")
     if local:
         return "local_smoke", {
             "kind": "local_smoke",
@@ -104,19 +145,30 @@ def load_active_feedback(task: Path) -> tuple[str, dict]:
 
 
 def evidence(task: Path) -> dict:
-    run = read_json(task.parent / "run.json")
+    run_path = task.parent / "run.json"
+    run = read_json(run_path)
     source_kind, active = load_active_feedback(task)
     metrics = active.get("metrics", {}) or {}
     failures = active.get("failures") or []
     local = read_json(task / "fast_eval" / "result.json")
     ref_audit = read_json(task / "task_card" / "reference_audit.json")
     notes = task / "notes.md"
+    # Ignore stale run.json build_gate from a previous attempt if a newer kernel.so was built since run.json
+    run_build_gate = run.get("build_gate")
+    kernel_so = task / "fast_build" / "kernel.so"
+    if run_build_gate not in (None, 0) and _file_mtime(kernel_so) > _file_mtime(run_path):
+        run_build_gate = 0
+    if source_kind == "final":
+        tested_uuids = metrics.get("tested_uuids") or []
+    else:
+        tested_uuids = metrics.get("tested_uuids") or local.get("tested_uuids") or []
+    missing_workloads = (metrics.get("coverage") or {}).get("missing_workloads") or []
     return {
         "task": run.get("task") or task.parent.name,
         "feedback_source": source_kind,
         "agent_exit": run.get("agent_exit"),
         "duration_s": run.get("agent_duration_s"),
-        "build_gate": run.get("build_gate"),
+        "build_gate": run_build_gate,
         "full_exit": run.get("full_exit"),
         "summary": active.get("summary"),
         "attribution": active.get("attribution"),
@@ -130,7 +182,8 @@ def evidence(task: Path) -> dict:
         "reference_flagged_uuids": ref_audit.get("flagged_uuids") or [],
         "failure_count": len(failures),
         "failures": failures,
-        "tested_uuids": metrics.get("tested_uuids") or local.get("tested_uuids") or [],
+        "tested_uuids": tested_uuids,
+        "missing_workloads": missing_workloads,
     }
 
 
@@ -140,11 +193,11 @@ def parse_build_error(task: Path) -> dict:
         task / "fast_build" / "fast-build.log",
         task / "fast_build" / "cmake_compile.log",
     ]
-    candidates += sorted(task.glob("evaluations/*/stderr.log"), reverse=True)
-    candidates += sorted(task.glob("evaluations/*/stdout.log"), reverse=True)
-    for path in candidates:
-        if not path.is_file():
-            continue
+    candidates += list(task.glob("evaluations/*/stderr.log"))
+    candidates += list(task.glob("evaluations/*/stdout.log"))
+    existing = [p for p in candidates if p.is_file()]
+    existing.sort(key=lambda p: _file_mtime(p), reverse=True)
+    for path in existing:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         for index, line in enumerate(lines):
             match = ERROR_RE.search(line)
@@ -425,6 +478,7 @@ def run_conditional_sanitizer(
     if not script.is_file() or not uuid:
         return {}
     out_json = out_dir / "sanitizer.json"
+    out_json.unlink(missing_ok=True)
     cmd = [
         sys.executable, str(script),
         "--task", str(task),
@@ -435,10 +489,20 @@ def run_conditional_sanitizer(
         "--output", str(out_json),
     ]
     try:
-        subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 30)
+        rc, _out_s, err_s, timed_out = run_with_pg_timeout(
+            cmd,
+            cwd=task,
+            timeout=max(60, int(timeout) + 180),
+            capture_output=True,
+        )
+        if timed_out and not out_json.is_file():
+            return {"available": False, "status": "timeout", "error": f"sanitizer wrapper timed out after {timeout + 180}s"}
     except Exception as exc:  # noqa: BLE001
         return {"available": False, "status": "error", "error": f"{type(exc).__name__}: {exc}"}
-    return read_json(out_json)
+    data = read_json(out_json)
+    if not data and rc != 0:
+        return {"available": False, "status": "error", "error": (err_s or f"run_sanitizer exited {rc}")[-300:]}
+    return data
 
 
 def pass_vs_fail_diff(task: Path, ev: dict) -> dict:
@@ -457,10 +521,11 @@ def pass_vs_fail_diff(task: Path, ev: dict) -> dict:
     if not failed_uuids:
         return {"patterns": []}
 
-    # Determine tested pool: either tested_uuids or all cases if full ran
+    # Determine tested pool: use tested_uuids when present, else for final eval exclude untested missing_workloads
     tested_pool = set(str(u) for u in (ev.get("tested_uuids") or []) if u)
     if not tested_pool and ev.get("feedback_source") == "final":
-        tested_pool = set(rows_by_uuid.keys())
+        missing = {str(u) for u in (ev.get("missing_workloads") or []) if u}
+        tested_pool = set(rows_by_uuid.keys()) - missing
     passed_uuids = (tested_pool - failed_uuids) & set(rows_by_uuid.keys())
     failed_rows = [rows_by_uuid[u] for u in failed_uuids if u in rows_by_uuid]
     passed_rows = [rows_by_uuid[u] for u in passed_uuids if u in rows_by_uuid]
@@ -543,16 +608,28 @@ def _tiny_uuid(task: Path) -> str:
 def probe_one(task: Path, uuid: str, device: int | str, timeout: int = 120) -> dict:
     if not uuid:
         return {}
+    # Isolate diagnostic probes into fast_eval_probe/ so we NEVER overwrite fast_eval/result.json or bisect.json!
+    probe_dir_name = "fast_eval_probe"
+    probe_res_path = task / probe_dir_name / "result.json"
+    probe_res_path.unlink(missing_ok=True)
     cmd = [
         _python_bin(), str(Path(__file__).with_name("fast_iter.py")), "run",
         "--task", str(task), "--workloads", uuid, "--limit", "1",
         "--device", str(device), "--timeout", str(timeout), "--isolate",
+        "--eval-dir", probe_dir_name,
     ]
     try:
-        subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 30)
+        rc, out_s, err_s, timed_out = run_with_pg_timeout(
+            cmd,
+            cwd=task,
+            timeout=max(60, int(timeout) + 60),
+            capture_output=True,
+        )
+        if timed_out and not probe_res_path.is_file():
+            return {"uuid": uuid, "status": "TIMEOUT", "error": f"probe timed out after {timeout + 60}s"}
     except Exception as exc:  # noqa: BLE001
         return {"uuid": uuid, "error": f"{type(exc).__name__}: {exc}"}
-    result = read_json(task / "fast_eval" / "result.json")
+    result = read_json(probe_res_path)
     for record in result.get("records") or []:
         if str(record.get("workload")) == uuid:
             return {
@@ -565,6 +642,8 @@ def probe_one(task: Path, uuid: str, device: int | str, timeout: int = 120) -> d
                 "error_details": record.get("error_details"),
                 "input_summary": record.get("input_summary"),
             }
+    if rc != 0:
+        return {"uuid": uuid, "error": (err_s or out_s or f"probe exited {rc}")[-300:]}
     return {"uuid": uuid, "error": "no probe record"}
 
 
@@ -824,6 +903,9 @@ def main() -> int:
                     "interpretation": interp,
                 }
 
+    # Always remove stale sanitizer.json from prior rounds before deciding whether to run sanitizer now
+    (out_dir / "sanitizer.json").unlink(missing_ok=True)
+
     # Layer 3: conditional mssanitizer ONLY on candidate runtime/timeout (E1_runtime)
     if args.sanitize and klass == "E1_runtime" and fail_uuid:
         san_tool = choose_sanitizer_tool(runtime_info, failure)
@@ -846,13 +928,19 @@ def main() -> int:
     kb_hints = lookup_kb_hints(klass, build_error, runtime_info, sanitizer_info)
     questions = build_questions(klass, build_error, failure, runtime_info)
     unknowns = build_unknowns(klass, failure, tiny_bisection)
+    # Never let a conflicting isolated-probe input_gen/reference stage overwrite dominant candidate classification
+    effective_first_stage = (
+        (runtime_info.get("stage") or failure.get("stage") or "candidate")
+        if shape_evidence.get("probe_stage_conflict_warning")
+        else (shape_evidence.get("stage") or runtime_info.get("stage") or failure.get("stage"))
+    )
     payload = {
         "class": klass,
         "reason": reason,
         "first_failure": {
             "uuid": fail_uuid or None,
             "status": failure.get("status"),
-            "stage": shape_evidence.get("stage") or runtime_info.get("stage") or failure.get("stage"),
+            "stage": effective_first_stage,
             "shape": failure.get("shape"),
             "max_abs": failure.get("max_absolute_error") or failure.get("max_abs"),
             "max_rel": failure.get("max_relative_error") or failure.get("max_rel"),

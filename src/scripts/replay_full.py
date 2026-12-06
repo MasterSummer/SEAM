@@ -43,6 +43,13 @@ def format_next_action_prompt(task: Path, repo_root: Path, device: str = "0") ->
     final = latest_envelope(task / "final-feedback.jsonl")
     evidence = _read_json(task / "analysis" / "evidence.json")
     diag = _read_json(task / "analysis" / "diagnosis.json")
+    run_meta = _read_json(task.parent / "run.json")
+
+    build_broken = (
+        str(diag.get("fault_stage") or "") == "build"
+        or str(evidence.get("class") or "") == "E0_build"
+        or run_meta.get("build_gate") not in (None, 0)
+    )
 
     metrics = final.get("metrics") or {}
     passed = int(metrics.get("passed_workloads") or 0)
@@ -62,7 +69,7 @@ def format_next_action_prompt(task: Path, repo_root: Path, device: str = "0") ->
     review_py = repo_root / "src" / "scripts" / "review_solution.py"
     lines: list[str] = ["CONCRETE TARGETED NEXT ACTION (auto-generated from replay.json + diagnosis):"]
 
-    if total > 0:
+    if not build_broken and total > 0:
         rem_n = len(failed_uuids) or max(0, total - passed)
         lines.append(f"- Current score: {passed}/{total} PASSED ({rem_n} failing).")
         if passed > 0 and (passed / total) >= 0.7:
@@ -70,13 +77,24 @@ def format_next_action_prompt(task: Path, repo_root: Path, device: str = "0") ->
                 f"- HIGH-PASS-RATE GUARDRAIL ({passed}/{total} already pass): DO NOT rewrite architecture or refactor working code; "
                 f"make the smallest targeted fix for the failing case(s) only."
             )
-    elif replay.get("summary"):
+    elif not build_broken and replay.get("summary"):
         lines.append(f"- Latest summary: {replay['summary']}")
 
     if diag.get("fault_stage") or diag.get("root_cause"):
         lines.append(f"- Diagnosed fault_stage: `{diag.get('fault_stage', 'unknown')}` | root_cause: {str(diag.get('root_cause') or '')[:240]}")
     if diag.get("single_next_action"):
         lines.append(f"- Recommended single change: {str(diag['single_next_action'])[:240]}")
+
+    # If the current build is broken, ALWAYS fix compilation first (never run stale UUIDs)!
+    if build_broken:
+        build_err = evidence.get("build_error") or {}
+        if build_err.get("file"):
+            lines.append(f"- Compiler error at `{build_err['file']}:{build_err.get('line')}`: {str(build_err.get('message') or '')[:200]}")
+        lines.append(
+            f"- STEP 1 (fix compilation / build gate FIRST before running any workloads):\n"
+            f"  python3 {fast_iter} build --task {task}"
+        )
+        return "\n".join(lines)
 
     # Concrete per-case facts (numerical coordinates, sanitizer error, pass-vs-fail diff)
     if target_uuid:
@@ -86,25 +104,29 @@ def format_next_action_prompt(task: Path, repo_root: Path, device: str = "0") ->
             preview = ", ".join(failed_uuids[:6]) + (f" ... (+{len(failed_uuids) - 6} more)" if len(failed_uuids) > 6 else "")
             lines.append(f"- Primary target UUID: `{target_uuid}` (all failed: {preview})")
 
-        f_status = first_fail.get("status")
-        f_abs = first_fail.get("max_abs")
-        f_rel = first_fail.get("max_rel")
-        if f_status or f_abs is not None or f_rel is not None:
-            lines.append(f"- Target failure metrics: status={f_status}, max_abs={f_abs}, max_rel={f_rel}")
+        # Only attach first_failure / shape_evidence / sanitizer details when they belong to target_uuid!
+        same_target = (not first_uid) or (first_uid == target_uuid)
+        if same_target:
+            f_status = first_fail.get("status")
+            f_abs = first_fail.get("max_abs")
+            f_rel = first_fail.get("max_rel")
+            if f_status or f_abs is not None or f_rel is not None:
+                lines.append(f"- Target failure metrics: status={f_status}, max_abs={f_abs}, max_rel={f_rel}")
 
-        shape_ev = evidence.get("shape_evidence") or {}
-        err_details = shape_ev.get("error_details") or []
-        if isinstance(err_details, list) and err_details and isinstance(err_details[0], dict):
-            d0 = err_details[0]
-            if d0.get("max_error_coord") is not None:
-                lines.append(
-                    f"- Exact worst coordinate: {d0.get('max_error_coord')} "
-                    f"(cand={d0.get('candidate_at_max')}, ref={d0.get('reference_at_max')}, "
-                    f"probe_max_abs={d0.get('probe_max_abs')}, basis={d0.get('mismatch_basis')})"
-                )
+            shape_ev = evidence.get("shape_evidence") or {}
+            err_details = shape_ev.get("error_details") or []
+            if isinstance(err_details, list) and err_details and isinstance(err_details[0], dict):
+                d0 = err_details[0]
+                if d0.get("max_error_coord") is not None:
+                    lines.append(
+                        f"- Exact worst coordinate: {d0.get('max_error_coord')} "
+                        f"(cand={d0.get('candidate_at_max')}, ref={d0.get('reference_at_max')}, "
+                        f"probe_max_abs={d0.get('probe_max_abs')}, basis={d0.get('mismatch_basis')})"
+                    )
 
         san = evidence.get("sanitizer") or {}
-        if san.get("error_count"):
+        san_uid = str(san.get("uuid") or "")
+        if san.get("error_count") and (not san_uid or san_uid == target_uuid):
             lines.append(
                 f"- Sanitizer ({san.get('tool')}): {san.get('error_count')} error(s), "
                 f"spaces={san.get('mem_spaces')}, file_lines={san.get('file_lines')}, "
@@ -208,8 +230,9 @@ def main() -> int:
         status = str(item.get("status") or "UNKNOWN")
         data["failure_statuses"][status] = data["failure_statuses"].get(status, 0) + 1
     if uuids:
+        fast_iter_abs = Path(__file__).resolve().with_name("fast_iter.py")
         data["command"] = (
-            f"python3 src/scripts/fast_iter.py run --task {task} "
+            f"python3 {fast_iter_abs} run --task {task} "
             f"--workloads {','.join(uuids)} --device {args.device} "
             f"--feedback {task / 'replay-feedback.jsonl'}"
         )

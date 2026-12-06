@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import queue
+import re
 import subprocess
 import sys
 import threading
@@ -21,8 +21,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from npu_pool import kill_process_group  # noqa: E402
+
 RUNNER = HERE / "run_operator_agent.sh"
 PROBE = HERE / "device_probe.py"
+
+
+def _safe_int(val: object, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        m = re.search(r"-?\d+", str(val))
+        return int(m.group(0)) if m else default
 
 
 @dataclass
@@ -114,10 +128,12 @@ def decide_followup(
         state.status = "passed"
         return "done", None
 
-    # Allow ONE infra retry with NPU_KB_INPUT_CPU=0 when stage=input_gen stops on default CPU input gen
+    # Allow ONE infra retry with NPU_KB_INPUT_CPU=0 when stage=input_gen fails on default CPU input gen
+    # (works identically in both pinned and pooled --device auto modes).
     if (
-        decision == "stop"
+        decision in {"stop", "retry_clean_card"}
         and diag_stage == "input_gen"
+        and card_healthy is not False
         and state.input_gen_retries < 1
         and not state.disable_input_cpu
         and state.infra_retries < max_infra_retries
@@ -141,7 +157,7 @@ def decide_followup(
                 return "stop", None
             state.eval_only = False
             state.resume = True
-            req = int(triage.get("extra_budget_s") or default_extra_budget)
+            req = _safe_int(triage.get("extra_budget_s"), default_extra_budget) or default_extra_budget
             state.next_budget_s = min(usable_budget, max(min_budget, req))
         state.disable_input_cpu = True
         state.input_gen_retries += 1
@@ -209,7 +225,7 @@ def decide_followup(
                 return "stop", None
             state.eval_only = False
             state.resume = True
-            req = int(triage.get("extra_budget_s") or default_extra_budget)
+            req = _safe_int(triage.get("extra_budget_s"), default_extra_budget) or default_extra_budget
             state.next_budget_s = min(usable_budget, max(min_budget, req))
         state.infra_retries += 1
         state.priority = compute_task_priority(state, triage)
@@ -220,7 +236,7 @@ def decide_followup(
         if usable_budget < min_budget:
             state.status = "stopped_budget_cap"
             return "stop", None
-        req = int(triage.get("extra_budget_s") or default_extra_budget)
+        req = _safe_int(triage.get("extra_budget_s"), default_extra_budget) or default_extra_budget
         state.eval_only = False
         state.resume = True
         state.next_budget_s = min(usable_budget, max(min_budget, req))
@@ -352,14 +368,31 @@ def main() -> int:
     pool_cards_csv = ",".join(str(c) for c in pool_cards)
 
     lock = threading.Lock()
+    cond = threading.Condition(lock)
     seq_counter = {"n": 0}
-    pending: queue.PriorityQueue[tuple[int, int, TaskState]] = queue.PriorityQueue()
+    pending_items: list[tuple[int, int, TaskState]] = []
 
     def enqueue(st: TaskState) -> None:
-        with lock:
+        with cond:
             seq_counter["n"] += 1
-            seq = seq_counter["n"]
-        pending.put((int(st.priority), seq, st))
+            pending_items.append((int(st.priority), seq_counter["n"], st))
+            pending_items.sort(key=lambda item: (item[0], item[1]))
+            cond.notify_all()
+
+    def pop_eligible(card_id: int | None) -> TaskState | None:
+        """Pop highest-priority task eligible for card_id without head-of-line starvation."""
+        with cond:
+            if not pending_items:
+                cond.wait(timeout=1.0)
+                return None
+            if card_id is None:
+                return pending_items.pop(0)[2]
+            for idx, (_prio, _seq, st) in enumerate(pending_items):
+                if card_id not in st.bad_cards or len(st.bad_cards) >= len(cards):
+                    return pending_items.pop(idx)[2]
+            # Every queued task currently blacklists this card; wait briefly without busy-spinning.
+            cond.wait(timeout=2.0)
+            return None
 
     all_states: list[TaskState] = []
     for level, name in task_list:
@@ -386,19 +419,12 @@ def main() -> int:
         if args.stagger_seconds > 0 and worker_idx > 0:
             done_event.wait(timeout=worker_idx * args.stagger_seconds)
         while not done_event.is_set():
-            try:
-                _prio, _seq, task_state = pending.get(timeout=1.0)
-            except queue.Empty:
+            task_state = pop_eligible(None if pooled_mode else slot)
+            if task_state is None:
                 continue
 
             if not pooled_mode:
                 card = slot
-                # If this card was previously marked bad for this task and other cards exist, defer.
-                if card in task_state.bad_cards and len(task_state.bad_cards) < len(cards):
-                    enqueue(task_state)
-                    time.sleep(2.0)
-                    continue
-
                 if not _probe_card(card, args.python):
                     emit("PROBE_FAIL", card, task_state.level, task_state.name, time.strftime("%F %T"))
                     task_state.bad_cards.add(card)
@@ -406,10 +432,11 @@ def main() -> int:
                         enqueue(task_state)
                     else:
                         task_state.status = "stopped_no_healthy_card"
-                        with lock:
+                        with cond:
                             inflight["count"] -= 1
                             if inflight["count"] <= 0:
                                 done_event.set()
+                                cond.notify_all()
                     time.sleep(5.0)
                     continue
                 device_arg = str(card)
@@ -482,23 +509,41 @@ def main() -> int:
                 eval_only=task_state.eval_only,
                 extra_timeout=args.launcher_extra_timeout,
             )
-            try:
-                log_file = task_state.out_dir / f"launcher-a{task_state.attempts}.log"
-                with log_file.open("w", encoding="utf-8") as log:
-                    proc = subprocess.run(
-                        cmd,
-                        env=env,
-                        stdout=log,
-                        stderr=subprocess.STDOUT,
-                        timeout=launcher_timeout,
-                    )
-                code = proc.returncode
-            except subprocess.TimeoutExpired:
-                code = 124
+            log_file = task_state.out_dir / f"launcher-a{task_state.attempts}.log"
+            with log_file.open("w", encoding="utf-8") as log:
+                proc = subprocess.Popen(
+                    cmd,
+                    env=env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                try:
+                    code = int(proc.wait(timeout=launcher_timeout))
+                except subprocess.TimeoutExpired:
+                    kill_process_group(proc, grace_s=15.0)
+                    code = 124
             dur = int(time.time() - started)
             task_state.total_budget_used += dur
 
-            triage = read_json(task_state.out_dir / "workspace" / "triage.json")
+            triage_path = task_state.out_dir / "workspace" / "triage.json"
+            triage: dict = {}
+            if triage_path.is_file():
+                try:
+                    if triage_path.stat().st_mtime >= started - 1.0:
+                        triage = read_json(triage_path)
+                except OSError:
+                    triage = {}
+            if not triage and code == 124:
+                has_sol = (task_state.out_dir / "workspace" / "solution.json").is_file() or (
+                    task_state.out_dir / "workspace" / "best" / "solution.json"
+                ).is_file()
+                triage = {
+                    "decision": "resume" if has_sol else "stop",
+                    "reason": "launcher hard-timed out before triage.json was written",
+                    "extra_budget_s": args.extra_budget,
+                    "evidence": {"solution": has_sol, "diagnosis_fault_stage": "process"},
+                }
             action, next_state = decide_followup(
                 task_state,
                 triage,
@@ -517,10 +562,11 @@ def main() -> int:
             if action == "requeue" and next_state is not None:
                 enqueue(next_state)
             else:
-                with lock:
+                with cond:
                     inflight["count"] -= 1
                     if inflight["count"] <= 0:
                         done_event.set()
+                        cond.notify_all()
 
     worker_slots = list(range(num_workers)) if pooled_mode else list(cards)
     threads = [threading.Thread(target=worker, args=(s, idx), daemon=True) for idx, s in enumerate(worker_slots)]
