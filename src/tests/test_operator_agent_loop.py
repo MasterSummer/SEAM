@@ -2054,7 +2054,13 @@ def test_scheduler_priority_separate_infra_retries_and_input_gen_toggle(tmp_path
     p_build = sched.compute_task_priority(sched.TaskState("l4", "SDPA", tmp_path), {"decision": "resume", "evidence": {"diagnosis_fault_stage": "build"}})
     p_fresh = sched.compute_task_priority(sched.TaskState("l4", "New", tmp_path))
     p_zero = sched.compute_task_priority(sched.TaskState("l4", "Hard", tmp_path, attempts=2, repair_resumes=1), {"decision": "resume", "evidence": {"pass_rate": 0.0}})
+    # 0/1 complete failure (MiniMax Prefill) must NOT get priority 5 near-miss boost!
+    p_zero_of_one = sched.compute_task_priority(
+        sched.TaskState("l4", "MiniMax", tmp_path, attempts=1),
+        {"decision": "resume", "evidence": {"pass_rate": 0.0, "full_passed": 0, "full_total": 1}},
+    )
     assert p_near < p_mid < p_build < p_fresh < p_zero
+    assert p_zero_of_one >= 65
 
     # 2. stage=input_gen gets ONE retry with disable_input_cpu=True (NPU_KB_INPUT_CPU=0), then stops
     st_ig = sched.TaskState(level="level4", name="Flux", out_dir=tmp_path / "flux", attempts=1, total_budget_used=3000)
@@ -2084,7 +2090,7 @@ def test_scheduler_priority_separate_infra_retries_and_input_gen_toggle(tmp_path
     assert ta.deterministic_triage(ev_bs)["decision"] == "resume"
 
 
-def test_fast_iter_bisect_and_replay_size_boundary(tmp_path: Path):
+def test_fast_iter_bisect_and_replay_size_boundary(tmp_path: Path, monkeypatch):
     fi = _load_script("fast_iter")
     rf = _load_script("replay_full")
 
@@ -2119,6 +2125,25 @@ def test_fast_iter_bisect_and_replay_size_boundary(tmp_path: Path):
     next_act = rf.format_next_action_prompt(ws, REPO_ROOT, device="auto")
     assert "Critical size boundary" in next_act
     assert "u-256" in next_act and "u-1024" in next_act
+
+    # Verify run_bisect syncs eval dir, sets ASCEND_RT_VISIBLE_DEVICES & PYTHONPATH, respects timeout, and restores workload.jsonl
+    (ws / "workload.jsonl").write_text("\n".join(json.dumps(w) for w in workloads) + "\n", encoding="utf-8")
+    staged = ws / "fast_build"
+    staged.mkdir()
+    captured: list[dict] = []
+
+    monkeypatch.setattr(fi, "sync_eval_dir", lambda t, s, sel, dev: (ws / "fast_eval"))
+    def _fake_iso(fast_dir, item, dev, env, per_case_t):
+        captured.append({"dev": dev, "vis": env.get("ASCEND_RT_VISIBLE_DEVICES"), "pyp": env.get("PYTHONPATH", ""), "t": per_case_t})
+        ok = item["axes"]["S"] < 1024
+        st = "PASSED" if ok else "RUNTIME_ERROR"
+        return ([{"workload": item, "evaluation": {"status": st}}], [{"workload": item["uuid"], "status": st}], "", "", 0 if ok else 1, fast_dir / "plog")
+    monkeypatch.setattr(fi, "_run_isolated_one", _fake_iso)
+    rb = fi.run_bisect(ws, staged, device="3", timeout=420)
+    assert rb["status"] == "boundary_found"
+    assert captured and all(c["vis"] == "3" and "npu-kernelbench/src" in c["pyp"] and c["t"] == 420 for c in captured)
+    restored = [json.loads(ln) for ln in (ws / "fast_eval" / "workload.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(restored) == len(workloads)
 
 
 

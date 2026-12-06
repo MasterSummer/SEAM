@@ -1067,13 +1067,15 @@ def run_bisect(task: Path, staged: Path, device: str, timeout: int) -> dict:
         for line in (task / "workload.jsonl").read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    fast = task / "fast_eval"
-    fast.mkdir(parents=True, exist_ok=True)
-    sync_sources(task, staged)
-    env = os.environ.copy()
-    env["PYTHONUNBUFFERED"] = "1"
-    per_case_t = max(30, min(int(timeout), 180))
+    per_case_t = max(30, int(timeout))
     with npu_lease(device, kind="fast", owner=f"fast_iter:bisect:{task.name}") as actual_device:
+        fast = sync_eval_dir(task, staged, workloads[:1], actual_device)
+        (fast / "plog").mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy()
+        env["ASCEND_RT_VISIBLE_DEVICES"] = str(actual_device)
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONPATH"] = "/home/yiding/npu-kernelbench/src" + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+
         def _test_one(w: dict) -> dict:
             traces, records, _out, _err, rc, _plog = _run_isolated_one(fast, w, actual_device, env, per_case_t)
             rec = records[0] if records else {}
@@ -1086,6 +1088,11 @@ def run_bisect(task: Path, staged: Path, device: str, timeout: int) -> dict:
 
         result = bisect_workloads(workloads, _test_one)
         result["device"] = actual_device
+        # Restore full workload list in fast_eval for inspection
+        if workloads:
+            with (fast / "workload.jsonl").open("w", encoding="utf-8") as stream:
+                for item in workloads:
+                    stream.write(json.dumps(item, ensure_ascii=False) + "\n")
     out_path = fast / "bisect.json"
     out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     result["artifact"] = str(out_path)

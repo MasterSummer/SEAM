@@ -516,10 +516,10 @@ run_dsh_with_transport_retry() {
         *) mult=8 ;;
       esac
       sleep_s=$((TRANSPORT_BACKOFF_S * mult))
-      (( sleep_s > 120 )) && sleep_s=120
+      if (( sleep_s > 120 )); then sleep_s=120; fi
     fi
     echo "transport retry ${retries_here}/${MAX_TRANSPORT_RETRIES}: previous dsh exited rc=${RC} on transient API/transport error; sleeping ${sleep_s}s (remaining=${REMAIN}s)" >> "$OUT/agent.log"
-    (( sleep_s > 0 )) && sleep "$sleep_s"
+    if (( sleep_s > 0 )); then sleep "$sleep_s"; fi
     REMAIN=$(( phase_deadline - $(date +%s) ))
     if (( REMAIN <= 300 )); then
       break
@@ -575,9 +575,9 @@ DUR="$PHASE1_ELAPSED"
 # Dedicated agent repair budget: reserved REPAIR_RESERVE + any unused Phase 1 time,
 # NEVER eroded by how long the post-agent authoritative full eval took!
 UNUSED_PHASE1=$(( PHASE1_BUDGET - PHASE1_ELAPSED ))
-(( UNUSED_PHASE1 < 0 )) && UNUSED_PHASE1=0
+if (( UNUSED_PHASE1 < 0 )); then UNUSED_PHASE1=0; fi
 AGENT_BUDGET_REMAIN=$(( REPAIR_RESERVE + UNUSED_PHASE1 ))
-(( AGENT_BUDGET_REMAIN > TASK_BUDGET )) && AGENT_BUDGET_REMAIN="$TASK_BUDGET"
+if (( AGENT_BUDGET_REMAIN > TASK_BUDGET )); then AGENT_BUDGET_REMAIN="$TASK_BUDGET"; fi
 
 run_final_eval_and_diagnose() {
   REVIEW_RC=0
@@ -749,7 +749,7 @@ REPAIR_EOF
   run_dsh_with_transport_retry "$REMAIN" "$REPAIR_PROMPT" "$REPAIR_DEADLINE"
   REPAIR_USED=$(( $(date +%s) - REPAIR_START ))
   AGENT_BUDGET_REMAIN=$(( AGENT_BUDGET_REMAIN - REPAIR_USED ))
-  (( AGENT_BUDGET_REMAIN < 0 )) && AGENT_BUDGET_REMAIN=0
+  if (( AGENT_BUDGET_REMAIN < 0 )); then AGENT_BUDGET_REMAIN=0; fi
   DUR=$(( DUR + REPAIR_USED ))
   run_final_eval_and_diagnose
 done

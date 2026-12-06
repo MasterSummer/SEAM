@@ -62,7 +62,7 @@ def compute_task_priority(state: TaskState, triage: dict | None = None) -> int:
     full_passed = int(ev.get("full_passed") or 0)
     remaining_fail = (full_total - full_passed) if full_total > 0 else -1
 
-    if pass_rate >= 0.8 or (0 < remaining_fail <= 3):
+    if pass_rate >= 0.8 or (full_passed > 0 and 0 < remaining_fail <= 3):
         return 5
     if pass_rate >= 0.4:
         return 15
@@ -128,11 +128,6 @@ def decide_followup(
         reserve = max(0, int(full_timeout))
         usable_budget = remaining_cap - reserve
         min_budget = max(600, int(min_repair_budget))
-        state.disable_input_cpu = True
-        state.input_gen_retries += 1
-        state.infra_retries += 1
-        if card >= 0:
-            state.bad_cards.add(card)
         if has_solution and build_ok and ev.get("full_exit") not in (2, 4):
             if remaining_cap < reserve and remaining_cap < 600:
                 state.status = "stopped_budget_cap"
@@ -148,6 +143,11 @@ def decide_followup(
             state.resume = True
             req = int(triage.get("extra_budget_s") or default_extra_budget)
             state.next_budget_s = min(usable_budget, max(min_budget, req))
+        state.disable_input_cpu = True
+        state.input_gen_retries += 1
+        state.infra_retries += 1
+        if card >= 0:
+            state.bad_cards.add(card)
         state.priority = compute_task_priority(state, triage)
         state.status = "requeued_input_gen_npu"
         return "requeue", state
