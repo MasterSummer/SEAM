@@ -43,7 +43,7 @@ Options:
   --no-triage-agent          Disable autonomous dsh inside post-run triage_agent.py
   --no-sanitize              Disable conditional mssanitizer inside post-run diagnosis
   --repair-rounds N          In-budget diagnose->repair->full closed-loop rounds (default 1)
-  --repair-reserve SEC       Budget reserved for post-full repair phase (default: auto min(budget/3, max(min_repair, 2400)))
+  --repair-reserve SEC       Optional budget explicitly reserved for post-full repair (default 0; full eval time never deducts from remaining agent budget)
   --min-repair-budget SEC    Minimum remaining budget to start a repair round (default 900)
   --npu-pool CARDS           Comma-separated NPU pool when --device auto (default SEAM_NPU_POOL or 0..7)
   --build-jobs N             Default cmake --build -j parallelism (exported as SEAM_BUILD_JOBS)
@@ -76,7 +76,7 @@ NO_DIAGNOSE_AGENT=0
 NO_TRIAGE_AGENT=0
 NO_SANITIZE=0
 REPAIR_ROUNDS="${SEAM_REPAIR_ROUNDS:-1}"
-REPAIR_RESERVE="${SEAM_REPAIR_RESERVE:-}"
+REPAIR_RESERVE="${SEAM_REPAIR_RESERVE:-0}"
 MIN_REPAIR_BUDGET="${SEAM_MIN_REPAIR_BUDGET:-900}"
 NPU_POOL="${SEAM_NPU_POOL:-0,1,2,3,4,5,6,7}"
 BUILD_JOBS="${SEAM_BUILD_JOBS:-}"
@@ -333,21 +333,10 @@ cat > "$PATCH" <<EOF
 EOF
 
 NOW=$(date +%s)
-# Hard two-phase budget split: reserve post-full repair budget when REPAIR_ROUNDS >= 1 so
-# Phase 1 + long full eval can never starve the closed-loop diagnose->repair->re-full round.
-if [[ -z "$REPAIR_RESERVE" ]]; then
-  if [[ "$EVAL_ONLY" != "1" && "$REPAIR_ROUNDS" -ge 1 && "$TASK_BUDGET" -ge $((MIN_REPAIR_BUDGET * 2)) ]]; then
-    THIRD=$((TASK_BUDGET / 3))
-    TARGET_RES=$((MIN_REPAIR_BUDGET > 2400 ? MIN_REPAIR_BUDGET : 2400))
-    REPAIR_RESERVE=$((THIRD < TARGET_RES ? THIRD : TARGET_RES))
-    if (( REPAIR_RESERVE < MIN_REPAIR_BUDGET )); then
-      REPAIR_RESERVE="$MIN_REPAIR_BUDGET"
-    fi
-  else
-    REPAIR_RESERVE=0
-  fi
-fi
-if (( REPAIR_RESERVE >= TASK_BUDGET )); then
+# Optional explicit repair reserve (default 0: Phase 1 gets 100% of TASK_BUDGET; full eval
+# wall time is never deducted from remaining agent budget).
+REPAIR_RESERVE="${REPAIR_RESERVE:-0}"
+if (( REPAIR_RESERVE < 0 || REPAIR_RESERVE >= TASK_BUDGET )); then
   REPAIR_RESERVE=0
 fi
 PHASE1_BUDGET=$((TASK_BUDGET - REPAIR_RESERVE))

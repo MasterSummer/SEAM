@@ -2002,6 +2002,7 @@ def test_run_operator_agent_two_phase_repair_reserve_and_full_context_transport_
             "--resume",
             "--task-budget", "3600",
             "--repair-rounds", "1",
+            "--repair-reserve", "1200",
             "--min-repair-budget", "900",
             "--no-diagnose-agent", "--no-triage-agent", "--no-sanitize",
         ],
