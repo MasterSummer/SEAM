@@ -415,9 +415,14 @@ def _run_dsh_triage(
     if agent_out.exists():
         agent_out.unlink()
 
+    bash_max_ms = max(300000, int(timeout_s) * 1000)
     patch_text = (
         "- id: tool-bash\n"
         "  disabled: false\n"
+        "- id: bash-sandbox\n"
+        "  config:\n"
+        "    timeoutMs: 120000\n"
+        f"    maxTimeoutMs: {bash_max_ms}\n"
         "- id: tool-fs\n"
         "  disabled: false\n"
         "- id: tool-fs-search\n"

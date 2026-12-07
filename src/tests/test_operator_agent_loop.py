@@ -2017,6 +2017,12 @@ def test_run_operator_agent_two_phase_repair_reserve_and_full_context_transport_
     assert "fast_iter.py" in tretry_txt
     assert "ORIGINAL TASK CONTEXT" in tretry_txt
 
+    # dsh patch overrides headless 60s bash-sandbox default with FREEHAND-style timeoutMs / maxTimeoutMs
+    patch_txt = (out_dir / "test-two-phase.patch.yml").read_text(encoding="utf-8")
+    assert "- id: bash-sandbox" in patch_txt
+    assert "timeoutMs: 120000" in patch_txt
+    assert "maxTimeoutMs: 3600000" in patch_txt
+
 
 def test_scheduler_priority_separate_infra_retries_and_input_gen_toggle(tmp_path: Path):
     sched = _load_script("schedule_operator_runs")

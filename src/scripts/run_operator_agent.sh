@@ -33,6 +33,8 @@ Options:
   --ref-audit-timeout SEC    Per-case timeout for pre-flight reference_audit.py (default SEAM_REF_AUDIT_TIMEOUT or 180)
   --ref-audit-limit N        Number of sampled workloads in pre-flight reference_audit.py (default SEAM_REF_AUDIT_LIMIT or 4)
   --build-gate-timeout SEC   Final build gate bootstrap timeout (default SEAM_BUILD_GATE_TIMEOUT or 600)
+  --bash-timeout-ms MS       Default tool-bash timeoutMs in dsh patch (default SEAM_BASH_TIMEOUT_MS or 120000)
+  --bash-max-timeout-ms MS   Max tool-bash timeoutMs cap in dsh patch (default max(task-budget, full-timeout)*1000)
   --profile NAME             dsh profile (default headless)
   --ensure-key               Export a key from /root/.local/share/opencode/auth.json
   --resume                   Continue in existing workspace (preserve sources/checkpoints/notes/analysis)
@@ -66,6 +68,8 @@ COMPILE_TIMEOUT="${SEAM_COMPILE_TIMEOUT:-600}"
 REF_AUDIT_TIMEOUT="${SEAM_REF_AUDIT_TIMEOUT:-180}"
 REF_AUDIT_LIMIT="${SEAM_REF_AUDIT_LIMIT:-4}"
 BUILD_GATE_TIMEOUT="${SEAM_BUILD_GATE_TIMEOUT:-600}"
+BASH_TIMEOUT_MS="${SEAM_BASH_TIMEOUT_MS:-120000}"
+BASH_MAX_TIMEOUT_MS="${SEAM_BASH_MAX_TIMEOUT_MS:-}"
 PROFILE="${SEAM_DSH_PROFILE:-headless}"
 ENSURE_KEY=0
 RESUME=0
@@ -98,6 +102,8 @@ while [[ $# -gt 0 ]]; do
     --ref-audit-timeout) REF_AUDIT_TIMEOUT="$2"; shift 2 ;;
     --ref-audit-limit) REF_AUDIT_LIMIT="$2"; shift 2 ;;
     --build-gate-timeout) BUILD_GATE_TIMEOUT="$2"; shift 2 ;;
+    --bash-timeout-ms) BASH_TIMEOUT_MS="$2"; shift 2 ;;
+    --bash-max-timeout-ms) BASH_MAX_TIMEOUT_MS="$2"; shift 2 ;;
     --profile) PROFILE="$2"; shift 2 ;;
     --ensure-key) ENSURE_KEY=1; shift ;;
     --resume) RESUME=1; shift ;;
@@ -318,11 +324,25 @@ elif [[ "$REF_AUDIT_STATUS" == "all_failed" || "$REF_AUDIT_STATUS" == "nan_inf_d
   echo "advisory reference audit status=$REF_AUDIT_STATUS (continuing; see task_card/reference_audit.md)" >> "$OUT/agent.log"
 fi
 
+if [[ -z "$BASH_MAX_TIMEOUT_MS" ]]; then
+  MAX_SEC=$((TASK_BUDGET > FULL_TIMEOUT ? TASK_BUDGET : FULL_TIMEOUT))
+  BASH_MAX_TIMEOUT_MS=$((MAX_SEC * 1000))
+  if (( BASH_MAX_TIMEOUT_MS < 600000 )); then BASH_MAX_TIMEOUT_MS=600000; fi
+  if (( BASH_MAX_TIMEOUT_MS > 86400000 )); then BASH_MAX_TIMEOUT_MS=86400000; fi
+fi
+if (( BASH_TIMEOUT_MS > BASH_MAX_TIMEOUT_MS )); then
+  BASH_TIMEOUT_MS="$BASH_MAX_TIMEOUT_MS"
+fi
+
 PATCH="$OUT/$RUN_ID.patch.yml"
 PROMPT="$OUT/$RUN_ID.prompt.txt"
 cat > "$PATCH" <<EOF
 - id: tool-bash
   disabled: false
+- id: bash-sandbox
+  config:
+    timeoutMs: $BASH_TIMEOUT_MS
+    maxTimeoutMs: $BASH_MAX_TIMEOUT_MS
 - id: tool-fs
   disabled: false
 - id: tool-fs-search
@@ -402,6 +422,7 @@ Task deadline: $DEADLINE ($DEADLINE_HUMAN, about $((TASK_BUDGET / 60)) minutes f
 
 Core tools (primary loop):
 - read / write / edit / glob / grep / bash / subagent
+- bash timeout control (FREEHAND-style): \`tool-bash\` defaults to $((BASH_TIMEOUT_MS / 1000))s and accepts an explicit \`timeoutMs\` up to ${BASH_MAX_TIMEOUT_MS}ms ($((BASH_MAX_TIMEOUT_MS / 1000))s). For long commands (bootstrap/build, sanitizer, or \`kernel_eval.py full\`), pass an explicit \`timeoutMs\` and wait synchronously instead of backgrounding with \`&\` and polling; keep single-case kernel tests short so deadlocks fail fast.
 - local fast iteration (default loop; auto-captures CANN plog and auto-isolates first RUNTIME_ERROR/TIMEOUT):
   python $REPO_ROOT/src/scripts/fast_iter.py bootstrap --task $WORKSPACE
   python $REPO_ROOT/src/scripts/fast_iter.py build --task $WORKSPACE
