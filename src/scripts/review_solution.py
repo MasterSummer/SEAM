@@ -15,27 +15,34 @@ _BUILTIN_TORCH_OPS_NS = {
 }
 
 
-def check_python_api_policy(task: Path, solution: dict) -> list[str]:
-    """Warn on unauthorized torch/torch_npu compute APIs in solution Python sources before full eval."""
+def check_python_api_policy(task: Path, solution: dict) -> tuple[list[str], list[str]]:
+    """Return (critical_syntax_issues, policy_warnings) for solution Python sources before full eval."""
     sources = solution.get("sources") if isinstance(solution, dict) else None
     if not isinstance(sources, list):
-        return []
+        return [], []
     has_py = any(isinstance(s, dict) and isinstance(s.get("path"), str) and s["path"].endswith(".py") for s in sources)
     if not has_py:
-        return []
+        return [], []
     src_root = str(Path(__file__).resolve().parents[1])
     if src_root not in sys.path:
         sys.path.insert(0, src_root)
     try:
         from core.operator_constraints import preflight_operator_sources
     except Exception:  # noqa: BLE001
-        return []
+        return [], []
     policy_path = Path(__file__).resolve().parents[2] / "docs" / "operator_constraints.example.json"
     constraints = str(policy_path) if policy_path.is_file() else None
     res = preflight_operator_sources(task, constraints)
+    crit: list[str] = []
     out: list[str] = []
     for v in res.get("violations") or []:
         api = str(v.get("api") or "")
+        if api == "<parse>":
+            crit.append(f"Python syntax error in {v.get('file', '?')}: {v.get('error', 'SyntaxError')}")
+            continue
+        if api == "<source-path>":
+            crit.append(f"unsafe solution source path: {v.get('file', '?')}")
+            continue
         if api.startswith("<"):
             continue
         # Tolerate user-defined TORCH_LIBRARY custom op namespaces (e.g. torch.ops.my_op.run)
@@ -49,7 +56,7 @@ def check_python_api_policy(task: Path, solution: dict) -> list[str]:
             f"unauthorized torch/torch_npu API in {loc}: `{api}` "
             "(move math into Ascend C op_kernel or official ast_scan will reject it)"
         )
-    return out
+    return crit, out
 
 
 def sha256_prefix(path: Path) -> str:
@@ -183,9 +190,11 @@ def main() -> int:
         if not cpp_files or not any("TODO" not in p.read_text(errors="replace") for p in cpp_files):
             critical.append("op_kernel contains only TODO/empty sources")
 
-    # 3. general static Ascend C boundary/sync checks & Python API policy check (warnings)
+    # 3. general static Ascend C boundary/sync checks & Python API policy check
     warnings.extend(static_boundary_warnings(task))
-    warnings.extend(check_python_api_policy(task, solution))
+    api_crit, api_warn = check_python_api_policy(task, solution)
+    critical.extend(api_crit)
+    warnings.extend(api_warn)
 
     # 4. local smoke result and cumulative required case coverage for current candidate
     local = {}

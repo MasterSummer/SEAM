@@ -2400,10 +2400,12 @@ def test_make_task_card_unfolds_reference_and_ranks_standalone_kb_samples(tmp_pa
     assert "production repo — logic ref only" in ctx_text
     assert ctx_text.index("cann-samples") < ctx_text.index("ops-math")
 
-    # Even when ops-math has 8 matching files (> limit=6), cann-samples MUST NOT be truncated before sorting!
-    for i in range(8):
-        p = raw_examples / "ops-math" / "matmul_custom" / "op_kernel" / f"variant_{i}.cpp"
-        p.write_text(f"__aicore__ inline void Var{i}() {{ Matmul<a,b,c> mm; }}\n", encoding="utf-8")
+    # Even when ops-math has 10 EXACT `matmul` files (> limit=6), query_example("matmul") and
+    # make_task_card MUST still surface cann-samples/matmul_custom FIRST!
+    for i in range(10):
+        p = raw_examples / "ops-math" / "matmul" / "op_kernel" / f"mm_v{i}.cpp"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"__aicore__ inline void MmV{i}() {{ Matmul<a,b,c> mm; }}\n", encoding="utf-8")
     db_many = tmp_path / "kb_many.sqlite"
     build_mod.build_kb(
         output_db=db_many,
@@ -2412,6 +2414,11 @@ def test_make_task_card_unfolds_reference_and_ranks_standalone_kb_samples(tmp_pa
         raw_examples_dir=raw_examples,
         cann_include=None,
     )
+    qmod = _load_script("query_kb")
+    mm_res = qmod.query_example(db_many, "matmul", limit=6)
+    assert mm_res["results"] and mm_res["results"][0]["repo"] == "cann-samples"
+    assert any(r["repo"] == "ops-math" and r["op_name"] == "matmul" for r in mm_res["results"])
+
     # Also verify --refresh-kb-only regenerates reference.py & preloads Matmul card from reference_code
     task2 = tmp_path / "OpaqueBlockOp"
     _make_sample_task(task2)
@@ -2421,7 +2428,7 @@ def test_make_task_card_unfolds_reference_and_ranks_standalone_kb_samples(tmp_pa
     (task2 / "definition.json").write_text(json.dumps(d2), encoding="utf-8")
     (task2 / "task_card").mkdir(parents=True)
     (task2 / "task_card" / "boundary_profile.json").write_text("{}", encoding="utf-8")
-    proc_ref = subprocess.run(
+    subprocess.run(
         [
             sys.executable, str(SCRIPTS_DIR / "make_task_card.py"),
             "--task", str(task2), "--output", str(task2 / "task_card"),
@@ -2434,7 +2441,8 @@ def test_make_task_card_unfolds_reference_and_ranks_standalone_kb_samples(tmp_pa
     assert "05_matmul_hf32_fp32_splitk.md" in ctx2
     assert "cann-samples" in ctx2 and ctx2.index("cann-samples") < ctx2.index("ops-math")
 
-    # review_solution warns on torch.matmul in main.py while allowing torch.empty + custom TORCH_LIBRARY namespace
+    # review_solution warns on torch.matmul in main.py while allowing torch.empty + custom TORCH_LIBRARY namespace,
+    # and flags Python SyntaxError in main.py as critical!
     rev_ws = tmp_path / "RevApiCheck"
     (rev_ws / "op_kernel").mkdir(parents=True)
     (rev_ws / "op_kernel" / "k.cpp").write_text("void k() {}\n", encoding="utf-8")
@@ -2462,6 +2470,17 @@ def test_make_task_card_unfolds_reference_and_ranks_standalone_kb_samples(tmp_pa
     subprocess.run([sys.executable, str(SCRIPTS_DIR / "review_solution.py"), "--task", str(rev_ws)], check=True)
     rep_bad = json.loads((rev_ws / "review.json").read_text(encoding="utf-8"))
     assert any("torch.matmul" in w for w in rep_bad["warnings"])
+
+    main_syn = "def run(x:\n    return x\n"
+    (rev_ws / "main.py").write_text(main_syn, encoding="utf-8")
+    (rev_ws / "solution.json").write_text(
+        json.dumps({"sources": [{"path": "main.py", "content": main_syn}, {"path": "op_kernel/k.cpp", "content": "void k() {}\n"}]}),
+        encoding="utf-8",
+    )
+    p_syn = subprocess.run([sys.executable, str(SCRIPTS_DIR / "review_solution.py"), "--task", str(rev_ws)], check=False)
+    assert p_syn.returncode == 1
+    rep_syn = json.loads((rev_ws / "review.json").read_text(encoding="utf-8"))
+    assert any("syntax error" in c.lower() for c in rep_syn["critical"])
 
 
 

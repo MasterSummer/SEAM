@@ -407,15 +407,32 @@ def query_example(
 
         q_clean = re.sub(r"[\s_-]+", "", (query or "").strip().lower())
         q_low = (query or "").strip().lower()
+        repo_order_sql = (
+            "ORDER BY CASE "
+            "WHEN lower(repo) LIKE '%samples%' THEN 0 "
+            "WHEN lower(repo) LIKE '%devkit%' THEN 1 "
+            "ELSE 2 END, length(rel_path)"
+        )
         if q_low and " " not in q_low:
             _add(cur.execute(
-                f"SELECT * FROM examples WHERE (op_name_lower = ? OR replace(replace(op_name_lower, '_', ''), '-', '') = ?){where_extra} LIMIT ?",
+                f"SELECT * FROM examples WHERE (op_name_lower = ? OR replace(replace(op_name_lower, '_', ''), '-', '') = ?){where_extra} {repo_order_sql} LIMIT ?",
                 (q_low, q_clean, *filter_args, limit * 3),
             ).fetchall())
+            has_standalone = any(
+                "samples" in (r["repo"] or "").lower() or "devkit" in (r["repo"] or "").lower()
+                for r in rows
+            )
             if len(rows) < limit:
                 _add(cur.execute(
-                    f"SELECT * FROM examples WHERE op_name_lower LIKE ?{where_extra} LIMIT ?",
+                    f"SELECT * FROM examples WHERE op_name_lower LIKE ?{where_extra} {repo_order_sql} LIMIT ?",
                     (f"%{q_low}%", *filter_args, limit * 3),
+                ).fetchall())
+            elif not repo and not has_standalone:
+                # Exact hit came only from heavy production repos (e.g. ops-math/matmul); also pull
+                # matching standalone samples (e.g. cann-samples/matmul_custom) so they aren't hidden.
+                _add(cur.execute(
+                    f"SELECT * FROM examples WHERE op_name_lower LIKE ? AND (lower(repo) LIKE '%samples%' OR lower(repo) LIKE '%devkit%'){where_extra} {repo_order_sql} LIMIT ?",
+                    (f"%{q_low}%", *filter_args, max(4, limit)),
                 ).fetchall())
 
         if len(rows) < limit:
@@ -444,9 +461,23 @@ def query_example(
                 return 1
             return 2
 
+        def _match_tier(r: sqlite3.Row) -> int:
+            is_standalone = _repo_rank(r["repo"]) < 2
+            op_low = (r["op_name_lower"] or "").lower()
+            op_clean = re.sub(r"[\s_-]+", "", op_low)
+            is_exact = bool(q_low) and (op_low == q_low or (bool(q_clean) and op_clean == q_clean))
+            is_name_hit = is_exact or (bool(q_low) and " " not in q_low and (q_low in op_low or (bool(q_clean) and q_clean in op_clean)))
+            if is_standalone and is_name_hit:
+                return 0
+            if is_exact:
+                return 1
+            if is_standalone:
+                return 2
+            return 3
+
         role_rank = {"kernel": 0, "host": 1, "tiling": 2, "readme": 3, "other": 4}
         rows.sort(key=lambda r: (
-            0 if (q_low and r["op_name_lower"] == q_low) else 1,
+            _match_tier(r),
             _repo_rank(r["repo"]),
             role_rank.get(r["role"], 9),
             len(r["rel_path"]),

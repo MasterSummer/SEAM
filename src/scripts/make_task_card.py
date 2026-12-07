@@ -257,16 +257,23 @@ def build_kb_context(
     qmod = _load_query_kb()
     if qmod is not None and resolved_db.is_file():
         seen_ex: set[str] = set()
-        ex_queries = [op_name, snake_name, spaced_name]
+        raw_queries = [op_name, snake_name, spaced_name]
         # Also try meaningful suffix/core tokens (e.g. BatchMatmul -> matmul, MoeFinalizeRouting -> moe_finalize)
         if len(tokens) >= 2:
-            ex_queries.append("_".join(t.lower() for t in tokens[:2]))
-            ex_queries.append(tokens[-1].lower())
-        if uses_matmul and "matmul" not in [q.lower() for q in ex_queries]:
-            ex_queries.append("matmul")
+            raw_queries.append("_".join(t.lower() for t in tokens[:2]))
+            raw_queries.append(tokens[-1].lower())
+        if uses_matmul:
+            raw_queries.append("matmul")
+        ex_queries: list[str] = []
+        seen_q: set[str] = set()
+        for rq in raw_queries:
+            key_q = (rq or "").strip().lower()
+            if key_q and key_q not in seen_q:
+                seen_q.add(key_q)
+                ex_queries.append(rq.strip())
         # Gather a broad candidate pool BEFORE repo-ranking so standalone samples are never truncated away
         for q in ex_queries:
-            if not q or len(candidate_examples) >= 24:
+            if len(candidate_examples) >= 24:
                 break
             try:
                 res = qmod.query_example(resolved_db, q, limit=10)
@@ -279,6 +286,24 @@ def build_kb_context(
                     candidate_examples.append(item)
                     if len(candidate_examples) >= 24:
                         break
+        # If production repos filled the pool before reaching broader standalone queries, query standalone repos directly
+        if not any(_repo_rank(ex) < 2 for ex in candidate_examples):
+            fallback_terms = []
+            if len(tokens) >= 2:
+                fallback_terms.append(tokens[-1].lower())
+            if uses_matmul and "matmul" not in fallback_terms:
+                fallback_terms.append("matmul")
+            for term in fallback_terms:
+                for repo_name in ("cann-samples", "asc-devkit"):
+                    try:
+                        res = qmod.query_example(resolved_db, term, repo=repo_name, limit=4)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    for item in res.get("results") or []:
+                        ap = str(item.get("abs_path") or "")
+                        if ap and ap not in seen_ex:
+                            seen_ex.add(ap)
+                            candidate_examples.append(item)
         try:
             doc_res = qmod.query_search(resolved_db, f"{spaced_name} Ascend C", kind="docs", limit=4)
             matched_docs = list(doc_res.get("docs") or [])[:4]
