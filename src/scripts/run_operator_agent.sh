@@ -384,7 +384,7 @@ if [[ "$RESUME" == "1" && "$EVAL_ONLY" != "1" ]]; then
     --task "$WORKSPACE" --repo-root "$REPO_ROOT" --device "$DEVICE" --print-next-action 2>/dev/null || true)
   RESUME_SECTION="
 RESUME MODE (continue from existing workspace — DO NOT restart from scratch):
-- Read analysis/diagnosis.md, analysis/failure-card.md, replay.json, triage.json, task_card/kb_context.md, notes.md, and existing checkpoints/ or best/ FIRST.
+- Read analysis/diagnosis.md, analysis/failure-card.md, replay.json, triage.json, task_card/reference.py, task_card/kb_context.md, notes.md, and existing checkpoints/ or best/ FIRST.
 - Resume goal from triage: ${RESUME_GOAL:-close remaining failures in replay.json}
 - Before editing op_host/op_kernel, run at least one query_kb.py (example/symbol/error) relevant to the diagnosed failure and record the query + takeaway in research.md.
 - Preserve passing cases; fix only the diagnosed root cause and verify on failing + passing cases before full.
@@ -457,7 +457,7 @@ $PREFLIGHT_LINE
    Use task_card/question/op_host and task_card/question/op_kernel as signatures/registration skeletons only, and
    /opt/data/npu_kernelbench_runs/llm-cat/workspace only as a packaging reference.
 3. Correctness-First & Multi-Stage Decomposition (CRITICAL — performance is NOT required):
-   - All mathematical computation MUST run inside your custom Ascend C op_kernel (no PyTorch math bypass, no CPU fallback, no fake success). Non-compute buffer allocation, dtypes, views/reshapes, and sync APIs are allowed in main.py per docs/operator_constraints.example.json.
+   - All mathematical computation MUST run inside your custom Ascend C op_kernel (no PyTorch math bypass, no CPU fallback, no fake success). Non-compute buffer allocation, dtypes, views/reshapes, and sync APIs are allowed in main.py per $REPO_ROOT/docs/operator_constraints.example.json.
    - Prefer the SIMPLEST provably-correct Ascend C design (fp32 accumulation, simple outer parallelism, explicit null-pointer guards for optional inputs). Avoid unnecessary complex mix_aic / hand-rolled async double buffering unless required to avoid timeout.
    - **Multi-stage L4 strategy (100% legal & avoids SyncAll/mix_aic deadlocks)**: for complex multi-stage fused operators (Attention / ChunkGDN / ChunkKDA / Mamba / FFN), prefer splitting the math into 2–3 clean sequential launches of your OWN Ascend C custom op (via a \`stage\` scalar parameter or multiple registered custom ops) passing intermediate NPU GM buffers allocated with \`torch.empty(...)\` in main.py. Launch boundaries provide free hardware global barriers AND let you diff each intermediate stage directly against task_card/reference.py when debugging!
    - CANN 8.3.RC1 API traps: DataCopyPad Load (GM->UB) takes 4 args (with padParams) while Store (UB->GM) takes 3 args ONLY (NO padParams); Matmul kernel header is \`#include "lib/matmul_intf.h"\` (NEVER \`lib/matmul/matmul_intf.h\`); Host Matmul tiling needs \`#include "tiling/platform/platform_ascendc.h"\` + \`#include "tiling/tiling_api.h"\`.
@@ -800,7 +800,7 @@ DO NOT restart from scratch. Preserve all already-passing cases.
 ${REPAIR_NEXT_ACTION}
 
 Required steps (in order):
-1. Read analysis/diagnosis.md, analysis/failure-card.md, replay.json, and task_card/kb_context.md FIRST.
+1. Read analysis/diagnosis.md, analysis/failure-card.md, replay.json, task_card/reference.py, and task_card/kb_context.md FIRST.
 2. Before editing op_host/op_kernel, run at least one targeted KB lookup relevant to the diagnosed bug and log it in research.md:
    - python3 $REPO_ROOT/src/scripts/query_kb.py example "$TASK_NAME" --limit 6
    - python3 $REPO_ROOT/src/scripts/query_kb.py symbol <StructOrAPI>

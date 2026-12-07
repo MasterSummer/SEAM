@@ -283,6 +283,7 @@ Start by reading these lab-sheet artifacts:
 - {out_dir / 'failure-card.md'}
 - {out_dir / 'evidence.json'}
 - {out_dir / 'sanitizer.json'} (if exists — contains mssanitizer memcheck/synccheck findings)
+- {task / 'task_card' / 'reference.py'} (if exists — clean unfolded PyTorch reference spec)
 - {task / 'task_card' / 'boundary_profile.json'} (if exists)
 - {task / 'task_card' / 'kb_context.md'} (if exists — preloaded CANN 8.3.RC1 cards & official operator examples)
 - {task / 'task_card' / 'reference_audit.md'} (if exists)

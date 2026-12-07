@@ -139,3 +139,20 @@ def test_operator_constraints_allow_non_compute_and_reject_math_apis(tmp_path: P
         assert res_default["violations"][0]["api"] == expected_api
         assert res_example["violations"][0]["api"] == expected_api
 
+    # Non-dotted entries in allowed_torch_npu_api must NOT prefix-match arbitrary suffixes,
+    # while dotted prefixes like torch_npu.npu. still match.
+    _write_solution(
+        tmp_path,
+        "import torch_npu\ndef run(x):\n    torch_npu.npu.current_stream()\n    return x\n",
+    )
+    assert preflight_operator_sources(tmp_path)["passed"] is True
+
+    _write_solution(
+        tmp_path,
+        "import torch_npu\ndef run(x):\n    return torch_npu.synchronize_evil(x)\n",
+    )
+    res_evil = preflight_operator_sources(tmp_path)
+    assert res_evil["passed"] is False
+    assert res_evil["violations"][0]["api"] == "torch_npu.synchronize_evil"
+
+

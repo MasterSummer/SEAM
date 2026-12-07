@@ -160,11 +160,43 @@ def _load_query_kb():
     return mod
 
 
+def write_reference_files(definition: dict, output: Path, fallback_name: str = "") -> dict[str, str]:
+    """Unfold definition['reference'] and optional definition['custom_inputs'] into readable .py files."""
+    output.mkdir(parents=True, exist_ok=True)
+    name = str(definition.get("name") or fallback_name or "Operator")
+    inputs = definition.get("inputs") or {}
+    outputs = definition.get("outputs") or {}
+    written: dict[str, str] = {}
+    ref_code = str(definition.get("reference") or "").strip()
+    if ref_code:
+        ref_header = [
+            f"# Reference specification for {name} (unfolded from definition.json — READ-ONLY spec; do NOT invoke as candidate)",
+            f"# Inputs : {', '.join(inputs.keys())}",
+            f"# Outputs: {', '.join(outputs.keys())}",
+            "",
+        ]
+        ref_path = output / "reference.py"
+        ref_path.write_text("\n".join(ref_header) + ref_code + "\n", encoding="utf-8")
+        written["reference_py"] = str(ref_path)
+    custom_inputs_code = str(definition.get("custom_inputs") or "").strip()
+    if custom_inputs_code:
+        ci_path = output / "custom_inputs.py"
+        ci_path.write_text(
+            f"# Custom input generator for {name} (unfolded from definition.json — READ-ONLY)\n\n"
+            + custom_inputs_code
+            + "\n",
+            encoding="utf-8",
+        )
+        written["custom_inputs_py"] = str(ci_path)
+    return written
+
+
 def build_kb_context(
     op_name: str,
     boundary_profile: dict,
     output: Path,
     db_path: Path | None = None,
+    reference_code: str = "",
 ) -> dict:
     """Preload task-specific CANN 8.3.RC1 KB context (cards + manifest + matched examples & docs)."""
     repo_root = Path(__file__).resolve().parents[2]
@@ -172,6 +204,7 @@ def build_kb_context(
     cards_dir = kb_root / "cards"
     query_script = Path(__file__).resolve().with_name("query_kb.py")
     lowered = (op_name or "").lower()
+    ref_lower = (reference_code or "").lower()
 
     has_tail_any = bool(boundary_profile.get("has_tail"))
     has_non_last_any = bool(boundary_profile.get("has_non_last"))
@@ -186,7 +219,11 @@ def build_kb_context(
         relevant_cards.append(("32B Alignment, DataCopyPad & Non-last Dim", cards_dir / "02_datacopy_tail_alignment.md"))
     if int32_risk or ub_row_risk:
         relevant_cards.append(("910B UB Budget, int64 Addressing & Workspace", cards_dir / "01_hardware_910b_specs.md"))
-    if any(tok in lowered for tok in ("matmul", "gemm", "linear", "attn", "attention", "ffn", "mamba", "conv")):
+    uses_matmul = (
+        any(tok in lowered for tok in ("matmul", "gemm", "linear", "attn", "attention", "ffn", "mamba", "conv", "gmm", "moe", "sla", "kda", "delta", "flux"))
+        or bool(re.search(r"\b(?:matmul|bmm|mm|addmm|einsum|linear)\b| @ ", ref_lower))
+    )
+    if uses_matmul:
         relevant_cards.append(("Matmul API, HF32 vs FP32 & Split-K", cards_dir / "05_matmul_hf32_fp32_splitk.md"))
         relevant_cards.append(("Sync, EventID & Mix-Core (AIC+AIV)", cards_dir / "04_sync_and_mix_core.md"))
     relevant_cards.append(("General Numerics & Edge Patterns", cards_dir / "07_general_coding_patterns.md"))
@@ -202,39 +239,11 @@ def build_kb_context(
         except (OSError, json.JSONDecodeError):
             manifest = {}
 
-    matched_examples: list[dict] = []
+    candidate_examples: list[dict] = []
     matched_docs: list[dict] = []
     tokens = _split_op_tokens(op_name)
     snake_name = "_".join(t.lower() for t in tokens) if tokens else lowered
     spaced_name = " ".join(tokens) if tokens else op_name
-
-    qmod = _load_query_kb()
-    if qmod is not None and resolved_db.is_file():
-        seen_ex: set[str] = set()
-        ex_queries = [op_name, snake_name, spaced_name]
-        # Also try meaningful suffix/core tokens (e.g. BatchMatmul -> matmul, MoeFinalizeRouting -> moe_finalize)
-        if len(tokens) >= 2:
-            ex_queries.append("_".join(t.lower() for t in tokens[:2]))
-            ex_queries.append(tokens[-1].lower())
-        for q in ex_queries:
-            if not q or len(matched_examples) >= 6:
-                break
-            try:
-                res = qmod.query_example(resolved_db, q, limit=6)
-            except Exception:  # noqa: BLE001
-                continue
-            for item in res.get("results") or []:
-                ap = str(item.get("abs_path") or "")
-                if ap and ap not in seen_ex:
-                    seen_ex.add(ap)
-                    matched_examples.append(item)
-                    if len(matched_examples) >= 6:
-                        break
-        try:
-            doc_res = qmod.query_search(resolved_db, f"{spaced_name} Ascend C", kind="docs", limit=4)
-            matched_docs = list(doc_res.get("docs") or [])[:4]
-        except Exception:  # noqa: BLE001
-            matched_docs = []
 
     # Prioritize standalone minimal examples (cann-samples / asc-devkit) ahead of heavy production repos
     def _repo_rank(item: dict) -> int:
@@ -245,6 +254,52 @@ def build_kb_context(
             return 1
         return 2
 
+    qmod = _load_query_kb()
+    if qmod is not None and resolved_db.is_file():
+        seen_ex: set[str] = set()
+        ex_queries = [op_name, snake_name, spaced_name]
+        # Also try meaningful suffix/core tokens (e.g. BatchMatmul -> matmul, MoeFinalizeRouting -> moe_finalize)
+        if len(tokens) >= 2:
+            ex_queries.append("_".join(t.lower() for t in tokens[:2]))
+            ex_queries.append(tokens[-1].lower())
+        if uses_matmul and "matmul" not in [q.lower() for q in ex_queries]:
+            ex_queries.append("matmul")
+        # Gather a broad candidate pool BEFORE repo-ranking so standalone samples are never truncated away
+        for q in ex_queries:
+            if not q or len(candidate_examples) >= 24:
+                break
+            try:
+                res = qmod.query_example(resolved_db, q, limit=10)
+            except Exception:  # noqa: BLE001
+                continue
+            for item in res.get("results") or []:
+                ap = str(item.get("abs_path") or "")
+                if ap and ap not in seen_ex:
+                    seen_ex.add(ap)
+                    candidate_examples.append(item)
+                    if len(candidate_examples) >= 24:
+                        break
+        try:
+            doc_res = qmod.query_search(resolved_db, f"{spaced_name} Ascend C", kind="docs", limit=4)
+            matched_docs = list(doc_res.get("docs") or [])[:4]
+        except Exception:  # noqa: BLE001
+            matched_docs = []
+
+    standalone = [ex for ex in candidate_examples if _repo_rank(ex) < 2]
+    standalone.sort(key=_repo_rank)
+    prod = [ex for ex in candidate_examples if _repo_rank(ex) >= 2]
+    # Show standalone minimal samples first (up to 3), then production repo logic references (up to 3),
+    # and fill any remaining slots up to 6.
+    matched_examples: list[dict] = standalone[:3] + prod[:3]
+    if len(matched_examples) < 6:
+        used = {str(ex.get("abs_path") or "") for ex in matched_examples}
+        for ex in standalone[3:] + prod[3:]:
+            ap = str(ex.get("abs_path") or "")
+            if ap not in used:
+                matched_examples.append(ex)
+                used.add(ap)
+                if len(matched_examples) >= 6:
+                    break
     matched_examples.sort(key=_repo_rank)
 
     # 3. Render task_card/kb_context.md (hierarchy: cards -> manifest -> preloaded examples/docs -> query_kb CLI)
@@ -378,23 +433,7 @@ def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
 
     # Unfold reference & optional custom_inputs into clean, readable Python files so the agent
     # never has to parse escaped single-line JSON strings from definition.json.
-    ref_code = str(definition.get("reference") or "").strip()
-    if ref_code:
-        ref_header = [
-            f"# Reference specification for {name} (unfolded from definition.json — READ-ONLY spec; do NOT invoke as candidate)",
-            f"# Inputs : {', '.join(inputs.keys())}",
-            f"# Outputs: {', '.join(outputs.keys())}",
-            "",
-        ]
-        (output / "reference.py").write_text("\n".join(ref_header) + ref_code + "\n", encoding="utf-8")
-    custom_inputs_code = str(definition.get("custom_inputs") or "").strip()
-    if custom_inputs_code:
-        (output / "custom_inputs.py").write_text(
-            f"# Custom input generator for {name} (unfolded from definition.json — READ-ONLY)\n\n"
-            + custom_inputs_code
-            + "\n",
-            encoding="utf-8",
-        )
+    write_reference_files(definition, output, fallback_name=task.name)
 
     (output / "validation").mkdir(parents=True, exist_ok=True)
     (output / "cases.jsonl").write_text("", encoding="utf-8")
@@ -561,7 +600,13 @@ def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
     (output / "checklist.md").write_text("\n".join(checklist), encoding="utf-8")
 
     # Preload task-specific KB context (cards + manifest + matched official examples & docs)
-    build_kb_context(op_name, boundary_profile, output, db_path=db_path)
+    build_kb_context(
+        op_name,
+        boundary_profile,
+        output,
+        db_path=db_path,
+        reference_code=str(definition.get("reference") or ""),
+    )
 
     # Required local cases ordered in 4 tiers (smallest-to-largest):
     # Tier 1: tiny; Tier 2: small edge (empty/tail/non_last/dtype/scalar);
@@ -727,8 +772,15 @@ def main() -> int:
         op_name = str(definition.get("name") or task.name)
         bp_path = output / "boundary_profile.json"
         boundary_profile = json.loads(bp_path.read_text(encoding="utf-8")) if bp_path.is_file() else {}
-        info = build_kb_context(op_name, boundary_profile, output, db_path=db_path)
-        print(json.dumps({"status": "success", "output": str(output), **info}, ensure_ascii=False))
+        ref_written = write_reference_files(definition, output, fallback_name=task.name)
+        info = build_kb_context(
+            op_name,
+            boundary_profile,
+            output,
+            db_path=db_path,
+            reference_code=str(definition.get("reference") or ""),
+        )
+        print(json.dumps({"status": "success", "output": str(output), **ref_written, **info}, ensure_ascii=False))
         return 0
     metadata = make_card(task, output, db_path=db_path)
     print(json.dumps({"status": "success", "output": str(output), **metadata}, ensure_ascii=False))

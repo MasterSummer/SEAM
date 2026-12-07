@@ -97,6 +97,12 @@ def _matches(value: str, exact: list[str], prefixes: list[str]) -> bool:
     return value in exact or any(value.startswith(prefix) for prefix in prefixes)
 
 
+def _split_exact_and_prefixes(entries: list[str]) -> tuple[list[str], list[str]]:
+    exact = [item for item in entries if not item.endswith(".")]
+    prefixes = [item for item in entries if item.endswith(".")]
+    return exact, prefixes
+
+
 def _import_aliases(tree: ast.AST) -> dict[str, str]:
     aliases: dict[str, str] = {}
     for node in ast.walk(tree):
@@ -165,6 +171,9 @@ def preflight_operator_sources(
             "file": str(solution_path), "api": "<python-source>",
             "error": "candidate solution must declare a Python adapter source",
         })
+    forbidden_exact, forbidden_prefixes = _split_exact_and_prefixes(policy["forbidden_api"])
+    npu_exact, npu_prefixes = _split_exact_and_prefixes(policy["allowed_torch_npu_api"])
+    torch_exact, torch_prefixes = _split_exact_and_prefixes(policy["allowed_torch_api"])
     for source in python_sources:
         relative_path = Path(source["path"])
         if relative_path.is_absolute() or ".." in relative_path.parts:
@@ -200,16 +209,16 @@ def preflight_operator_sources(
                         name = f"{base}.{getter.args[1].value}"
             if not name:
                 continue
-            if _matches(name, policy["forbidden_api"], policy["forbidden_api"]):
+            if _matches(name, forbidden_exact, forbidden_prefixes):
                 violations.append({"file": source["path"], "line": node.lineno, "api": name})
                 continue
             if name.startswith("torch_npu."):
-                allowed = _matches(name, policy["allowed_torch_npu_api"], policy["allowed_torch_npu_api"])
+                allowed = _matches(name, npu_exact, npu_prefixes)
             elif name.startswith("torch."):
                 allowed = (
                     _matches(name, [], policy["allowed_custom_op_prefix"])
                     if name.startswith("torch.ops.")
-                    else _matches(name, policy["allowed_torch_api"], [])
+                    else _matches(name, torch_exact, torch_prefixes)
                 )
             else:
                 continue

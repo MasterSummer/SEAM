@@ -436,9 +436,18 @@ def query_example(
                 except sqlite3.OperationalError:
                     pass
 
+        def _repo_rank(repo_name: str) -> int:
+            low = (repo_name or "").lower()
+            if "cann-samples" in low or "samples" in low:
+                return 0
+            if "asc-devkit" in low or "devkit" in low:
+                return 1
+            return 2
+
         role_rank = {"kernel": 0, "host": 1, "tiling": 2, "readme": 3, "other": 4}
         rows.sort(key=lambda r: (
             0 if (q_low and r["op_name_lower"] == q_low) else 1,
+            _repo_rank(r["repo"]),
             role_rank.get(r["role"], 9),
             len(r["rel_path"]),
         ))

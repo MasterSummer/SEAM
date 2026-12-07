@@ -6,7 +6,50 @@ import csv
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path
+
+_BUILTIN_TORCH_OPS_NS = {
+    "aten", "prims", "npu", "quantized", "quantized_decomposed",
+    "sparse", "nested", "c10d", "profiler", "autograd", "load_library",
+}
+
+
+def check_python_api_policy(task: Path, solution: dict) -> list[str]:
+    """Warn on unauthorized torch/torch_npu compute APIs in solution Python sources before full eval."""
+    sources = solution.get("sources") if isinstance(solution, dict) else None
+    if not isinstance(sources, list):
+        return []
+    has_py = any(isinstance(s, dict) and isinstance(s.get("path"), str) and s["path"].endswith(".py") for s in sources)
+    if not has_py:
+        return []
+    src_root = str(Path(__file__).resolve().parents[1])
+    if src_root not in sys.path:
+        sys.path.insert(0, src_root)
+    try:
+        from core.operator_constraints import preflight_operator_sources
+    except Exception:  # noqa: BLE001
+        return []
+    policy_path = Path(__file__).resolve().parents[2] / "docs" / "operator_constraints.example.json"
+    constraints = str(policy_path) if policy_path.is_file() else None
+    res = preflight_operator_sources(task, constraints)
+    out: list[str] = []
+    for v in res.get("violations") or []:
+        api = str(v.get("api") or "")
+        if api.startswith("<"):
+            continue
+        # Tolerate user-defined TORCH_LIBRARY custom op namespaces (e.g. torch.ops.my_op.run)
+        if api.startswith("torch.ops."):
+            parts = api.split(".")
+            ns = parts[2] if len(parts) > 2 else ""
+            if ns and ns not in _BUILTIN_TORCH_OPS_NS:
+                continue
+        loc = f"{v.get('file', '?')}:{v.get('line', '?')}"
+        out.append(
+            f"unauthorized torch/torch_npu API in {loc}: `{api}` "
+            "(move math into Ascend C op_kernel or official ast_scan will reject it)"
+        )
+    return out
 
 
 def sha256_prefix(path: Path) -> str:
@@ -140,8 +183,9 @@ def main() -> int:
         if not cpp_files or not any("TODO" not in p.read_text(errors="replace") for p in cpp_files):
             critical.append("op_kernel contains only TODO/empty sources")
 
-    # 3. general static Ascend C boundary/sync checks (warnings)
+    # 3. general static Ascend C boundary/sync checks & Python API policy check (warnings)
     warnings.extend(static_boundary_warnings(task))
+    warnings.extend(check_python_api_policy(task, solution))
 
     # 4. local smoke result and cumulative required case coverage for current candidate
     local = {}

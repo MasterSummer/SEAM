@@ -2400,6 +2400,70 @@ def test_make_task_card_unfolds_reference_and_ranks_standalone_kb_samples(tmp_pa
     assert "production repo — logic ref only" in ctx_text
     assert ctx_text.index("cann-samples") < ctx_text.index("ops-math")
 
+    # Even when ops-math has 8 matching files (> limit=6), cann-samples MUST NOT be truncated before sorting!
+    for i in range(8):
+        p = raw_examples / "ops-math" / "matmul_custom" / "op_kernel" / f"variant_{i}.cpp"
+        p.write_text(f"__aicore__ inline void Var{i}() {{ Matmul<a,b,c> mm; }}\n", encoding="utf-8")
+    db_many = tmp_path / "kb_many.sqlite"
+    build_mod.build_kb(
+        output_db=db_many,
+        cards_dir=REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "cards",
+        raw_docs_dir=tmp_path / "empty_docs",
+        raw_examples_dir=raw_examples,
+        cann_include=None,
+    )
+    # Also verify --refresh-kb-only regenerates reference.py & preloads Matmul card from reference_code
+    task2 = tmp_path / "OpaqueBlockOp"
+    _make_sample_task(task2)
+    d2 = json.loads((task2 / "definition.json").read_text(encoding="utf-8"))
+    d2["name"] = "OpaqueBlockOp"
+    d2["reference"] = "import torch\ndef run(a, b):\n    return torch.matmul(a, b)\n"
+    (task2 / "definition.json").write_text(json.dumps(d2), encoding="utf-8")
+    (task2 / "task_card").mkdir(parents=True)
+    (task2 / "task_card" / "boundary_profile.json").write_text("{}", encoding="utf-8")
+    proc_ref = subprocess.run(
+        [
+            sys.executable, str(SCRIPTS_DIR / "make_task_card.py"),
+            "--task", str(task2), "--output", str(task2 / "task_card"),
+            "--kb-db", str(db_many), "--refresh-kb-only",
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    assert (task2 / "task_card" / "reference.py").is_file()
+    ctx2 = (task2 / "task_card" / "kb_context.md").read_text(encoding="utf-8")
+    assert "05_matmul_hf32_fp32_splitk.md" in ctx2
+    assert "cann-samples" in ctx2 and ctx2.index("cann-samples") < ctx2.index("ops-math")
+
+    # review_solution warns on torch.matmul in main.py while allowing torch.empty + custom TORCH_LIBRARY namespace
+    rev_ws = tmp_path / "RevApiCheck"
+    (rev_ws / "op_kernel").mkdir(parents=True)
+    (rev_ws / "op_kernel" / "k.cpp").write_text("void k() {}\n", encoding="utf-8")
+    main_ok = (
+        "import torch\n"
+        "def run(x):\n"
+        "    tmp = torch.empty((4,), dtype=torch.float32, device=x.device)\n"
+        "    return torch.ops.my_custom_ns.stage1(x, tmp)\n"
+    )
+    (rev_ws / "main.py").write_text(main_ok, encoding="utf-8")
+    (rev_ws / "solution.json").write_text(
+        json.dumps({"sources": [{"path": "main.py", "content": main_ok}, {"path": "op_kernel/k.cpp", "content": "void k() {}\n"}]}),
+        encoding="utf-8",
+    )
+    subprocess.run([sys.executable, str(SCRIPTS_DIR / "review_solution.py"), "--task", str(rev_ws)], check=True)
+    rep_ok = json.loads((rev_ws / "review.json").read_text(encoding="utf-8"))
+    assert not any("unauthorized torch/torch_npu API" in w for w in rep_ok["warnings"])
+
+    main_bad = "import torch\ndef run(x):\n    return torch.matmul(x, x)\n"
+    (rev_ws / "main.py").write_text(main_bad, encoding="utf-8")
+    (rev_ws / "solution.json").write_text(
+        json.dumps({"sources": [{"path": "main.py", "content": main_bad}, {"path": "op_kernel/k.cpp", "content": "void k() {}\n"}]}),
+        encoding="utf-8",
+    )
+    subprocess.run([sys.executable, str(SCRIPTS_DIR / "review_solution.py"), "--task", str(rev_ws)], check=True)
+    rep_bad = json.loads((rev_ws / "review.json").read_text(encoding="utf-8"))
+    assert any("torch.matmul" in w for w in rep_bad["warnings"])
+
+
 
 
 
