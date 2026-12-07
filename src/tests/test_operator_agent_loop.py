@@ -2348,6 +2348,60 @@ def test_pipeline_audit_explain_diagnose_replay_task_card_and_review(tmp_path: P
     assert any("invalid JSON" in c for c in rev_data["critical"])
 
 
+def test_make_task_card_unfolds_reference_and_ranks_standalone_kb_samples(tmp_path: Path):
+    build_mod = _load_script("build_ascendc_kb")
+    card_mod = _load_script("make_task_card")
+
+    raw_examples = tmp_path / "raw_examples"
+    # Production repo example (should rank AFTER cann-samples)
+    prod_kernel = raw_examples / "ops-math" / "matmul_custom" / "op_kernel" / "matmul_custom.cpp"
+    prod_kernel.parent.mkdir(parents=True)
+    prod_kernel.write_text(
+        "__aicore__ inline void RunProd() { Matmul<a,b,c> mm; }\n",
+        encoding="utf-8",
+    )
+    # Standalone minimal example (should rank FIRST)
+    sample_kernel = raw_examples / "cann-samples" / "operator" / "matmul_custom" / "op_kernel" / "matmul_custom.cpp"
+    sample_kernel.parent.mkdir(parents=True)
+    sample_kernel.write_text(
+        "__aicore__ inline void RunSample() { Matmul<a,b,c> mm; }\n",
+        encoding="utf-8",
+    )
+
+    db_path = tmp_path / "kb_rank.sqlite"
+    build_mod.build_kb(
+        output_db=db_path,
+        cards_dir=REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "cards",
+        raw_docs_dir=tmp_path / "empty_docs",
+        raw_examples_dir=raw_examples,
+        cann_include=None,
+    )
+
+    task = tmp_path / "MatmulCustom"
+    _make_sample_task(task)
+    djson = json.loads((task / "definition.json").read_text(encoding="utf-8"))
+    djson["name"] = "MatmulCustom"
+    djson["reference"] = "import torch\n\ndef run(x):\n    return x * 2.0\n"
+    djson["custom_inputs"] = "import torch\n\ndef custom_inputs(axes, device):\n    return {'x': torch.ones((4,), device=device)}\n"
+    (task / "definition.json").write_text(json.dumps(djson), encoding="utf-8")
+
+    card_mod.make_card(task, task / "task_card", db_path=db_path)
+
+    ref_py = task / "task_card" / "reference.py"
+    ci_py = task / "task_card" / "custom_inputs.py"
+    assert ref_py.is_file()
+    assert ci_py.is_file()
+    ref_text = ref_py.read_text(encoding="utf-8")
+    assert "def run(x):" in ref_text and "READ-ONLY spec" in ref_text
+    assert "def custom_inputs(axes, device):" in ci_py.read_text(encoding="utf-8")
+
+    ctx_text = (task / "task_card" / "kb_context.md").read_text(encoding="utf-8")
+    assert "standalone sample" in ctx_text
+    assert "production repo — logic ref only" in ctx_text
+    assert ctx_text.index("cann-samples") < ctx_text.index("ops-math")
+
+
+
 
 
 

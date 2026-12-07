@@ -10,13 +10,27 @@ from typing import Any
 
 DEFAULT_POLICY: dict[str, list[str]] = {
     "allowed_torch_api": [
-        "torch.empty", "torch.empty_like", "torch.zeros", "torch.zeros_like",
-        "torch.ones", "torch.ones_like", "torch.full", "torch.full_like",
+        # Non-compute memory allocation & small metadata tensor construction
+        "torch.empty", "torch.empty_like", "torch.empty_strided",
+        "torch.zeros", "torch.zeros_like", "torch.ones", "torch.ones_like",
+        "torch.full", "torch.full_like",
+        "torch.tensor", "torch.as_tensor", "torch.scalar_tensor", "torch.arange",
+        # Dtypes & type inspection
         "torch.float16", "torch.float32", "torch.bfloat16", "torch.float64",
-        "torch.int8", "torch.int16", "torch.int32", "torch.int64", "torch.bool",
-        "torch.Size", "torch.pi", "torch.no_grad", "torch.manual_seed",
+        "torch.half", "torch.float",
+        "torch.int8", "torch.uint8", "torch.int16", "torch.int32", "torch.int64",
+        "torch.int", "torch.long", "torch.bool",
+        "torch.Size", "torch.device", "torch.dtype", "torch.is_tensor",
+        "torch.finfo", "torch.iinfo", "torch.pi",
+        "torch.no_grad", "torch.inference_mode", "torch.manual_seed",
+        # Zero-compute view / layout / shape helpers
+        "torch.reshape", "torch.squeeze", "torch.unsqueeze", "torch.transpose",
+        "torch.permute", "torch.flatten", "torch.split", "torch.chunk",
+        "torch.unbind", "torch.narrow", "torch.select", "torch.broadcast_shapes",
+        # Device & stream sync
         "torch.npu.synchronize", "torch.npu.current_device", "torch.npu.is_available",
         "torch.npu.device_count", "torch.npu.set_device", "torch.npu.get_device_name",
+        "torch.npu.current_stream", "torch.npu.Stream",
     ],
     "allowed_torch_npu_api": [
         "torch_npu.synchronize", "torch_npu.set_device", "torch_npu.get_device_name",

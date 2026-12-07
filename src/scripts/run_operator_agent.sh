@@ -449,15 +449,17 @@ Optional tools (on demand only):
 
 Rules:
 $PREFLIGHT_LINE
-1. Read task_card/checklist.md, task_card/boundary_profile.json, task_card/kb_context.md (preloaded CANN 8.3.RC1 cards, manifest & official operator examples), task_card/reference_audit.md (if present),
-   invalid_rules.md, api_desc.md, cases.csv, and required_cases.csv first, then definition.json and workload.jsonl.
+1. Read task_card/reference.py (clean unfolded PyTorch reference spec — plus task_card/custom_inputs.py if present), task_card/checklist.md, task_card/boundary_profile.json, task_card/kb_context.md (preloaded CANN 8.3.RC1 cards, manifest & official operator examples), task_card/reference_audit.md (if present),
+   invalid_rules.md, api_desc.md, cases.csv, and required_cases.csv first, then workload.jsonl.
+   Before writing code, trace every Optional (None) branch, .float() accumulation point, and sub-stage in task_card/reference.py.
    If task_card/reference_audit.md flags UUIDs as reference_nan_inf/reference_error, do NOT distort candidate math to match a broken reference.
 2. Write a valid KernelBench solution.json plus main.py / op_host / op_kernel EARLY (scaffold a minimal compilable solution.json within the first 15 minutes so timeout never leaves solution.json missing).
    Use task_card/question/op_host and task_card/question/op_kernel as signatures/registration skeletons only, and
    /opt/data/npu_kernelbench_runs/llm-cat/workspace only as a packaging reference.
-3. Correctness-First (CRITICAL — performance is NOT required):
-   - No torch.cat/reference bypass, no CPU fallback, no fake success. Follow docs/operator_constraints.example.json.
+3. Correctness-First & Multi-Stage Decomposition (CRITICAL — performance is NOT required):
+   - All mathematical computation MUST run inside your custom Ascend C op_kernel (no PyTorch math bypass, no CPU fallback, no fake success). Non-compute buffer allocation, dtypes, views/reshapes, and sync APIs are allowed in main.py per docs/operator_constraints.example.json.
    - Prefer the SIMPLEST provably-correct Ascend C design (fp32 accumulation, simple outer parallelism, explicit null-pointer guards for optional inputs). Avoid unnecessary complex mix_aic / hand-rolled async double buffering unless required to avoid timeout.
+   - **Multi-stage L4 strategy (100% legal & avoids SyncAll/mix_aic deadlocks)**: for complex multi-stage fused operators (Attention / ChunkGDN / ChunkKDA / Mamba / FFN), prefer splitting the math into 2–3 clean sequential launches of your OWN Ascend C custom op (via a \`stage\` scalar parameter or multiple registered custom ops) passing intermediate NPU GM buffers allocated with \`torch.empty(...)\` in main.py. Launch boundaries provide free hardware global barriers AND let you diff each intermediate stage directly against task_card/reference.py when debugging!
    - CANN 8.3.RC1 API traps: DataCopyPad Load (GM->UB) takes 4 args (with padParams) while Store (UB->GM) takes 3 args ONLY (NO padParams); Matmul kernel header is \`#include "lib/matmul_intf.h"\` (NEVER \`lib/matmul/matmul_intf.h\`); Host Matmul tiling needs \`#include "tiling/platform/platform_ascendc.h"\` + \`#include "tiling/tiling_api.h"\`.
 4. Iteration loop:
    - Build and run the 4-tier boundary ladder (\`--suite gate\`: tiny -> small edges -> medium -> largest).

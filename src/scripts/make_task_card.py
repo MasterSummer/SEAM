@@ -236,6 +236,17 @@ def build_kb_context(
         except Exception:  # noqa: BLE001
             matched_docs = []
 
+    # Prioritize standalone minimal examples (cann-samples / asc-devkit) ahead of heavy production repos
+    def _repo_rank(item: dict) -> int:
+        repo = str(item.get("repo") or "").lower()
+        if "cann-samples" in repo or "samples" in repo:
+            return 0
+        if "asc-devkit" in repo or "devkit" in repo:
+            return 1
+        return 2
+
+    matched_examples.sort(key=_repo_rank)
+
     # 3. Render task_card/kb_context.md (hierarchy: cards -> manifest -> preloaded examples/docs -> query_kb CLI)
     ctx: list[str] = [
         f"# Preloaded Ascend C 8.3.RC1 KB Context ({op_name})",
@@ -259,11 +270,21 @@ def build_kb_context(
     else:
         ctx.append(f"- db not built yet (`{resolved_db}`); use the cards above or build via `build_ascendc_kb.py`.")
 
-    ctx += ["", "## 3. Preloaded Official Operator Library & Example Matches", ""]
+    ctx += [
+        "",
+        "## 3. Preloaded Official Operator Library & Example Matches",
+        "",
+        "> **Usage rule**: Prefer `cann-samples` / `asc-devkit` standalone minimal skeletons for CANN 8.3 API wiring. "
+        "For heavy production repos (`ops-math` / `ops-nn` / `ops-transformer` / `ops-cv`), study ONLY math/edge-case logic — "
+        "**NEVER** copy repo-internal headers (e.g. `lib/matmul/matmul_intf.h`) or complex `mix_aic` double-buffer frameworks.",
+        "",
+    ]
     if matched_examples:
         for ex in matched_examples:
             apis = f" | APIs: `{ex['api_calls']}`" if ex.get("api_calls") else ""
-            ctx.append(f"- **[{ex.get('repo')}] `{ex.get('op_name')}` ({ex.get('role')})** -> `{ex.get('abs_path')}`{apis}")
+            repo_tag = str(ex.get("repo") or "")
+            note = " (standalone sample)" if _repo_rank(ex) < 2 else " (production repo — logic ref only)"
+            ctx.append(f"- **[{repo_tag}] `{ex.get('op_name')}` ({ex.get('role')}){note}** -> `{ex.get('abs_path')}`{apis}")
     else:
         ctx.append(
             f"- No direct operator-name hit for `{op_name}` in `examples` table. "
@@ -354,6 +375,26 @@ def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
         "",
     ]
     (output / "api_desc.md").write_text("\n".join(lines), encoding="utf-8")
+
+    # Unfold reference & optional custom_inputs into clean, readable Python files so the agent
+    # never has to parse escaped single-line JSON strings from definition.json.
+    ref_code = str(definition.get("reference") or "").strip()
+    if ref_code:
+        ref_header = [
+            f"# Reference specification for {name} (unfolded from definition.json — READ-ONLY spec; do NOT invoke as candidate)",
+            f"# Inputs : {', '.join(inputs.keys())}",
+            f"# Outputs: {', '.join(outputs.keys())}",
+            "",
+        ]
+        (output / "reference.py").write_text("\n".join(ref_header) + ref_code + "\n", encoding="utf-8")
+    custom_inputs_code = str(definition.get("custom_inputs") or "").strip()
+    if custom_inputs_code:
+        (output / "custom_inputs.py").write_text(
+            f"# Custom input generator for {name} (unfolded from definition.json — READ-ONLY)\n\n"
+            + custom_inputs_code
+            + "\n",
+            encoding="utf-8",
+        )
 
     (output / "validation").mkdir(parents=True, exist_ok=True)
     (output / "cases.jsonl").write_text("", encoding="utf-8")
