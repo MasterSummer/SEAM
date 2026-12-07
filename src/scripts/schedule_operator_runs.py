@@ -276,6 +276,21 @@ def load_tasks(path: Path) -> list[tuple[str, str]]:
     return result
 
 
+def should_resume_existing(out_dir: Path) -> bool:
+    """Return True if out_dir/workspace already contains candidate artifacts worth resuming."""
+    ws = out_dir / "workspace"
+    if not ws.is_dir():
+        return False
+    if (ws / "solution.json").is_file() or (ws / "best" / "solution.json").is_file():
+        return True
+    if (ws / "main.py").is_file():
+        return True
+    kernel_dir = ws / "op_kernel"
+    if kernel_dir.is_dir() and any(kernel_dir.glob("*.cpp")):
+        return True
+    return False
+
+
 def compute_launcher_timeout(
     budget: int,
     full_timeout: int,
@@ -344,6 +359,8 @@ def main() -> int:
                         help="startup stagger between concurrent workers to avoid API thundering herd")
     parser.add_argument("--skip-ref-audit", action="store_true",
                         help="skip the pre-flight reference audit (use for custom-input tasks)")
+    parser.add_argument("--resume-existing", action="store_true",
+                        help="auto-pass --resume on attempt 1 when out_dir/workspace already has candidate sources/solution.json; fresh tasks still start clean")
     parser.add_argument("--python", default=os.environ.get("FAST_PYTHON", sys.executable))
     args = parser.parse_args()
 
@@ -396,10 +413,13 @@ def main() -> int:
 
     all_states: list[TaskState] = []
     for level, name in task_list:
+        task_out = out_root / level / name
+        resume_init = bool(args.resume_existing and should_resume_existing(task_out))
         st = TaskState(
             level=level,
             name=name,
-            out_dir=out_root / level / name,
+            out_dir=task_out,
+            resume=resume_init,
             next_budget_s=args.initial_budget,
         )
         all_states.append(st)

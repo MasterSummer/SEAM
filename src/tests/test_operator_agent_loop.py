@@ -2483,6 +2483,48 @@ def test_make_task_card_unfolds_reference_and_ranks_standalone_kb_samples(tmp_pa
     assert any("syntax error" in c.lower() for c in rep_syn["critical"])
 
 
+def test_scheduler_resume_existing_detects_real_and_symlinked_workspaces(tmp_path: Path):
+    sched = _load_script("schedule_operator_runs")
+
+    # 1. Empty / missing workspace -> False (fresh run)
+    fresh_out = tmp_path / "out" / "level4" / "FreshOp"
+    assert sched.should_resume_existing(fresh_out) is False
+    (fresh_out / "workspace").mkdir(parents=True)
+    assert sched.should_resume_existing(fresh_out) is False
+
+    # 2. Workspace with solution.json -> True
+    res_out = tmp_path / "out" / "level4" / "SlaFwd"
+    (res_out / "workspace").mkdir(parents=True)
+    (res_out / "workspace" / "solution.json").write_text("{}", encoding="utf-8")
+    assert sched.should_resume_existing(res_out) is True
+
+    # 3. Symlinked workspace with best/solution.json -> True
+    old_ws = tmp_path / "old_run" / "workspace"
+    (old_ws / "best").mkdir(parents=True)
+    (old_ws / "best" / "solution.json").write_text("{}", encoding="utf-8")
+    sym_out = tmp_path / "out" / "level4" / "MsaSparse"
+    sym_out.mkdir(parents=True)
+    (sym_out / "workspace").symlink_to(old_ws)
+    assert sched.should_resume_existing(sym_out) is True
+
+    # 4. CLI accepts --resume-existing cleanly (empty task list exits 0)
+    tasks_json = tmp_path / "empty_tasks.json"
+    tasks_json.write_text("[]", encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable, str(SCRIPTS_DIR / "schedule_operator_runs.py"),
+            "--tasks", str(tasks_json),
+            "--data-root", str(tmp_path),
+            "--kernelbench-root", str(tmp_path),
+            "--output-root", str(tmp_path / "out"),
+            "--resume-existing",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+
 
 
 
