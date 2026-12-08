@@ -443,7 +443,8 @@ Core tools (primary loop):
     --feedback $WORKSPACE/feedback.jsonl --kernelbench-root $KB_ROOT
 
 Optional tools (on demand only):
-- sanitizer: \`python $REPO_ROOT/src/scripts/run_sanitizer.py --task $WORKSPACE --uuid <uuid> --tool memcheck|synccheck --device $DEVICE\`
+- sanitizer: \`python $REPO_ROOT/src/scripts/run_sanitizer.py --task $WORKSPACE --uuid <uuid> --tool memcheck|synccheck|racecheck|initcheck --device $DEVICE\`
+- repeatability probe: add \`--repeat 2\` to \`fast_iter.py run --workloads <uuid> --isolate\` to measure reference/candidate determinism on identical inputs.
 - checkpoint: \`python $REPO_ROOT/src/scripts/checkpoint.py --task $WORKSPACE --label <stage>\`
 - official smoke (\`kernel_eval.py smoke --limit 1\`), skeleton check (\`validate_task_card.py\`), selftest (\`selftest_eval.py\`).
 
@@ -469,6 +470,7 @@ $PREFLIGHT_LINE
      \`analysis/diagnosis.md\` + \`analysis/failure-card.md\`. Before editing, write \`analysis/unknowns.md\` with known facts,
      unknowns, rejected paths, and one discriminating experiment.
    - Work in short iterations: one failing UUID, one hypothesis, one change, one local test, record in \`notes.md\`.
+   - **Scientific debugging discipline**: before editing, record baseline error on the target UUID; if an edit worsens the error or regresses passing cases, **revert immediately** (never stack heuristic offset/magic-number guesses). On multi-stage or opaque numerical errors, diff intermediate stage tensors against \`task_card/reference.py\` or probe with tiny synthetic inputs (zeros/ones/ramp) to isolate the exact diverging stage.
    - If two consecutive iterations yield no new evidence, invoke \`diagnose_agent.py\` or escalate with the unknown list.
    - Before final full: run \`review_solution.py\` (fix every critical item), verify workspace/blockDim/UB sizes, and pass tiny + largest without RUNTIME_ERROR.
    - After a failed full, read \`replay.json\` and fix those UUIDs locally before re-running full.

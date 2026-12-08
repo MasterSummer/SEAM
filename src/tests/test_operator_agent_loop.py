@@ -2524,6 +2524,206 @@ def test_scheduler_resume_existing_detects_real_and_symlinked_workspaces(tmp_pat
     assert proc.returncode == 0, proc.stderr
 
 
+def test_general_instruments_branch_coverage_microscope_grouping_initcheck_and_scheduler_cleanup(tmp_path: Path, monkeypatch):
+    import shutil
+    import signal
+    import time
+    import torch
+
+    mtc = _load_script("make_task_card")
+    fp = _load_script("fast_probe")
+    ef = _load_script("explain_failure")
+    rf = _load_script("replay_full")
+
+    # 1. make_task_card covers optional_present combos, discrete scalar attrs, and per-dtype largest cases
+    t_dir = tmp_path / "MultiBranchOp"
+    t_dir.mkdir()
+    definition = {
+        "name": "MultiBranchOp",
+        "inputs": {
+            "x": {"type": "tensor", "dtype": "float16"},
+            "mask": {"type": "tensor", "dtype": "bool", "optional": True},
+            "pse": {"type": "tensor", "dtype": "float16", "optional": True},
+            "mode": {"type": "scalar", "dtype": "int"},
+        },
+        "outputs": {"y": {"type": "tensor", "dtype": "float16"}},
+        "reference": "def run(x, mask=None, pse=None, mode=0):\n    return x\n",
+    }
+    (t_dir / "definition.json").write_text(json.dumps(definition), encoding="utf-8")
+    wls = [
+        {"uuid": "u-m0-base", "inputs": {"x": {"shape": [2, 16], "dtype": "float16"}, "mode": {"type": "scalar", "value": 0}}},
+        {"uuid": "u-m1-mask", "inputs": {"x": {"shape": [2, 32], "dtype": "float16"}, "mask": {"shape": [2, 32], "dtype": "bool"}, "mode": {"type": "scalar", "value": 1}}},
+        {"uuid": "u-m2-pse", "inputs": {"x": {"shape": [2, 32], "dtype": "float16"}, "pse": {"shape": [2, 32], "dtype": "float16"}, "mode": {"type": "scalar", "value": 2}}},
+        {"uuid": "u-m3-both", "inputs": {"x": {"shape": [4, 32], "dtype": "float16"}, "mask": {"shape": [4, 32], "dtype": "bool"}, "pse": {"shape": [4, 32], "dtype": "float16"}, "mode": {"type": "scalar", "value": 2}}},
+        {"uuid": "u-m4-mode4", "inputs": {"x": {"shape": [4, 64], "dtype": "float16"}, "mode": {"type": "scalar", "value": 4}}},
+        {"uuid": "u-m5-both2", "inputs": {"x": {"shape": [8, 32], "dtype": "float16"}, "mask": {"shape": [8, 32], "dtype": "bool"}, "pse": {"shape": [8, 32], "dtype": "float16"}, "mode": {"type": "scalar", "value": 3}}},
+        {"uuid": "u-fp32-sm", "inputs": {"x": {"shape": [4, 32], "dtype": "float32"}, "mode": {"type": "scalar", "value": 0}}},
+        {"uuid": "u-int8-sm", "inputs": {"x": {"shape": [4, 32], "dtype": "int8"}, "mode": {"type": "scalar", "value": 0}}},
+        {"uuid": "u-int8-lg", "inputs": {"x": {"shape": [256, 512], "dtype": "int8"}, "mode": {"type": "scalar", "value": 0}}},
+        {"uuid": "u-fp16-lg", "inputs": {"x": {"shape": [512, 512], "dtype": "float16"}, "mode": {"type": "scalar", "value": 0}}},
+    ]
+    # Add a third optional input (scale) so its combo is not coincidentally consumed by dtype:bool
+    definition["inputs"]["scale"] = {"type": "tensor", "dtype": "float16", "optional": True}
+    (t_dir / "definition.json").write_text(json.dumps(definition), encoding="utf-8")
+    wls[5]["inputs"]["scale"] = {"shape": [8, 32], "dtype": "float16"}
+    (t_dir / "workload.jsonl").write_text("\n".join(json.dumps(w) for w in wls) + "\n", encoding="utf-8")
+    mtc.make_card(t_dir, t_dir / "task_card")
+
+    bp = json.loads((t_dir / "task_card" / "boundary_profile.json").read_text(encoding="utf-8"))
+    assert set(bp["optional_inputs"]) >= {"mask", "pse", "scale"}
+    assert "mask,pse,scale" in bp["optional_combos"] and "pse" in bp["optional_combos"]
+    req_rows = list(csv.DictReader((t_dir / "task_card" / "required_cases.csv").open(encoding="utf-8")))
+    req_uuids = {r["uuid"] for r in req_rows}
+    req_reasons = {r["reason"] for r in req_rows}
+    assert {"u-m0-base", "u-m1-mask", "u-m2-pse", "u-m5-both2", "u-int8-lg", "u-fp16-lg"}.issubset(req_uuids)
+    assert any(r.startswith("optional:") for r in req_reasons)
+    assert any(r.startswith("attr:mode=") for r in req_reasons)
+    assert any(r.startswith("largest:int8") for r in req_reasons)
+
+    # 2. fast_probe raw microscope: matched_ratio, cap_exceeded_count, value_range, top_errors, and repeatability
+    ref = torch.ones((4, 8), dtype=torch.float32) * 10.0
+    cand = ref.clone()
+    cand[1, 3] = 0.0    # abs=10.0
+    cand[2, 5] = 20.0   # abs=10.0
+    cand[3, 7] = 10.5   # abs=0.5 (within cap=1.0, fails tol)
+    det = fp.summarize_tensor_error(
+        [cand], [ref], atol=1e-3, rtol=1e-3, max_error_cap=1.0,
+        eval_status="INCORRECT_NUMERICAL", required_ratio=0.99, top_k=5,
+    )[0]
+    assert det["matched_ratio"] == round(1.0 - 3 / 32, 6)
+    assert det["required_matched_ratio"] == 0.99
+    assert det["cap_exceeded_count"] == 2
+    assert det["cand_stats"]["min"] == 0.0 and det["cand_stats"]["max"] == 20.0
+    assert det["ref_stats"]["min"] == 10.0 and det["ref_stats"]["max"] == 10.0
+    assert len(det["top_errors"]) == 3
+    assert det["top_errors"][0]["abs_err"] == 10.0
+
+    rep_same = fp.compare_tensor_runs([ref], [ref.clone()])
+    assert rep_same["deterministic"] is True and rep_same["diff_count"] == 0
+    rep_diff = fp.compare_tensor_runs([ref], [cand])
+    assert rep_diff["deterministic"] is False and rep_diff["diff_count"] == 3 and rep_diff["max_abs_diff"] == 10.0
+
+    # 3. explain_failure GROUP BY metadata + initcheck on E3_numerical NaN + replay_full rendering
+    out_ef = tmp_path / "ef_run"
+    ws_ef = out_ef / "workspace"
+    shutil.copytree(t_dir, ws_ef)
+    (out_ef / "run.json").write_text(json.dumps({"task": "MultiBranchOp", "agent_exit": 0, "build_gate": 0, "full_exit": 1}))
+    (ws_ef / "final-feedback.jsonl").write_text(
+        json.dumps({
+            "kind": "full",
+            "status": "completed",
+            "summary": "full 3/6 passed (complete)",
+            "attribution": "candidate",
+            "metrics": {"operator_passed": False, "passed_workloads": 3, "total_workloads": 6, "statuses": {"PASSED": 3, "INCORRECT_NUMERICAL": 3}},
+            "failures": [
+                {"workload": "u-m1-mask", "status": "INCORRECT_NUMERICAL", "has_nan": True, "max_absolute_error": 10.0},
+                {"workload": "u-fp32-sm", "status": "INCORRECT_NUMERICAL", "max_absolute_error": 65536.0},
+                {"workload": "u-int8-lg", "status": "INCORRECT_NUMERICAL", "max_absolute_error": 1e7},
+            ],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    san_calls: list[tuple[str, str]] = []
+
+    def fake_san(task, uuid, tool, device, out_dir, timeout=180):
+        san_calls.append((uuid, tool))
+        return {"available": True, "status": "errors_found", "tool": tool, "uuid": uuid, "error_count": 1, "first_error": "uninitialized read"}
+
+    monkeypatch.setattr(ef, "run_conditional_sanitizer", fake_san)
+    monkeypatch.setattr(ef, "probe_one", lambda t, u, d, timeout=120, repeat=1: {
+        "uuid": u, "status": "INCORRECT_NUMERICAL", "stage": "candidate",
+        "error_details": [det],
+        "repeatability": {"reference": rep_same, "candidate": rep_same},
+    })
+    monkeypatch.setattr(sys, "argv", ["explain_failure.py", "--task", str(ws_ef), "--probe", "--sanitize", "--no-notes"])
+    assert ef.main() == 0
+    assert san_calls and san_calls[0][1] == "initcheck" and san_calls[0][0] == "u-m1-mask"
+
+    ev_json = json.loads((ws_ef / "analysis" / "evidence.json").read_text(encoding="utf-8"))
+    assert len(ev_json["failure_groups"]) == 3
+    fc_md = (ws_ef / "analysis" / "failure-card.md").read_text(encoding="utf-8")
+    assert "Failure Groups (GROUP BY" in fc_md
+    assert "Repeatability Probe" in fc_md
+    assert "top_errors:" in fc_md
+
+    (ws_ef / "replay.json").write_text(json.dumps({"failed_uuids": ["u-m1-mask", "u-fp32-sm", "u-int8-lg"]}), encoding="utf-8")
+    na_txt = rf.format_next_action_prompt(ws_ef, REPO_ROOT, device="0")
+    assert "Failure groups" in na_txt
+    assert "Repeatability (2x same input)" in na_txt
+    assert "Top error samples" in na_txt
+
+    # 4. schedule_operator_runs --batch-timeout & SIGTERM cleanly kill child process groups (zero orphans)
+    def _is_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    fake_runner = tmp_path / "fake_runner.sh"
+    child_pid_file = tmp_path / "grandchild.pid"
+    fake_runner.write_text(
+        "#!/usr/bin/env bash\n"
+        f"sleep 60 &\n"
+        f"echo $! > \"{child_pid_file}\"\n"
+        "wait\n",
+        encoding="utf-8",
+    )
+    fake_runner.chmod(0o755)
+    tasks_file = tmp_path / "sig_tasks.json"
+    tasks_file.write_text(json.dumps([["level4", "SlowOp"]]), encoding="utf-8")
+
+    # 4a. --batch-timeout 2
+    sched_out_bt = tmp_path / "sched_bt"
+    wrapper_bt = (
+        f"import sys; sys.path.insert(0, {str(SCRIPTS_DIR)!r}); "
+        f"import schedule_operator_runs as s; from pathlib import Path; "
+        f"s.RUNNER = Path({str(fake_runner)!r}); "
+        f"sys.argv = ['schedule_operator_runs.py', '--tasks', {str(tasks_file)!r}, "
+        f"'--data-root', {str(tmp_path)!r}, '--kernelbench-root', {str(tmp_path)!r}, "
+        f"'--output-root', {str(sched_out_bt)!r}, '--pooled', '--cards', '0', '--workers', '1', "
+        f"'--stagger-seconds', '0', '--batch-timeout', '2']; "
+        f"raise SystemExit(s.main())"
+    )
+    p_bt = subprocess.run([sys.executable, "-c", wrapper_bt], capture_output=True, text=True, timeout=20, check=False)
+    assert p_bt.returncode == 124
+    assert (sched_out_bt / "summary.json").is_file()
+    assert json.loads((sched_out_bt / "summary.json").read_text(encoding="utf-8"))[0]["status"] == "stopped_batch_timeout"
+    if child_pid_file.is_file():
+        assert not _is_alive(int(child_pid_file.read_text(encoding="utf-8").strip()))
+
+    # 4b. SIGTERM sent directly to scheduler propagates to child session & leaves zero orphan grandchild
+    child_pid_file.unlink(missing_ok=True)
+    sched_out_sig = tmp_path / "sched_sig"
+    wrapper_sig = (
+        f"import sys; sys.path.insert(0, {str(SCRIPTS_DIR)!r}); "
+        f"import schedule_operator_runs as s; from pathlib import Path; "
+        f"s.RUNNER = Path({str(fake_runner)!r}); "
+        f"sys.argv = ['schedule_operator_runs.py', '--tasks', {str(tasks_file)!r}, "
+        f"'--data-root', {str(tmp_path)!r}, '--kernelbench-root', {str(tmp_path)!r}, "
+        f"'--output-root', {str(sched_out_sig)!r}, '--pooled', '--cards', '0', '--workers', '1', "
+        f"'--stagger-seconds', '0']; "
+        f"raise SystemExit(s.main())"
+    )
+    p_sig = subprocess.Popen([sys.executable, "-c", wrapper_sig], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.time() + 10.0
+        while time.time() < deadline and not child_pid_file.is_file():
+            time.sleep(0.1)
+        assert child_pid_file.is_file(), "fake runner never started grandchild"
+        gpid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        p_sig.send_signal(signal.SIGTERM)
+        rc_sig = p_sig.wait(timeout=15)
+        assert rc_sig == 143
+        assert (sched_out_sig / "summary.json").is_file()
+        assert not _is_alive(gpid), f"orphan grandchild {gpid} survived scheduler SIGTERM!"
+    finally:
+        if p_sig.poll() is None:
+            p_sig.kill()
+            p_sig.wait(timeout=5)
+
+
+
 
 
 

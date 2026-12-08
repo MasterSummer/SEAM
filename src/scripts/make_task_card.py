@@ -418,6 +418,28 @@ def build_kb_context(
     }
 
 
+def _active_input_names(workload: dict, definition: dict | None = None) -> set[str]:
+    """Return input names that are actively provided (non-None) in this workload."""
+    active: set[str] = set()
+    wl_inputs = workload.get("inputs") or {}
+    for k, spec in wl_inputs.items():
+        if spec is None:
+            continue
+        if isinstance(spec, dict):
+            stype = str(spec.get("type") or "").lower()
+            if stype == "none":
+                continue
+            if stype == "scalar" and spec.get("value") is None:
+                continue
+            if "value" in spec and spec.get("value") is None and "shape" not in spec:
+                continue
+        active.add(str(k))
+    # Also include symbolic-axes tensor inputs resolved from definition
+    for name, _shape, _dtype in tensor_specs(workload, definition=definition):
+        active.add(str(name))
+    return active
+
+
 def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
     definition = json.loads((task / "definition.json").read_text(encoding="utf-8"))
     workloads = load_workloads(task)
@@ -462,6 +484,20 @@ def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
 
     (output / "validation").mkdir(parents=True, exist_ok=True)
     (output / "cases.jsonl").write_text("", encoding="utf-8")
+    # Identify inputs whose presence varies across workloads (or marked optional in definition)
+    active_per_wl = [_active_input_names(w, definition=definition) for w in workloads]
+    all_seen_inputs: set[str] = set().union(*active_per_wl) if active_per_wl else set()
+    varying_inputs: set[str] = set()
+    for inp_name, inp_spec in inputs.items():
+        if isinstance(inp_spec, dict) and inp_spec.get("optional"):
+            varying_inputs.add(str(inp_name))
+    if len(active_per_wl) >= 2:
+        for inp_name in all_seen_inputs:
+            present_cnt = sum(1 for s in active_per_wl if inp_name in s)
+            if 0 < present_cnt < len(active_per_wl):
+                varying_inputs.add(inp_name)
+    optional_keys_sorted = sorted(varying_inputs)
+
     case_rows = []
     matrix_groups: dict[tuple, list[str]] = {}
     check_rows = []
@@ -471,6 +507,7 @@ def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
         shapes = "; ".join(f"{name}:{shape}" for name, shape, _ in info["shapes"])
         dtypes = ",".join(info["dtypes"])
         attrs_text = json.dumps(info["attrs"], ensure_ascii=False, sort_keys=True)
+        opt_present = ",".join(k for k in optional_keys_sorted if k in active_per_wl[index])
         tolerance = workload.get("tolerance") or {}
         case_rows.append({
             "case_id": index,
@@ -478,6 +515,7 @@ def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
             "shapes": shapes,
             "dtypes": dtypes,
             "attrs": attrs_text,
+            "optional_present": opt_present,
             "ranks": ",".join(map(str, info["ranks"])),
             "tail": int(info["tail"]),
             "empty": int(info["empty"]),
@@ -531,13 +569,14 @@ def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
     max_last_dim_bytes = 0
     scalar_values: dict[str, list[Any]] = {}
     for workload in workloads:
-        for _, shape, dtype in tensor_specs(workload):
+        for _, shape, dtype in tensor_specs(workload, definition=definition):
             if shape:
                 max_last_dim_bytes = max(max_last_dim_bytes, int(shape[-1]) * SIZE_BYTES.get(dtype, 4))
         for k, v in attrs(workload).items():
             vals = scalar_values.setdefault(k, [])
             if v not in vals:
                 vals.append(v)
+    optional_combos = sorted({str(row.get("optional_present") or "") for row in case_rows}) if optional_keys_sorted else []
     has_tail_any = any(int(row.get("tail") or 0) == 1 for row in case_rows)
     has_empty_any = any(int(row.get("empty") or 0) == 1 for row in case_rows)
     has_non_last_any = any(int(row.get("non_last") or 0) == 1 for row in case_rows)
@@ -555,6 +594,8 @@ def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
         "int32_risk": int32_risk,
         "ub_row_risk": ub_row_risk,
         "scalar_values": scalar_values,
+        "optional_inputs": optional_keys_sorted,
+        "optional_combos": optional_combos,
     }
     (output / "boundary_profile.json").write_text(
         json.dumps(boundary_profile, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -667,12 +708,74 @@ def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
         for dtype, row in sorted(by_dtype.items()):
             add(2, f"dtype:{dtype}", row)
 
+        # Tier 2 (branch coverage): only add smallest representative for optional-input combos
+        # or discrete scalar attr values NOT already covered by earlier Tier 1/2 picks,
+        # and avoid stealing the single largest case away from Tier 4.
+        branch_added = 0
+        largest_uuid = str(sorted_rows[-1].get("uuid") or "") if len(sorted_rows) > 1 else ""
+        covered_rows = [r for r in sorted_rows if str(r.get("uuid") or "") in seen_uuids]
+        if optional_keys_sorted:
+            covered_opt_combos = {str(r.get("optional_present") or "") for r in covered_rows}
+            seen_opt_combos = set(covered_opt_combos)
+            for row in sorted_rows:
+                combo = str(row.get("optional_present") or "")
+                if combo not in seen_opt_combos and str(row.get("uuid") or "") != largest_uuid:
+                    seen_opt_combos.add(combo)
+                    label = f"optional:{combo or 'none'}"
+                    before = len(required)
+                    add(2, label, row)
+                    if len(required) > before:
+                        covered_rows.append(row)
+                        branch_added += 1
+                    if len(seen_opt_combos) >= 6:
+                        break
+        for k in sorted(scalar_values.keys()):
+            vals = scalar_values[k]
+            if not (2 <= len(vals) <= 8):
+                continue
+            # Only cover discrete enum/bool/int/str attributes (skip arbitrary floats)
+            if any(isinstance(v, float) for v in vals):
+                continue
+            covered_vals = {json.loads(str(r.get("attrs") or "{}")).get(k) for r in covered_rows}
+            for v in vals:
+                if branch_added >= 12 or v in covered_vals:
+                    continue
+                target_row = next(
+                    (
+                        r for r in sorted_rows
+                        if json.loads(str(r.get("attrs") or "{}")).get(k) == v
+                        and str(r.get("uuid") or "") not in seen_uuids
+                        and str(r.get("uuid") or "") != largest_uuid
+                    ),
+                    None,
+                )
+                if target_row is None:
+                    continue
+                before = len(required)
+                add(2, f"attr:{k}={v}", target_row)
+                if len(required) > before:
+                    covered_rows.append(target_row)
+                    covered_vals.add(v)
+                    branch_added += 1
+
         # Tier 3: median-sized case for multi-tile / multi-core check
         if len(sorted_rows) >= 3:
             add(3, "medium", sorted_rows[len(sorted_rows) // 2])
 
-        # Tier 4: largest case (int32 / UB / workspace / timeout gate)
+        # Tier 4: largest overall + largest per additional dtype when large (catches per-dtype int32/UB issues)
         add(4, "largest", sorted_rows[-1])
+        largest_by_dtype: dict[str, dict] = {}
+        for row in sorted_rows:
+            for dtype in str(row.get("dtypes") or "").split(","):
+                if dtype:
+                    largest_by_dtype[dtype] = row
+        extra_large = 0
+        for dtype, row in sorted(largest_by_dtype.items()):
+            if int(row.get("max_numel") or 0) >= 65536 and str(row.get("uuid") or "") not in seen_uuids:
+                add(4, f"largest:{dtype}", row)
+                extra_large += 1
+                if extra_large >= 3:
+                    break
 
     with (output / "required_cases.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)

@@ -298,10 +298,10 @@ Rules (STRICT):
 1. NEVER modify op_host/, op_kernel/, main.py, solution.json, definition.json, or workload.jsonl.
 2. NEVER run `kernel_eval.py full`.
 3. You MAY read source/log/plog files and run fast isolated diagnostic commands via bash:
-   - isolated single-case probe (outputs stage, bad_dims, error_pattern, and dedicated plog):
+   - isolated single-case probe (outputs stage, bad_dims, top_errors, matched_ratio/cap, repeatability with `--repeat 2`, and dedicated plog):
      `python {HERE / 'fast_iter.py'} run --task {task} --workloads <uuid> --limit 1 --device {device} --timeout 90 --isolate`
-   - on-demand Ascend mssanitizer (memcheck for GM/UB OOB & alignment; synccheck/racecheck for deadlocks/races):
-     `python {HERE / 'run_sanitizer.py'} --task {task} --uuid <uuid> --tool memcheck|synccheck|racecheck --device {device} --timeout 180`
+   - on-demand Ascend mssanitizer (memcheck for GM/UB OOB & alignment; synccheck/racecheck for deadlocks/races; initcheck for uninitialized UB/GM reads / NaN):
+     `python {HERE / 'run_sanitizer.py'} --task {task} --uuid <uuid> --tool memcheck|synccheck|racecheck|initcheck --device {device} --timeout 180`
    - local CANN 8.3.RC1 Knowledge Base lookup (exact local header signatures, error codes, T0/T1 cards, official CANN docs & operator examples — use instead of grepping the whole include tree):
      `python {HERE / 'query_kb.py'} symbol <StructOrAPI>`
      `python {HERE / 'query_kb.py'} error <CodeOrMsg>`

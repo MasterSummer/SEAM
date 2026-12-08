@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -361,6 +362,8 @@ def main() -> int:
                         help="skip the pre-flight reference audit (use for custom-input tasks)")
     parser.add_argument("--resume-existing", action="store_true",
                         help="auto-pass --resume on attempt 1 when out_dir/workspace already has candidate sources/solution.json; fresh tasks still start clean")
+    parser.add_argument("--batch-timeout", type=int, default=int(os.environ.get("SEAM_BATCH_TIMEOUT", "0")),
+                        help="optional global batch wall-clock deadline in seconds (0 = unlimited); cleanly terminates all child process groups on expiry")
     parser.add_argument("--python", default=os.environ.get("FAST_PYTHON", sys.executable))
     args = parser.parse_args()
 
@@ -427,8 +430,42 @@ def main() -> int:
 
     inflight = {"count": len(all_states)}
     done_event = threading.Event()
+    stop_requested = threading.Event()
+    stop_reason: dict[str, str] = {"reason": ""}
+    proc_lock = threading.Lock()
+    active_procs: set[subprocess.Popen] = set()
+    batch_deadline = (time.time() + int(args.batch_timeout)) if int(args.batch_timeout) > 0 else None
     if not all_states:
         done_event.set()
+
+    def _on_signal(signum: int, _frame: object) -> None:
+        stop_reason["reason"] = f"signal_{signum}"
+        stop_requested.set()
+        done_event.set()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    def terminate_all_active(grace_s: float = 10.0) -> None:
+        with proc_lock:
+            procs = list(active_procs)
+        for p in procs:
+            if p.poll() is None:
+                try:
+                    os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        p.terminate()
+                    except OSError:
+                        pass
+        end_wait = time.time() + max(0.2, grace_s)
+        while time.time() < end_wait:
+            if all(p.poll() is not None for p in procs):
+                return
+            time.sleep(0.1)
+        for p in procs:
+            if p.poll() is None:
+                kill_process_group(p, grace_s=0.0)
 
     def emit(*cols: object) -> None:
         with lock:
@@ -438,10 +475,18 @@ def main() -> int:
     def worker(slot: int, worker_idx: int) -> None:
         if args.stagger_seconds > 0 and worker_idx > 0:
             done_event.wait(timeout=worker_idx * args.stagger_seconds)
-        while not done_event.is_set():
+        while not done_event.is_set() and not stop_requested.is_set():
+            if batch_deadline is not None and time.time() >= batch_deadline:
+                stop_reason["reason"] = "batch_timeout"
+                stop_requested.set()
+                done_event.set()
+                break
             task_state = pop_eligible(None if pooled_mode else slot)
             if task_state is None:
                 continue
+            if stop_requested.is_set() or (batch_deadline is not None and time.time() >= batch_deadline):
+                enqueue(task_state)
+                break
 
             if not pooled_mode:
                 card = slot
@@ -530,6 +575,7 @@ def main() -> int:
                 extra_timeout=args.launcher_extra_timeout,
             )
             log_file = task_state.out_dir / f"launcher-a{task_state.attempts}.log"
+            interrupted = False
             with log_file.open("w", encoding="utf-8") as log:
                 proc = subprocess.Popen(
                     cmd,
@@ -538,13 +584,50 @@ def main() -> int:
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                 )
+                with proc_lock:
+                    active_procs.add(proc)
                 try:
-                    code = int(proc.wait(timeout=launcher_timeout))
-                except subprocess.TimeoutExpired:
-                    kill_process_group(proc, grace_s=15.0)
-                    code = 124
+                    proc_deadline = started + launcher_timeout
+                    if batch_deadline is not None:
+                        proc_deadline = min(proc_deadline, batch_deadline)
+                    while True:
+                        if stop_requested.is_set():
+                            interrupted = True
+                            kill_process_group(proc, grace_s=10.0)
+                            code = 143
+                            break
+                        rem = proc_deadline - time.time()
+                        if rem <= 0:
+                            if batch_deadline is not None and time.time() >= batch_deadline:
+                                interrupted = True
+                                stop_reason["reason"] = "batch_timeout"
+                                stop_requested.set()
+                                done_event.set()
+                            kill_process_group(proc, grace_s=15.0)
+                            code = 124
+                            break
+                        try:
+                            code = int(proc.wait(timeout=min(1.0, rem)))
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+                finally:
+                    with proc_lock:
+                        active_procs.discard(proc)
             dur = int(time.time() - started)
             task_state.total_budget_used += dur
+
+            if interrupted or stop_requested.is_set():
+                task_state.status = f"stopped_{stop_reason.get('reason') or 'interrupted'}"
+                emit("END", slot_label, task_state.level, task_state.name, f"attempt={task_state.attempts}",
+                     f"exit={code}", f"dur={dur}s", f"triage={task_state.last_triage}",
+                     f"action={task_state.status}", f"next_prio={task_state.priority}", time.strftime("%F %T"))
+                with cond:
+                    inflight["count"] -= 1
+                    if inflight["count"] <= 0:
+                        done_event.set()
+                        cond.notify_all()
+                break
 
             triage_path = task_state.out_dir / "workspace" / "triage.json"
             triage: dict = {}
@@ -592,8 +675,20 @@ def main() -> int:
     threads = [threading.Thread(target=worker, args=(s, idx), daemon=True) for idx, s in enumerate(worker_slots)]
     for t in threads:
         t.start()
-    for t in threads:
-        t.join()
+    while any(t.is_alive() for t in threads):
+        if batch_deadline is not None and time.time() >= batch_deadline and not stop_requested.is_set():
+            stop_reason["reason"] = "batch_timeout"
+            stop_requested.set()
+            done_event.set()
+        if stop_requested.is_set():
+            with cond:
+                cond.notify_all()
+            terminate_all_active(grace_s=10.0)
+            for t in threads:
+                t.join(timeout=15.0)
+            break
+        for t in threads:
+            t.join(timeout=0.5)
 
     summary = [
         {
@@ -612,9 +707,9 @@ def main() -> int:
         for s in all_states
     ]
     (out_root / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    emit("DONE", time.strftime("%F %T"))
-    print(json.dumps({"output_root": str(out_root), "tasks": len(summary)}, ensure_ascii=False))
-    return 0
+    emit("DONE", stop_reason.get("reason") or "completed", time.strftime("%F %T"))
+    print(json.dumps({"output_root": str(out_root), "tasks": len(summary), "stop_reason": stop_reason.get("reason") or "completed"}, ensure_ascii=False))
+    return 124 if stop_reason.get("reason") == "batch_timeout" else (143 if stop_reason.get("reason", "").startswith("signal_") else 0)
 
 
 if __name__ == "__main__":

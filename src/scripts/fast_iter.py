@@ -756,6 +756,7 @@ def run(
     auto_isolate: bool = True,
     auto_sanitize: bool = True,
     eval_dir_name: str = "fast_eval",
+    repeat: int = 1,
 ) -> dict:
     all_workloads = [
         json.loads(line) for line in (task / "workload.jsonl").read_text(encoding="utf-8").splitlines()
@@ -777,6 +778,7 @@ def run(
             auto_isolate=auto_isolate,
             auto_sanitize=auto_sanitize,
             eval_dir_name=eval_dir_name,
+            repeat=repeat,
         )
 
 
@@ -792,6 +794,7 @@ def _run_on_device(
     auto_isolate: bool,
     auto_sanitize: bool,
     eval_dir_name: str = "fast_eval",
+    repeat: int = 1,
 ) -> dict:
     fast = sync_eval_dir(task, staged, selected, device, eval_dir_name=eval_dir_name)
     plog_root = fast / "plog"
@@ -799,6 +802,8 @@ def _run_on_device(
     env = os.environ.copy()
     env["ASCEND_RT_VISIBLE_DEVICES"] = str(device)
     env["PYTHONUNBUFFERED"] = "1"
+    if int(repeat) > 1:
+        env["SEAM_PROBE_REPEAT"] = str(int(repeat))
     kb_src = _kb_src_path()
     env["PYTHONPATH"] = kb_src + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     started = time.time()
@@ -1163,6 +1168,7 @@ def main() -> int:
         cmd.add_argument("--isolate", action="store_true", help="run each workload in an isolated blocking subprocess")
         cmd.add_argument("--no-auto-isolate", action="store_true", help="disable automatic single-case isolated repro on runtime/timeout failures")
         cmd.add_argument("--no-auto-sanitize", action="store_true", help="disable automatic live memcheck on 507015 failures")
+        cmd.add_argument("--repeat", type=int, default=1, help="repeat candidate & reference N times on identical inputs to measure determinism")
     args = parser.parse_args()
     task = Path(args.task).expanduser().resolve()
     if args.command == "bootstrap":
@@ -1181,7 +1187,7 @@ def main() -> int:
     result = run(
         task, staged, args.limit, args.workloads, args.device, args.timeout, args.suite,
         isolate=args.isolate, auto_isolate=not args.no_auto_isolate, auto_sanitize=not args.no_auto_sanitize,
-        eval_dir_name=eval_dir_name,
+        eval_dir_name=eval_dir_name, repeat=args.repeat,
     )
     res_path = task / eval_dir_name / "result.json"
     res_path.write_text(

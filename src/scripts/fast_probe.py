@@ -216,6 +216,73 @@ def _compute_bad_dims(mask: torch.Tensor) -> list[dict]:
     return bad_dims
 
 
+def _tensor_basic_stats(t: torch.Tensor) -> dict:
+    total = int(t.numel())
+    if total == 0:
+        return {"min": None, "max": None, "zero_ratio": 0.0, "nan_count": 0, "inf_count": 0}
+    flat = t.reshape(-1)
+    nan_m = torch.isnan(flat)
+    inf_m = torch.isinf(flat)
+    fin_m = torch.isfinite(flat)
+    zero_cnt = int((flat == 0).sum().item())
+    stats: dict = {
+        "min": _safe_scalar(float(flat[fin_m].min().item())) if bool(fin_m.any().item()) else None,
+        "max": _safe_scalar(float(flat[fin_m].max().item())) if bool(fin_m.any().item()) else None,
+        "zero_ratio": round(zero_cnt / total, 6),
+        "nan_count": int(nan_m.sum().item()),
+        "inf_count": int(inf_m.sum().item()),
+    }
+    return stats
+
+
+def compare_tensor_runs(run1: list, run2: list) -> dict:
+    """Compare two consecutive runs on identical inputs to detect non-determinism."""
+    total_elems = 0
+    total_diff = 0
+    max_abs = 0.0
+    has_nan_diff = False
+    for a_raw, b_raw in zip(run1, run2):
+        if not (torch.is_tensor(a_raw) and torch.is_tensor(b_raw)):
+            continue
+        if list(a_raw.shape) != list(b_raw.shape):
+            return {
+                "deterministic": False,
+                "shape_mismatch": True,
+                "total_elements": total_elems,
+                "diff_count": None,
+                "diff_ratio": None,
+                "max_abs_diff": None,
+            }
+        n = int(a_raw.numel())
+        total_elems += n
+        if n == 0:
+            continue
+        a = a_raw.detach().cpu().to(torch.float64)
+        b = b_raw.detach().cpu().to(torch.float64)
+        a_nan, b_nan = torch.isnan(a), torch.isnan(b)
+        a_inf, b_inf = torch.isinf(a), torch.isinf(b)
+        inf_sign = a_inf & b_inf & (torch.sign(a) != torch.sign(b))
+        special_diff = (a_nan != b_nan) | (a_inf != b_inf) | inf_sign
+        if bool(special_diff.any().item()):
+            has_nan_diff = True
+        fin_both = torch.isfinite(a) & torch.isfinite(b)
+        ad = torch.where(fin_both, (a - b).abs(), torch.zeros_like(a))
+        diff_mask = special_diff | (fin_both & (ad > 0))
+        d_cnt = int(diff_mask.sum().item())
+        total_diff += d_cnt
+        if bool(fin_both.any().item()):
+            cur_max = float(ad.max().item())
+            if cur_max > max_abs:
+                max_abs = cur_max
+    return {
+        "deterministic": total_diff == 0 and not has_nan_diff,
+        "total_elements": total_elems,
+        "diff_count": total_diff,
+        "diff_ratio": round(total_diff / total_elems, 6) if total_elems > 0 else 0.0,
+        "max_abs_diff": _safe_scalar(float("nan") if has_nan_diff else max_abs),
+    }
+
+
 def summarize_tensor_error(
     cand_tensors: list,
     ref_tensors: list,
@@ -223,6 +290,8 @@ def summarize_tensor_error(
     rtol: float = 1e-5,
     max_error_cap: float | None = None,
     eval_status: str = "",
+    required_ratio: float | None = None,
+    top_k: int = 5,
 ) -> list[dict]:
     details: list[dict] = []
     for idx, (c_raw, r_raw) in enumerate(zip(cand_tensors, ref_tensors)):
@@ -259,34 +328,72 @@ def summarize_tensor_error(
             item["cand_has_inf"] = bool(c_inf.any().item())
             item["ref_has_nan"] = bool(r_nan.any().item())
             item["ref_has_inf"] = bool(r_inf.any().item())
+            item["cand_stats"] = _tensor_basic_stats(c)
+            item["ref_stats"] = _tensor_basic_stats(r)
 
             abs_diff = (c - r).abs()
             tol = atol + rtol * r.abs()
             inf_sign_bad = c_inf & r_inf & (torch.sign(c) != torch.sign(r))
-            mismatch = (abs_diff > tol) | (c_nan != r_nan) | (c_inf != r_inf) | inf_sign_bad
+            tol_mismatch = (abs_diff > tol) | (c_nan != r_nan) | (c_inf != r_inf) | inf_sign_bad
+            tol_bad_count = int(tol_mismatch.sum().item())
+            item["matched_ratio"] = round(1.0 - (tol_bad_count / total), 6)
+            if required_ratio is not None:
+                item["required_matched_ratio"] = required_ratio
+            mismatch = tol_mismatch
             if max_error_cap is not None:
-                mismatch = mismatch | (abs_diff > float(max_error_cap))
+                cap_exceeded = abs_diff > float(max_error_cap)
+                item["cap_exceeded_count"] = int(cap_exceeded.sum().item())
+                mismatch = mismatch | cap_exceeded
 
             # Always locate the worst error (NaN/Inf mismatch first, else max finite abs_diff)
             nan_inf_bad = (c_nan != r_nan) | (c_inf != r_inf) | inf_sign_bad
+            flat_c = c.reshape(-1)
+            flat_r = r.reshape(-1)
+            flat_abs = abs_diff.reshape(-1)
+            top_errors: list[dict] = []
             if bool(nan_inf_bad.any().item()):
-                max_flat = int(torch.nonzero(nan_inf_bad.reshape(-1), as_tuple=False)[0].item())
+                bad_idx_t = torch.nonzero(nan_inf_bad.reshape(-1), as_tuple=False).reshape(-1)
+                max_flat = int(bad_idx_t[0].item())
                 probe_max_abs = float("nan")
+                for fi_t in bad_idx_t[: max(1, int(top_k))]:
+                    fi = int(fi_t.item())
+                    top_errors.append({
+                        "coord": _unravel_index(fi, list(r.shape)),
+                        "cand": _safe_scalar(float(flat_c[fi].item())),
+                        "ref": _safe_scalar(float(flat_r[fi].item())),
+                        "abs_err": "NaN",
+                        "rel_err": "NaN",
+                    })
             else:
                 finite_diff = torch.where(torch.isfinite(abs_diff), abs_diff, torch.full_like(abs_diff, -1.0))
-                max_flat = int(torch.argmax(finite_diff.reshape(-1)).item())
-                probe_max_abs = float(finite_diff.reshape(-1)[max_flat].item())
+                flat_fin = finite_diff.reshape(-1)
+                k = min(max(1, int(top_k)), total)
+                top_vals, top_idxs = torch.topk(flat_fin, k=k)
+                max_flat = int(top_idxs[0].item())
+                probe_max_abs = float(top_vals[0].item())
                 if probe_max_abs < 0:
                     probe_max_abs = 0.0
+                for tv, ti in zip(top_vals.tolist(), top_idxs.tolist()):
+                    if tv <= 0.0 and top_errors:
+                        break
+                    cv = float(flat_c[ti].item())
+                    rv = float(flat_r[ti].item())
+                    rel_v = tv / max(abs(rv), 1e-12) if tv >= 0.0 else 0.0
+                    top_errors.append({
+                        "coord": _unravel_index(int(ti), list(r.shape)),
+                        "cand": _safe_scalar(cv),
+                        "ref": _safe_scalar(rv),
+                        "abs_err": _safe_scalar(max(0.0, tv)),
+                        "rel_err": _safe_scalar(rel_v),
+                    })
             max_coord = _unravel_index(max_flat, list(r.shape))
             item["probe_max_abs"] = _safe_scalar(probe_max_abs)
             item["max_error_coord"] = max_coord
-            item["candidate_at_max"] = _safe_scalar(c.reshape(-1)[max_flat].item())
-            item["reference_at_max"] = _safe_scalar(r.reshape(-1)[max_flat].item())
+            item["candidate_at_max"] = _safe_scalar(flat_c[max_flat].item())
+            item["reference_at_max"] = _safe_scalar(flat_r[max_flat].item())
+            item["top_errors"] = top_errors
 
             # Always compute quantiles over finite differences (strided cap <= 262144)
-            flat_abs = abs_diff.reshape(-1)
-            flat_r = r.reshape(-1)
             step = max(1, total // 262144)
             s_abs = flat_abs[::step]
             s_r = flat_r[::step]
@@ -396,7 +503,21 @@ def _safe_scalar(val: float) -> object:
 
 
 def main() -> int:
-    task = Path(sys.argv[1]).resolve()
+    argv = list(sys.argv[1:])
+    repeat = max(1, int(os.environ.get("SEAM_PROBE_REPEAT", "1") or "1"))
+    pos_args: list[str] = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--repeat" and i + 1 < len(argv):
+            repeat = max(1, int(argv[i + 1]))
+            i += 2
+        elif argv[i].startswith("--repeat="):
+            repeat = max(1, int(argv[i].split("=", 1)[1]))
+            i += 1
+        else:
+            pos_args.append(argv[i])
+            i += 1
+    task = Path(pos_args[0]).resolve()
     solution = Solution.model_validate(json.loads((task / "solution.json").read_text()))
     definition = Definition.model_validate(json.loads((task / "definition.json").read_text()))
     workloads = [
@@ -529,6 +650,7 @@ def main() -> int:
                 atol = _tol_float(tol, "atol", "max_atol", default=1e-5)
                 rtol = _tol_float(tol, "rtol", "max_rtol", default=1e-5)
                 max_error_cap = _tol_float(tol, "max_error_cap", default=None)
+                req_ratio = _tol_float(tol, "required_matched_ratio", "required_ratio", default=None)
                 error_details = summarize_tensor_error(
                     captured["tensors"],
                     ref_tensors,
@@ -536,7 +658,29 @@ def main() -> int:
                     rtol=1e-5 if rtol is None else rtol,
                     max_error_cap=max_error_cap,
                     eval_status=status_str,
+                    required_ratio=req_ratio,
                 )
+
+            repeatability = None
+            if repeat >= 2 and ref_tensors and captured["tensors"] is not None:
+                raw_inputs = getattr(baseline, "inputs", None)
+                if isinstance(raw_inputs, (list, tuple)):
+                    rep_info: dict = {"repeat": repeat}
+                    try:
+                        ref_2_raw = _run_reference(definition.reference, list(raw_inputs), output_keys)
+                        _npu_sync()
+                        ref_2 = [t.detach().cpu() for t in _normalize_outputs(ref_2_raw, output_keys) if torch.is_tensor(t)]
+                        rep_info["reference"] = compare_tensor_runs(ref_tensors, ref_2)
+                    except Exception as exc:  # noqa: BLE001
+                        rep_info["reference_error"] = f"{type(exc).__name__}: {exc}"[:200]
+                    try:
+                        cand_2_raw = fn(*list(raw_inputs))
+                        _npu_sync()
+                        cand_2 = [t.detach().cpu() for t in _normalize_outputs(cand_2_raw, output_keys) if torch.is_tensor(t)]
+                        rep_info["candidate"] = compare_tensor_runs(captured["tensors"], cand_2)
+                    except Exception as exc:  # noqa: BLE001
+                        rep_info["candidate_error"] = f"{type(exc).__name__}: {exc}"[:200]
+                    repeatability = rep_info
 
             print(json.dumps({
                 "workload": workload.uuid,
@@ -551,6 +695,7 @@ def main() -> int:
                 "candidate_error": captured["error"],
                 "error_details": error_details,
                 "input_summary": input_summary,
+                "repeatability": repeatability,
                 "log": (evaluation.log or "")[:500],
             }, ensure_ascii=False), flush=True)
         except Exception as exc:  # noqa: BLE001

@@ -118,10 +118,33 @@ def format_next_action_prompt(task: Path, repo_root: Path, device: str = "0") ->
             if isinstance(err_details, list) and err_details and isinstance(err_details[0], dict):
                 d0 = err_details[0]
                 if d0.get("max_error_coord") is not None:
+                    extra_bits = []
+                    if d0.get("matched_ratio") is not None:
+                        extra_bits.append(f"matched_ratio={d0.get('matched_ratio')}")
+                    if d0.get("cap_exceeded_count") is not None:
+                        extra_bits.append(f"cap_exceeded={d0.get('cap_exceeded_count')}")
+                    extra_s = (", " + ", ".join(extra_bits)) if extra_bits else ""
                     lines.append(
                         f"- Exact worst coordinate: {d0.get('max_error_coord')} "
                         f"(cand={d0.get('candidate_at_max')}, ref={d0.get('reference_at_max')}, "
-                        f"probe_max_abs={d0.get('probe_max_abs')}, basis={d0.get('mismatch_basis')})"
+                        f"probe_max_abs={d0.get('probe_max_abs')}{extra_s}, basis={d0.get('mismatch_basis')})"
+                    )
+                top_errs = d0.get("top_errors") or []
+                if len(top_errs) > 1:
+                    preview_te = "; ".join(
+                        f"{te.get('coord')}: {te.get('cand')} vs {te.get('ref')}"
+                        for te in top_errs[:3]
+                    )
+                    lines.append(f"- Top error samples: {preview_te}")
+            rep_info = shape_ev.get("repeatability")
+            if isinstance(rep_info, dict):
+                r_ref = rep_info.get("reference") or {}
+                r_cand = rep_info.get("candidate") or {}
+                if r_ref or r_cand:
+                    lines.append(
+                        f"- Repeatability (2x same input): "
+                        f"ref_det={r_ref.get('deterministic')} (diff_ratio={r_ref.get('diff_ratio')}), "
+                        f"cand_det={r_cand.get('deterministic')} (diff_ratio={r_cand.get('diff_ratio')})"
                     )
 
         san = evidence.get("sanitizer") or {}
@@ -138,6 +161,15 @@ def format_next_action_prompt(task: Path, repo_root: Path, device: str = "0") ->
         patterns = (evidence.get("pass_vs_fail_diff") or {}).get("patterns") or []
         if patterns:
             lines.append(f"- Pass vs Fail traits: {'; '.join(str(p) for p in patterns[:3])}")
+        fgroups = evidence.get("failure_groups") or []
+        if len(fgroups) > 1:
+            lines.append("- Failure groups (start from the smallest_uuid in each group):")
+            for grp in fgroups[:4]:
+                lines.append(
+                    f"  - {grp.get('count')}x `{grp.get('status')}` dtypes=`{grp.get('dtypes')}` "
+                    f"opt=`{grp.get('optional_present') or 'none'}` attrs=`{str(grp.get('attrs') or '{}')[:60]}` "
+                    f"-> smallest=`{grp.get('smallest_uuid')}` (numel={grp.get('min_numel')})"
+                )
 
         bisect_info = _read_json(task / "fast_eval" / "bisect.json")
         if bisect_info.get("status") == "boundary_found":

@@ -588,6 +588,51 @@ def pass_vs_fail_diff(task: Path, ev: dict) -> dict:
     }
 
 
+def group_failures_by_metadata(task: Path, ev: dict) -> list[dict]:
+    """Pure objective GROUP BY (status, dtypes, optional_present, attrs) over failed workloads."""
+    failures = ev.get("failures") or []
+    if not failures:
+        return []
+    rows_by_uuid: dict[str, dict] = {}
+    cases_csv = task / "task_card" / "cases.csv"
+    if cases_csv.is_file():
+        with cases_csv.open(newline="", encoding="utf-8") as stream:
+            for row in csv.DictReader(stream):
+                uid = str(row.get("uuid") or "")
+                if uid:
+                    rows_by_uuid[uid] = row
+
+    buckets: dict[tuple[str, str, str, str], list[tuple[int, str]]] = {}
+    for item in failures:
+        uid = str(item.get("workload") or "")
+        if not uid:
+            continue
+        status = str(item.get("status") or "UNKNOWN")
+        row = rows_by_uuid.get(uid) or {}
+        dtypes = str(row.get("dtypes") or "")
+        opt = str(row.get("optional_present") or "")
+        attrs_s = str(row.get("attrs") or "{}")
+        numel = int(row.get("max_numel") or 0)
+        key = (status, dtypes, opt, attrs_s)
+        buckets.setdefault(key, []).append((numel, uid))
+
+    groups: list[dict] = []
+    for (status, dtypes, opt, attrs_s), members in buckets.items():
+        members.sort(key=lambda pair: (pair[0], pair[1]))
+        groups.append({
+            "count": len(members),
+            "status": status,
+            "dtypes": dtypes,
+            "optional_present": opt,
+            "attrs": attrs_s,
+            "min_numel": members[0][0],
+            "max_numel": members[-1][0],
+            "smallest_uuid": members[0][1],
+        })
+    groups.sort(key=lambda g: (-int(g["count"]), int(g["min_numel"]), str(g["smallest_uuid"])))
+    return groups
+
+
 def _tiny_uuid(task: Path) -> str:
     req = task / "task_card" / "required_cases.csv"
     if req.is_file():
@@ -605,7 +650,7 @@ def _tiny_uuid(task: Path) -> str:
     return ""
 
 
-def probe_one(task: Path, uuid: str, device: int | str, timeout: int = 120) -> dict:
+def probe_one(task: Path, uuid: str, device: int | str, timeout: int = 120, repeat: int = 1) -> dict:
     if not uuid:
         return {}
     # Isolate diagnostic probes into fast_eval_probe/ so we NEVER overwrite fast_eval/result.json or bisect.json!
@@ -618,6 +663,8 @@ def probe_one(task: Path, uuid: str, device: int | str, timeout: int = 120) -> d
         "--device", str(device), "--timeout", str(timeout), "--isolate",
         "--eval-dir", probe_dir_name,
     ]
+    if int(repeat) > 1:
+        cmd += ["--repeat", str(int(repeat))]
     try:
         rc, out_s, err_s, timed_out = run_with_pg_timeout(
             cmd,
@@ -641,6 +688,7 @@ def probe_one(task: Path, uuid: str, device: int | str, timeout: int = 120) -> d
                 "candidate_error": record.get("candidate_error") or record.get("error"),
                 "error_details": record.get("error_details"),
                 "input_summary": record.get("input_summary"),
+                "repeatability": record.get("repeatability"),
             }
     if rc != 0:
         return {"uuid": uuid, "error": (err_s or out_s or f"probe exited {rc}")[-300:]}
@@ -841,6 +889,7 @@ def main() -> int:
     klass, reason = classify(ev, build_error, runtime_info)
     flags = process_flags(task, ev)
     attr_diff = pass_vs_fail_diff(task, ev)
+    failure_groups = group_failures_by_metadata(task, ev)
 
     out_dir = Path(args.output).resolve() if args.output else task / "analysis"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -859,7 +908,14 @@ def main() -> int:
         and runtime_info.get("stage") != "input_gen"
     )
     if can_probe:
-        shape_evidence = probe_one(task, fail_uuid, args.device)
+        probe_repeat = 2 if (klass == "E3_numerical" and 1 <= len(ev.get("failures") or []) <= 3) else 1
+        if probe_repeat > 1:
+            try:
+                shape_evidence = probe_one(task, fail_uuid, args.device, repeat=probe_repeat)
+            except TypeError:
+                shape_evidence = probe_one(task, fail_uuid, args.device)
+        else:
+            shape_evidence = probe_one(task, fail_uuid, args.device)
         probe_stage = str(shape_evidence.get("stage") or "")
         probe_status = str(shape_evidence.get("status") or "")
         # Only re-parse runtime/plog logs if active failure is runtime OR isolated probe hit a runtime error
@@ -906,15 +962,27 @@ def main() -> int:
     # Always remove stale sanitizer.json from prior rounds before deciding whether to run sanitizer now
     (out_dir / "sanitizer.json").unlink(missing_ok=True)
 
-    # Layer 3: conditional mssanitizer ONLY on candidate runtime/timeout (E1_runtime)
-    if args.sanitize and klass == "E1_runtime" and fail_uuid:
-        san_tool = choose_sanitizer_tool(runtime_info, failure)
-        # Prefer tiny UUID if tiny also reproduced the runtime failure (much faster!)
-        san_uuid = (
-            str(tiny_bisection["tiny_uuid"])
-            if tiny_bisection.get("tiny_uuid") and tiny_bisection.get("tiny_status") != "PASSED"
-            else fail_uuid
-        )
+    # Layer 3: conditional mssanitizer on E1_runtime (memcheck/synccheck) OR E3_numerical with NaN (initcheck)
+    cand_has_nan = bool(failure.get("has_nan")) or any(
+        isinstance(d, dict) and d.get("cand_has_nan")
+        for d in (shape_evidence.get("error_details") or [])
+    )
+    if args.sanitize and fail_uuid and (klass == "E1_runtime" or (klass == "E3_numerical" and cand_has_nan)):
+        if klass == "E1_runtime":
+            san_tool = choose_sanitizer_tool(runtime_info, failure)
+            # Prefer tiny UUID if tiny also reproduced the runtime failure (much faster!)
+            san_uuid = (
+                str(tiny_bisection["tiny_uuid"])
+                if tiny_bisection.get("tiny_uuid") and tiny_bisection.get("tiny_status") != "PASSED"
+                else fail_uuid
+            )
+        else:
+            san_tool = "initcheck"
+            # Pick smallest failing UUID (from failure_groups if available) so initcheck finishes fast
+            san_uuid = (
+                min(failure_groups, key=lambda g: int(g.get("min_numel") or 0))["smallest_uuid"]
+                if failure_groups else fail_uuid
+            )
         sanitizer_info = run_conditional_sanitizer(
             task=task,
             uuid=san_uuid,
@@ -953,6 +1021,7 @@ def main() -> int:
         "sanitizer": sanitizer_info,
         "kb_hints": kb_hints,
         "pass_vs_fail_diff": attr_diff,
+        "failure_groups": failure_groups,
         "evidence": ev,
         "process_flags": flags,
         "questions": questions,
@@ -1017,6 +1086,32 @@ def main() -> int:
             card += ["", "```text", *sanitizer_info["summary_lines"][:10], "```"]
     if attr_diff.get("patterns"):
         card += ["", "#### Pass vs Fail Attribute Diff", ""] + [f"- {p}" for p in attr_diff["patterns"]]
+    if failure_groups:
+        card += [
+            "",
+            "#### Failure Groups (GROUP BY status / dtype / optional / attrs)",
+            "",
+            "| count | status | dtypes | optional_present | attrs | numel_range | smallest_uuid |",
+            "|---:|---|---|---|---|---|---|",
+        ]
+        for grp in failure_groups[:8]:
+            attr_short = str(grp.get("attrs") or "{}").replace("|", "/")[:80]
+            card.append(
+                f"| {grp['count']} | `{grp['status']}` | `{grp['dtypes']}` | "
+                f"`{grp['optional_present'] or 'none'}` | `{attr_short}` | "
+                f"{grp['min_numel']}..{grp['max_numel']} | `{grp['smallest_uuid']}` |"
+            )
+    rep = shape_evidence.get("repeatability") if isinstance(shape_evidence, dict) else None
+    if isinstance(rep, dict) and (rep.get("reference") or rep.get("candidate")):
+        card += ["", "#### Repeatability Probe (2x identical input)", ""]
+        for role in ("reference", "candidate"):
+            rinfo = rep.get(role)
+            if isinstance(rinfo, dict):
+                card.append(
+                    f"- `{role}`: deterministic={rinfo.get('deterministic')}, "
+                    f"diff_count={rinfo.get('diff_count')}/{rinfo.get('total_elements')} "
+                    f"({rinfo.get('diff_ratio')}), max_abs_diff={rinfo.get('max_abs_diff')}"
+                )
     if err_details:
         spatial_lines = []
         for entry in (err_details if isinstance(err_details, list) else []):
@@ -1025,20 +1120,44 @@ def main() -> int:
             out_i = entry.get("output_index", 0)
             pat = entry.get("error_pattern") or {}
             basis = entry.get("mismatch_basis") or "tolerance"
+            mr = entry.get("matched_ratio")
+            req_r = entry.get("required_matched_ratio")
+            cap_n = entry.get("cap_exceeded_count")
+            crit_parts = []
+            if mr is not None:
+                crit_parts.append(f"matched_ratio={mr}" + (f" (req>={req_r})" if req_r is not None else ""))
+            if cap_n is not None:
+                crit_parts.append(f"cap_exceeded={cap_n}")
+            crit_str = (", " + ", ".join(crit_parts)) if crit_parts else ""
             if entry.get("tolerance_mismatch_warning"):
                 spatial_lines.append(
-                    f"- out[{out_i}] WARNING ({basis}): probe_max_abs={entry.get('probe_max_abs')}, "
+                    f"- out[{out_i}] WARNING ({basis}): probe_max_abs={entry.get('probe_max_abs')}{crit_str}, "
                     f"max_coord={entry.get('max_error_coord')} (cand={entry.get('candidate_at_max')}, ref={entry.get('reference_at_max')}), "
                     f"hotspot_count={entry.get('hotspot_count')} — {entry.get('note', '')}"
                 )
             elif pat:
                 spatial_lines.append(
                     f"- out[{out_i}] pattern ({basis}): mismatch={entry.get('mismatch_count')}/{entry.get('total_elements')} "
-                    f"({entry.get('mismatch_ratio')}), probe_max_abs={entry.get('probe_max_abs')}, "
+                    f"({entry.get('mismatch_ratio')}){crit_str}, probe_max_abs={entry.get('probe_max_abs')}, "
                     f"max_coord={entry.get('max_error_coord')} (cand={entry.get('candidate_at_max')}, ref={entry.get('reference_at_max')}), "
                     f"all_zero={pat.get('cand_all_zero_at_bad')}, all_nan={pat.get('cand_all_nan_at_bad')}, "
                     f"p50_rel={pat.get('p50_rel')}, p99_rel={pat.get('p99_rel')}"
                 )
+            cs = entry.get("cand_stats")
+            rs = entry.get("ref_stats")
+            if isinstance(cs, dict) and isinstance(rs, dict):
+                spatial_lines.append(
+                    f"- out[{out_i}] value_range: cand=[{cs.get('min')}..{cs.get('max')}] "
+                    f"(zero={cs.get('zero_ratio')}, nan={cs.get('nan_count')}, inf={cs.get('inf_count')}) | "
+                    f"ref=[{rs.get('min')}..{rs.get('max')}] (zero={rs.get('zero_ratio')}, nan={rs.get('nan_count')}, inf={rs.get('inf_count')})"
+                )
+            top_errs = entry.get("top_errors") or []
+            if top_errs:
+                top_str = "; ".join(
+                    f"{te.get('coord')}: cand={te.get('cand')} vs ref={te.get('ref')} (abs={te.get('abs_err')}, rel={te.get('rel_err')})"
+                    for te in top_errs[:5]
+                )
+                spatial_lines.append(f"- out[{out_i}] top_errors: {top_str}")
             for bd in entry.get("bad_dims") or []:
                 tag = " TAIL_ONLY" if bd.get("tail_only") else (" HEAD_ONLY" if bd.get("head_only") else (" ALL" if bd.get("all_bad") else ""))
                 spatial_lines.append(
