@@ -502,7 +502,7 @@ def main() -> int:
                             if inflight["count"] <= 0:
                                 done_event.set()
                                 cond.notify_all()
-                    time.sleep(5.0)
+                    done_event.wait(timeout=5.0)
                     continue
                 device_arg = str(card)
                 slot_label = str(card)

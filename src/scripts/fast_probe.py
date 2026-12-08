@@ -611,12 +611,26 @@ def main() -> int:
                 ]
 
             stage = "candidate"
-            captured: dict = {"tensors": None, "outputs": None, "error": None}
+            captured: dict = {"tensors": None, "outputs": None, "error": None, "call_snap": None}
             gm_map_path = os.environ.get("SEAM_DUMP_GM_MAP", "").strip()
             input_keys = list(definition.inputs.keys())
             gm_state: dict = {"workload": workload.uuid, "entries": []}
 
+            def _snap_cpu(obj):
+                if torch.is_tensor(obj):
+                    return ("tensor", obj.detach().cpu().clone(), obj.device)
+                return ("raw", obj, None)
+
+            def _restore_dev(entry):
+                kind, val, dev = entry
+                return val.to(dev) if kind == "tensor" else val
+
             def _wrapped_fn(*args, **kwargs):
+                if repeat >= 2 and captured["call_snap"] is None:
+                    captured["call_snap"] = (
+                        [_snap_cpu(a) for a in args],
+                        {k: _snap_cpu(v) for k, v in kwargs.items()},
+                    )
                 if gm_map_path:
                     in_entries = collect_gm_entries(list(args), input_keys, role="input")
                     if kwargs:
@@ -696,11 +710,21 @@ def main() -> int:
                 except Exception as exc:  # noqa: BLE001
                     rep_info["reference_error"] = f"{type(exc).__name__}: {exc}"[:200]
                 try:
-                    cand_in = _materialize_repeat_inputs()
-                    cand_2_raw = fn(*cand_in)
-                    _npu_sync()
-                    cand_2 = [t.detach().cpu() for t in _normalize_outputs(cand_2_raw, output_keys) if torch.is_tensor(t)]
-                    del cand_in, cand_2_raw
+                    if captured["call_snap"] is not None:
+                        s_args, s_kwargs = captured["call_snap"]
+                        cand_args = [_restore_dev(e) for e in s_args]
+                        cand_kwargs = {k: _restore_dev(v) for k, v in s_kwargs.items()}
+                        cand_2_raw = fn(*cand_args, **cand_kwargs)
+                        _npu_sync()
+                        # For DPS solutions that return None / mutate output args, prefer returned tensors else check norm
+                        cand_2 = [t.detach().cpu() for t in _normalize_outputs(cand_2_raw, output_keys) if torch.is_tensor(t)]
+                        del cand_args, cand_kwargs, cand_2_raw
+                    else:
+                        cand_in = _materialize_repeat_inputs()
+                        cand_2_raw = fn(*cand_in)
+                        _npu_sync()
+                        cand_2 = [t.detach().cpu() for t in _normalize_outputs(cand_2_raw, output_keys) if torch.is_tensor(t)]
+                        del cand_in, cand_2_raw
                     _clear_npu_cache()
                     rep_info["candidate"] = compare_tensor_runs(captured["tensors"], cand_2)
                 except Exception as exc:  # noqa: BLE001

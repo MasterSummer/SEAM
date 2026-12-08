@@ -603,10 +603,12 @@ def group_failures_by_metadata(task: Path, ev: dict) -> list[dict]:
                     rows_by_uuid[uid] = row
 
     buckets: dict[tuple[str, str, str, str], list[tuple[int, str]]] = {}
+    seen_uids: set[str] = set()
     for item in failures:
         uid = str(item.get("workload") or "")
-        if not uid:
+        if not uid or uid in seen_uids:
             continue
+        seen_uids.add(uid)
         status = str(item.get("status") or "UNKNOWN")
         row = rows_by_uuid.get(uid) or {}
         dtypes = str(row.get("dtypes") or "")
@@ -911,7 +913,7 @@ def main() -> int:
         probe_repeat = 2 if (klass == "E3_numerical" and 1 <= len(ev.get("failures") or []) <= 3) else 1
         if probe_repeat > 1:
             try:
-                shape_evidence = probe_one(task, fail_uuid, args.device, repeat=probe_repeat)
+                shape_evidence = probe_one(task, fail_uuid, args.device, timeout=240, repeat=probe_repeat)
             except TypeError:
                 shape_evidence = probe_one(task, fail_uuid, args.device)
         else:
