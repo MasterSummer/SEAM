@@ -2580,6 +2580,19 @@ def test_general_instruments_branch_coverage_microscope_grouping_initcheck_and_s
     assert any(r.startswith("attr:mode=") for r in req_reasons)
     assert any(r.startswith("largest:int8") for r in req_reasons)
 
+    # Bounded --suite gate --limit 4 MUST retain both Tier 1 (tiny) and Tier 4 (largest)
+    fi_mod = _load_script("fast_iter")
+    gate4 = fi_mod.select_suite(t_dir, wls, "gate", 4, "")
+    gate4_ids = [str(w["uuid"]) for w in gate4]
+    assert len(gate4_ids) == 4
+    assert gate4_ids[0] == "u-m0-base" and gate4_ids[-1] == "u-fp16-lg"
+    # _parse_probe_output preserves repeatability field
+    parsed_tr, _ = fi_mod._parse_probe_output(
+        json.dumps({"workload": "u1", "status": "INCORRECT_NUMERICAL", "repeatability": {"reference": {"deterministic": False}}}),
+        is_fast_build=True,
+    )
+    assert parsed_tr[0]["evaluation"]["repeatability"]["reference"]["deterministic"] is False
+
     # 2. fast_probe raw microscope: matched_ratio, cap_exceeded_count, value_range, top_errors, and repeatability
     ref = torch.ones((4, 8), dtype=torch.float32) * 10.0
     cand = ref.clone()
@@ -2616,9 +2629,9 @@ def test_general_instruments_branch_coverage_microscope_grouping_initcheck_and_s
             "attribution": "candidate",
             "metrics": {"operator_passed": False, "passed_workloads": 3, "total_workloads": 6, "statuses": {"PASSED": 3, "INCORRECT_NUMERICAL": 3}},
             "failures": [
-                {"workload": "u-m1-mask", "status": "INCORRECT_NUMERICAL", "has_nan": True, "max_absolute_error": 10.0},
                 {"workload": "u-fp32-sm", "status": "INCORRECT_NUMERICAL", "max_absolute_error": 65536.0},
-                {"workload": "u-int8-lg", "status": "INCORRECT_NUMERICAL", "max_absolute_error": 1e7},
+                {"workload": "u-m1-mask", "status": "INCORRECT_NUMERICAL", "has_nan": True, "max_absolute_error": 10.0},
+                {"workload": "u-int8-lg", "status": "INCORRECT_NUMERICAL", "has_nan": True, "max_absolute_error": 1e7},
             ],
         }) + "\n",
         encoding="utf-8",
@@ -2637,6 +2650,7 @@ def test_general_instruments_branch_coverage_microscope_grouping_initcheck_and_s
     })
     monkeypatch.setattr(sys, "argv", ["explain_failure.py", "--task", str(ws_ef), "--probe", "--sanitize", "--no-notes"])
     assert ef.main() == 0
+    # Even though u-fp32-sm is first_failure (non-NaN), initcheck must target smallest NaN UUID (u-m1-mask)
     assert san_calls and san_calls[0][1] == "initcheck" and san_calls[0][0] == "u-m1-mask"
 
     ev_json = json.loads((ws_ef / "analysis" / "evidence.json").read_text(encoding="utf-8"))
@@ -2646,11 +2660,13 @@ def test_general_instruments_branch_coverage_microscope_grouping_initcheck_and_s
     assert "Repeatability Probe" in fc_md
     assert "top_errors:" in fc_md
 
-    (ws_ef / "replay.json").write_text(json.dumps({"failed_uuids": ["u-m1-mask", "u-fp32-sm", "u-int8-lg"]}), encoding="utf-8")
+    (ws_ef / "replay.json").write_text(json.dumps({"failed_uuids": ["u-fp32-sm", "u-m1-mask", "u-int8-lg"]}), encoding="utf-8")
     na_txt = rf.format_next_action_prompt(ws_ef, REPO_ROOT, device="0")
     assert "Failure groups" in na_txt
     assert "Repeatability (2x same input)" in na_txt
     assert "Top error samples" in na_txt
+    # replay_full must surface initcheck finding even when san_uid (u-m1-mask) != target_uuid (u-fp32-sm)
+    assert "Sanitizer (initcheck, uuid=u-m1-mask)" in na_txt
 
     # 4. schedule_operator_runs --batch-timeout & SIGTERM cleanly kill child process groups (zero orphans)
     def _is_alive(pid: int) -> bool:

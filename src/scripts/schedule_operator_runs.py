@@ -577,43 +577,50 @@ def main() -> int:
             log_file = task_state.out_dir / f"launcher-a{task_state.attempts}.log"
             interrupted = False
             with log_file.open("w", encoding="utf-8") as log:
-                proc = subprocess.Popen(
-                    cmd,
-                    env=env,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
                 with proc_lock:
-                    active_procs.add(proc)
-                try:
-                    proc_deadline = started + launcher_timeout
-                    if batch_deadline is not None:
-                        proc_deadline = min(proc_deadline, batch_deadline)
-                    while True:
-                        if stop_requested.is_set():
-                            interrupted = True
-                            kill_process_group(proc, grace_s=10.0)
-                            code = 143
-                            break
-                        rem = proc_deadline - time.time()
-                        if rem <= 0:
-                            if batch_deadline is not None and time.time() >= batch_deadline:
+                    if stop_requested.is_set() or (batch_deadline is not None and time.time() >= batch_deadline):
+                        interrupted = True
+                        proc = None
+                    else:
+                        proc = subprocess.Popen(
+                            cmd,
+                            env=env,
+                            stdout=log,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=True,
+                        )
+                        active_procs.add(proc)
+                if proc is None:
+                    code = 143 if stop_requested.is_set() else 124
+                else:
+                    try:
+                        proc_deadline = started + launcher_timeout
+                        if batch_deadline is not None:
+                            proc_deadline = min(proc_deadline, batch_deadline)
+                        while True:
+                            if stop_requested.is_set():
                                 interrupted = True
-                                stop_reason["reason"] = "batch_timeout"
-                                stop_requested.set()
-                                done_event.set()
-                            kill_process_group(proc, grace_s=15.0)
-                            code = 124
-                            break
-                        try:
-                            code = int(proc.wait(timeout=min(1.0, rem)))
-                            break
-                        except subprocess.TimeoutExpired:
-                            continue
-                finally:
-                    with proc_lock:
-                        active_procs.discard(proc)
+                                kill_process_group(proc, grace_s=10.0)
+                                code = 143
+                                break
+                            rem = proc_deadline - time.time()
+                            if rem <= 0:
+                                if batch_deadline is not None and time.time() >= batch_deadline:
+                                    interrupted = True
+                                    stop_reason["reason"] = "batch_timeout"
+                                    stop_requested.set()
+                                    done_event.set()
+                                kill_process_group(proc, grace_s=15.0)
+                                code = 124
+                                break
+                            try:
+                                code = int(proc.wait(timeout=min(1.0, rem)))
+                                break
+                            except subprocess.TimeoutExpired:
+                                continue
+                    finally:
+                        with proc_lock:
+                            active_procs.discard(proc)
             dur = int(time.time() - started)
             task_state.total_budget_used += dur
 
@@ -687,8 +694,9 @@ def main() -> int:
             for t in threads:
                 t.join(timeout=15.0)
             break
-        for t in threads:
-            t.join(timeout=0.5)
+        done_event.wait(timeout=0.5)
+    for t in threads:
+        t.join(timeout=1.0)
 
     summary = [
         {

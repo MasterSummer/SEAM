@@ -963,9 +963,13 @@ def main() -> int:
     (out_dir / "sanitizer.json").unlink(missing_ok=True)
 
     # Layer 3: conditional mssanitizer on E1_runtime (memcheck/synccheck) OR E3_numerical with NaN (initcheck)
-    cand_has_nan = bool(failure.get("has_nan")) or any(
-        isinstance(d, dict) and d.get("cand_has_nan")
-        for d in (shape_evidence.get("error_details") or [])
+    cand_has_nan = (
+        bool(failure.get("has_nan"))
+        or any(isinstance(f, dict) and f.get("has_nan") for f in (ev.get("failures") or []))
+        or any(
+            isinstance(d, dict) and d.get("cand_has_nan")
+            for d in (shape_evidence.get("error_details") or [])
+        )
     )
     if args.sanitize and fail_uuid and (klass == "E1_runtime" or (klass == "E3_numerical" and cand_has_nan)):
         if klass == "E1_runtime":
@@ -978,10 +982,25 @@ def main() -> int:
             )
         else:
             san_tool = "initcheck"
-            # Pick smallest failing UUID (from failure_groups if available) so initcheck finishes fast
+            # Pick the smallest NaN-failing UUID specifically so initcheck targets an actual NaN repro quickly
+            nan_uuids = {
+                str(f.get("workload") or "")
+                for f in (ev.get("failures") or [])
+                if f.get("workload") and f.get("has_nan")
+            }
+            if any(isinstance(d, dict) and d.get("cand_has_nan") for d in (shape_evidence.get("error_details") or [])):
+                nan_uuids.add(fail_uuid)
+            numel_by_uid: dict[str, int] = {}
+            cases_csv = task / "task_card" / "cases.csv"
+            if cases_csv.is_file():
+                with cases_csv.open(newline="", encoding="utf-8") as stream:
+                    for row in csv.DictReader(stream):
+                        uid = str(row.get("uuid") or "")
+                        if uid:
+                            numel_by_uid[uid] = int(row.get("max_numel") or 0)
             san_uuid = (
-                min(failure_groups, key=lambda g: int(g.get("min_numel") or 0))["smallest_uuid"]
-                if failure_groups else fail_uuid
+                min(nan_uuids, key=lambda u: (numel_by_uid.get(u, 1 << 60), u))
+                if nan_uuids else fail_uuid
             )
         sanitizer_info = run_conditional_sanitizer(
             task=task,

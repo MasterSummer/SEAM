@@ -594,13 +594,20 @@ def main() -> int:
                 _npu_sync()
 
             ref_tensors = [
-                t for t in _normalize_outputs(baseline.outputs, output_keys)
+                t.detach().cpu() for t in _normalize_outputs(baseline.outputs, output_keys)
                 if torch.is_tensor(t)
             ]
             reference_outputs = [
                 {"shape": list(t.shape), "dtype": str(t.dtype).replace("torch.", "")}
                 for t in ref_tensors
             ]
+            # Snapshot cloned inputs BEFORE candidate runs so in-place mutations never corrupt --repeat 2 checks
+            repeat_inputs_snap = None
+            if repeat >= 2 and isinstance(getattr(baseline, "inputs", None), (list, tuple)):
+                repeat_inputs_snap = [
+                    t.detach().clone() if torch.is_tensor(t) else t
+                    for t in baseline.inputs
+                ]
 
             stage = "candidate"
             captured: dict = {"tensors": None, "outputs": None, "error": None}
@@ -663,18 +670,20 @@ def main() -> int:
 
             repeatability = None
             if repeat >= 2 and ref_tensors and captured["tensors"] is not None:
-                raw_inputs = getattr(baseline, "inputs", None)
+                raw_inputs = repeat_inputs_snap if repeat_inputs_snap is not None else getattr(baseline, "inputs", None)
                 if isinstance(raw_inputs, (list, tuple)):
                     rep_info: dict = {"repeat": repeat}
                     try:
-                        ref_2_raw = _run_reference(definition.reference, list(raw_inputs), output_keys)
+                        ref_in = [t.detach().clone() if torch.is_tensor(t) else t for t in raw_inputs]
+                        ref_2_raw = _run_reference(definition.reference, ref_in, output_keys)
                         _npu_sync()
                         ref_2 = [t.detach().cpu() for t in _normalize_outputs(ref_2_raw, output_keys) if torch.is_tensor(t)]
                         rep_info["reference"] = compare_tensor_runs(ref_tensors, ref_2)
                     except Exception as exc:  # noqa: BLE001
                         rep_info["reference_error"] = f"{type(exc).__name__}: {exc}"[:200]
                     try:
-                        cand_2_raw = fn(*list(raw_inputs))
+                        cand_in = [t.detach().clone() if torch.is_tensor(t) else t for t in raw_inputs]
+                        cand_2_raw = fn(*cand_in)
                         _npu_sync()
                         cand_2 = [t.detach().cpu() for t in _normalize_outputs(cand_2_raw, output_keys) if torch.is_tensor(t)]
                         rep_info["candidate"] = compare_tensor_runs(captured["tensors"], cand_2)

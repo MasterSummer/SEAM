@@ -149,9 +149,10 @@ def format_next_action_prompt(task: Path, repo_root: Path, device: str = "0") ->
 
         san = evidence.get("sanitizer") or {}
         san_uid = str(san.get("uuid") or "")
-        if san.get("error_count") and (not san_uid or san_uid == target_uuid):
+        if san.get("error_count") and (not san_uid or san_uid == target_uuid or san_uid in failed_uuids):
+            uid_tag = f", uuid={san_uid}" if san_uid else ""
             lines.append(
-                f"- Sanitizer ({san.get('tool')}): {san.get('error_count')} error(s), "
+                f"- Sanitizer ({san.get('tool')}{uid_tag}): {san.get('error_count')} error(s), "
                 f"spaces={san.get('mem_spaces')}, file_lines={san.get('file_lines')}, "
                 f"first_error={str(san.get('first_error') or '')[:180]}"
             )

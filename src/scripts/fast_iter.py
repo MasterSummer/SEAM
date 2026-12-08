@@ -562,13 +562,25 @@ def select_suite(task: Path, all_workloads: list[dict], suite: str, limit: int, 
             with req.open(newline="", encoding="utf-8") as stream:
                 for idx, row in enumerate(csv.DictReader(stream)):
                     tier = int(row.get("tier") or 2)
-                    rows.append((tier, idx, str(row.get("uuid") or "")))
+                    rows.append((tier, idx, str(row.get("reason") or ""), str(row.get("uuid") or "")))
             rows.sort(key=lambda item: (item[0], item[1]))
-            for _, _, uid in rows:
+            ordered_meta: list[tuple[int, str, dict]] = []
+            for tier, _, reason, uid in rows:
                 if uid in by_uuid:
                     ordered.append(by_uuid[uid])
+                    ordered_meta.append((tier, reason, by_uuid[uid]))
         if ordered:
-            return ordered[:max(1, limit)] if limit > 0 else ordered
+            if limit > 0 and len(ordered) > limit:
+                # Always keep Tier 1 (first/tiny) and primary Tier 4 (reason=='largest' or first tier-4) inside bounded gate runs
+                if limit >= 2:
+                    anchor_idx = next(
+                        (i for i, (t, r, _) in enumerate(ordered_meta) if r == "largest"),
+                        next((i for i, (t, _, _) in enumerate(ordered_meta) if t >= 4), len(ordered) - 1),
+                    )
+                    if anchor_idx >= limit:
+                        return [ordered[0]] + ordered[1 : limit - 1] + [ordered[anchor_idx]]
+                return ordered[:limit]
+            return ordered
         return select_suite(task, all_workloads, "matrix", limit, "")
     if suite == "auto":
         replay = task / "replay.json"
@@ -650,6 +662,7 @@ def _parse_probe_output(stdout_text: str, is_fast_build: bool) -> tuple[list[dic
                         },
                         "error_details": item.get("error_details"),
                         "input_summary": item.get("input_summary"),
+                        "repeatability": item.get("repeatability"),
                         "log": item.get("error") or item.get("candidate_error") or item.get("log") or "",
                     },
                 })
@@ -928,6 +941,7 @@ def _run_on_device(
                 "has_inf": correctness.get("has_inf"),
                 "error_details": evaluation.get("error_details"),
                 "input_summary": evaluation.get("input_summary"),
+                "repeatability": evaluation.get("repeatability"),
                 "log": (evaluation.get("log") or "")[:300],
             })
     passed = statuses.get("PASSED", 0)
