@@ -733,12 +733,16 @@ def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
             vals = scalar_values[k]
             if not (2 <= len(vals) <= 8):
                 continue
-            # Only cover discrete enum/bool/int/str attributes (skip arbitrary floats)
-            if any(isinstance(v, float) for v in vals):
+            # Only cover discrete primitive enum/bool/int/str attributes (skip floats, lists, dicts)
+            if any(isinstance(v, (float, list, dict)) for v in vals):
                 continue
-            covered_vals = {json.loads(str(r.get("attrs") or "{}")).get(k) for r in covered_rows}
+            covered_vals = {
+                json.dumps(json.loads(str(r.get("attrs") or "{}")).get(k), sort_keys=True)
+                for r in covered_rows
+            }
             for v in vals:
-                if branch_added >= 12 or v in covered_vals:
+                v_key = json.dumps(v, sort_keys=True)
+                if branch_added >= 12 or v_key in covered_vals:
                     continue
                 target_row = next(
                     (
@@ -755,7 +759,7 @@ def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
                 add(2, f"attr:{k}={v}", target_row)
                 if len(required) > before:
                     covered_rows.append(target_row)
-                    covered_vals.add(v)
+                    covered_vals.add(v_key)
                     branch_added += 1
 
         # Tier 3: median-sized case for multi-tile / multi-core check

@@ -2551,8 +2551,8 @@ def test_general_instruments_branch_coverage_microscope_grouping_initcheck_and_s
     }
     (t_dir / "definition.json").write_text(json.dumps(definition), encoding="utf-8")
     wls = [
-        {"uuid": "u-m0-base", "inputs": {"x": {"shape": [2, 16], "dtype": "float16"}, "mode": {"type": "scalar", "value": 0}}},
-        {"uuid": "u-m1-mask", "inputs": {"x": {"shape": [2, 32], "dtype": "float16"}, "mask": {"shape": [2, 32], "dtype": "bool"}, "mode": {"type": "scalar", "value": 1}}},
+        {"uuid": "u-m0-base", "inputs": {"x": {"shape": [2, 16], "dtype": "float16"}, "mode": {"type": "scalar", "value": 0}, "seq_lens": {"type": "scalar", "value": [16]}}},
+        {"uuid": "u-m1-mask", "inputs": {"x": {"shape": [2, 32], "dtype": "float16"}, "mask": {"shape": [2, 32], "dtype": "bool"}, "mode": {"type": "scalar", "value": 1}, "seq_lens": {"type": "scalar", "value": [16, 32]}}},
         {"uuid": "u-m2-pse", "inputs": {"x": {"shape": [2, 32], "dtype": "float16"}, "pse": {"shape": [2, 32], "dtype": "float16"}, "mode": {"type": "scalar", "value": 2}}},
         {"uuid": "u-m3-both", "inputs": {"x": {"shape": [4, 32], "dtype": "float16"}, "mask": {"shape": [4, 32], "dtype": "bool"}, "pse": {"shape": [4, 32], "dtype": "float16"}, "mode": {"type": "scalar", "value": 2}}},
         {"uuid": "u-m4-mode4", "inputs": {"x": {"shape": [4, 64], "dtype": "float16"}, "mode": {"type": "scalar", "value": 4}}},
