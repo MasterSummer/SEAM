@@ -889,17 +889,52 @@ def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
     return metadata
 
 
+def _needs_card_schema_upgrade(output: Path) -> bool:
+    """Return True if an existing task_card lacks current metadata columns (e.g. optional_present)."""
+    cases_csv = output / "cases.csv"
+    bp_path = output / "boundary_profile.json"
+    req_csv = output / "required_cases.csv"
+    if not (cases_csv.is_file() and bp_path.is_file() and req_csv.is_file()):
+        return True
+    try:
+        first_line = cases_csv.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+        if "optional_present" not in first_line.split(","):
+            return True
+        bp = json.loads(bp_path.read_text(encoding="utf-8"))
+        if not isinstance(bp, dict) or "optional_inputs" not in bp:
+            return True
+    except (OSError, IndexError, json.JSONDecodeError):
+        return True
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", required=True)
     parser.add_argument("--output", default="")
     parser.add_argument("--kb-db", default="")
-    parser.add_argument("--refresh-kb-only", action="store_true", help="only refresh task_card/kb_context.md and kb_hints.md")
+    parser.add_argument("--refresh-kb-only", action="store_true", help="only refresh task_card/kb_context.md, kb_hints.md, and reference.py")
+    parser.add_argument("--upgrade-if-stale", action="store_true", help="refresh KB/reference, and rebuild legacy task_card if missing current schema columns (preserving custom validation hooks)")
     args = parser.parse_args()
     task = Path(args.task).expanduser().resolve()
     output = Path(args.output).expanduser().resolve() if args.output else task / "task_card"
     db_path = Path(args.kb_db).expanduser().resolve() if args.kb_db else None
-    if args.refresh_kb_only:
+    if args.upgrade_if_stale and _needs_card_schema_upgrade(output):
+        # Preserve any user/task-customized validation hooks across schema upgrade
+        saved_hooks: dict[str, str] = {}
+        for hook_name in ("module.py", "prepare_inputs.py"):
+            hp = output / "validation" / hook_name
+            if hp.is_file():
+                saved_hooks[hook_name] = hp.read_text(encoding="utf-8")
+        metadata = make_card(task, output, db_path=db_path)
+        for hook_name, content in saved_hooks.items():
+            hp = output / "validation" / hook_name
+            generated = hp.read_text(encoding="utf-8") if hp.is_file() else ""
+            if hook_name == "module.py" or (content.strip() and content.strip() != generated.strip()):
+                hp.write_text(content, encoding="utf-8")
+        print(json.dumps({"status": "success", "upgraded": True, "output": str(output), **metadata}, ensure_ascii=False))
+        return 0
+    if args.refresh_kb_only or args.upgrade_if_stale:
         definition = json.loads((task / "definition.json").read_text(encoding="utf-8"))
         op_name = str(definition.get("name") or task.name)
         bp_path = output / "boundary_profile.json"
@@ -912,7 +947,7 @@ def main() -> int:
             db_path=db_path,
             reference_code=str(definition.get("reference") or ""),
         )
-        print(json.dumps({"status": "success", "output": str(output), **ref_written, **info}, ensure_ascii=False))
+        print(json.dumps({"status": "success", "upgraded": False, "output": str(output), **ref_written, **info}, ensure_ascii=False))
         return 0
     metadata = make_card(task, output, db_path=db_path)
     print(json.dumps({"status": "success", "output": str(output), **metadata}, ensure_ascii=False))

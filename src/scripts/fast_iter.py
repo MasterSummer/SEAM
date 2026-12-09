@@ -584,17 +584,25 @@ def select_suite(task: Path, all_workloads: list[dict], suite: str, limit: int, 
         return select_suite(task, all_workloads, "matrix", limit, "")
     if suite == "auto":
         replay = task / "replay.json"
-        wanted = []
+        wanted: list[str] = []
+        reg_wanted: list[str] = []
         if replay.is_file():
             try:
-                wanted = [str(item) for item in (json.loads(replay.read_text()).get("failed_uuids") or [])]
-            except json.JSONDecodeError:
-                wanted = []
-        chosen = [item for item in all_workloads if str(item.get("uuid")) in set(wanted)]
+                rdata = json.loads(replay.read_text(encoding="utf-8"))
+                wanted = [str(item) for item in (rdata.get("failed_uuids") or [])]
+                reg_wanted = [str(item) for item in (rdata.get("regression_uuids") or [])]
+            except (json.JSONDecodeError, OSError):
+                wanted, reg_wanted = [], []
+        by_uuid = {str(item.get("uuid")): item for item in all_workloads}
+        chosen: list[dict] = []
+        chosen_ids: set[str] = set()
+        for uid in wanted + reg_wanted:
+            if uid in by_uuid and uid not in chosen_ids:
+                chosen.append(by_uuid[uid])
+                chosen_ids.add(uid)
         if len(chosen) >= max(1, limit):
             return chosen[:max(1, limit)]
         # fill remaining slots with ordered gate cases, then matrix representatives
-        chosen_ids = {str(x.get("uuid")) for x in chosen}
         remaining = [
             item for item in select_suite(task, all_workloads, "gate", limit, "")
             if str(item.get("uuid")) not in chosen_ids

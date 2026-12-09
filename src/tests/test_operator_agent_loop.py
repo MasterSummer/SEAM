@@ -2763,6 +2763,124 @@ def test_general_instruments_branch_coverage_microscope_grouping_initcheck_and_s
             p_sig.wait(timeout=5)
 
 
+def test_resume_schema_upgrade_regression_memory_and_stagnation_breaker(tmp_path: Path):
+    """Verify the 3 general loop-closing mechanisms:
+    1) make_task_card --upgrade-if-stale upgrades legacy cards without optional_present while preserving custom hooks;
+    2) replay_full cumulative regression_uuids + fast_iter --suite auto ordering prevents whack-a-mole regressions;
+    3) replay_full detect_stagnation detects zero-progress / oscillating runs and lifts HIGH-PASS-RATE GUARDRAIL.
+    """
+    card_mod = _load_script("make_task_card")
+    rf = _load_script("replay_full")
+    fi = _load_script("fast_iter")
+
+    # 1. make_task_card --upgrade-if-stale upgrades legacy task_card and preserves custom hooks
+    task = tmp_path / "UpgradeOp"
+    _make_sample_task(task)
+    # Add an optional input to definition.json + workloads so optional_present is meaningful
+    defn = json.loads((task / "definition.json").read_text(encoding="utf-8"))
+    defn["inputs"]["bias"] = {"shape": None, "dtype": "float16"}
+    (task / "definition.json").write_text(json.dumps(defn), encoding="utf-8")
+    out_card = task / "task_card"
+    card_mod.make_card(task, out_card)
+    # Simulate legacy schema (no optional_present column, no optional_inputs in boundary_profile.json)
+    (out_card / "cases.csv").write_text("uuid,dtypes,ranks,max_numel,tail,empty,non_last,attrs,shapes\nu1,float16,2,16,0,0,0,{},x=[4,4]\n", encoding="utf-8")
+    bp = json.loads((out_card / "boundary_profile.json").read_text(encoding="utf-8"))
+    bp.pop("optional_inputs", None)
+    (out_card / "boundary_profile.json").write_text(json.dumps(bp), encoding="utf-8")
+    custom_prep = "def prepare(workload, device='npu:0', seed=200):\n    if workload.get('uuid') == 'skip':\n        return None\n    return []\n"
+    custom_mod = "CUSTOM_MARKER = 123\n"
+    (out_card / "validation" / "prepare_inputs.py").write_text(custom_prep, encoding="utf-8")
+    (out_card / "validation" / "module.py").write_text(custom_mod, encoding="utf-8")
+
+    proc_up = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "make_task_card.py"), "--task", str(task), "--output", str(out_card), "--upgrade-if-stale"],
+        capture_output=True, text=True, check=True,
+    )
+    res_up = json.loads(proc_up.stdout)
+    assert res_up["upgraded"] is True
+    assert "optional_present" in (out_card / "cases.csv").read_text(encoding="utf-8").splitlines()[0]
+    assert "optional_inputs" in json.loads((out_card / "boundary_profile.json").read_text(encoding="utf-8"))
+    assert (out_card / "validation" / "prepare_inputs.py").read_text(encoding="utf-8") == custom_prep
+    assert (out_card / "validation" / "module.py").read_text(encoding="utf-8") == custom_mod
+
+    # Second run is a fast no-op (upgraded=False)
+    proc_noop = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "make_task_card.py"), "--task", str(task), "--output", str(out_card), "--upgrade-if-stale"],
+        capture_output=True, text=True, check=True,
+    )
+    assert json.loads(proc_noop.stdout)["upgraded"] is False
+
+    # 2. Cumulative regression_uuids + oscillating stagnation breaker (whack-a-mole: FFN-034 -> FFN-004)
+    ws = tmp_path / "OscOp"
+    ws.mkdir()
+    (ws / "workloads.jsonl").write_text(
+        "\n".join([
+            json.dumps({"uuid": "op-001", "inputs": {"x": {"shape": [4, 4], "dtype": "float16"}}}),
+            json.dumps({"uuid": "op-004", "inputs": {"x": {"shape": [96, 752], "dtype": "bfloat16"}}}),
+            json.dumps({"uuid": "op-034", "inputs": {"x": {"shape": [32, 64], "dtype": "float16"}}}),
+            json.dumps({"uuid": "op-050", "inputs": {"x": {"shape": [256, 256], "dtype": "float16"}}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    run1 = {
+        "status": "failed",
+        "summary": "52/53 passed",
+        "metrics": {"passed_workloads": 52, "total_workloads": 53, "workload_pass_rate": 52 / 53, "operator_passed": False},
+        "failures": [{"workload": "op-034", "status": "INCORRECT_NUMERICAL", "max_absolute_error": 12.0}],
+    }
+    (ws / "final-feedback.jsonl").write_text(json.dumps(run1) + "\n", encoding="utf-8")
+    subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "replay_full.py"), "--task", str(ws), "--device", "0"],
+        capture_output=True, text=True, check=True,
+    )
+    r1 = json.loads((ws / "replay.json").read_text(encoding="utf-8"))
+    assert r1["failed_uuids"] == ["op-034"]
+    assert r1["regression_uuids"] == []
+    assert r1["stagnation"]["stagnated"] is False
+    na1 = rf.format_next_action_prompt(ws, REPO_ROOT, device="0")
+    assert "HIGH-PASS-RATE GUARDRAIL" in na1
+    assert "STAGNATION BREAKER" not in na1
+
+    # Run 2 fixes op-034 but breaks op-004 (same 52/53 score -> oscillating!)
+    run2 = {
+        "status": "failed",
+        "summary": "52/53 passed",
+        "metrics": {"passed_workloads": 52, "total_workloads": 53, "workload_pass_rate": 52 / 53, "operator_passed": False},
+        "failures": [{"workload": "op-004", "status": "INCORRECT_NUMERICAL", "max_absolute_error": 8.6e6}],
+    }
+    (ws / "final-feedback.jsonl").write_text(json.dumps(run1) + "\n" + json.dumps(run2) + "\n", encoding="utf-8")
+    subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "replay_full.py"), "--task", str(ws), "--device", "0"],
+        capture_output=True, text=True, check=True,
+    )
+    r2 = json.loads((ws / "replay.json").read_text(encoding="utf-8"))
+    assert r2["failed_uuids"] == ["op-004"]
+    assert r2["regression_uuids"] == ["op-034"]
+    assert r2["stagnation"]["oscillating"] is True
+    assert r2["stagnation"]["stagnated"] is True
+    na2 = rf.format_next_action_prompt(ws, REPO_ROOT, device="0")
+    assert "STAGNATION BREAKER" in na2
+    assert "HIGH-PASS-RATE GUARDRAIL" not in na2
+    assert "op-004,op-034" in na2
+
+    # fast_iter --suite auto puts failed_uuids first, then regression_uuids
+    all_wl = [json.loads(line) for line in (ws / "workloads.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    auto_selected = [w["uuid"] for w in fi.select_suite(ws, all_wl, "auto", limit=2, workloads="")]
+    assert auto_selected == ["op-004", "op-034"]
+
+    # 3. 3 identical runs (56/79 -> 56/79 -> 56/79) triggers consecutive_no_progress stagnation
+    same = {
+        "status": "failed",
+        "metrics": {"passed_workloads": 56, "total_workloads": 79, "workload_pass_rate": 56 / 79, "operator_passed": False},
+        "failures": [{"workload": "op-001", "status": "INCORRECT_NUMERICAL"}],
+    }
+    stag_same = rf.detect_stagnation([same, same, same])
+    assert stag_same["consecutive_no_progress"] == 2
+    assert stag_same["oscillating"] is False
+    assert stag_same["stagnated"] is True
+
+
+
 
 
 

@@ -225,9 +225,9 @@ if [[ ! -d "$WORKSPACE/task_card" || ! -f "$WORKSPACE/task_card/boundary_profile
   python3 "$REPO_ROOT/src/scripts/make_task_card.py" \
     --task "$TASK_DIR" --output "$WORKSPACE/task_card" --kb-db "$KB_DB_PATH" >> "$OUT/agent.log" 2>&1
 else
-  # Always refresh task_card/kb_context.md and kb_hints.md (critical for --resume workspaces!)
+  # Always refresh KB/reference.py, and auto-upgrade stale legacy task_card schemas on --resume!
   python3 "$REPO_ROOT/src/scripts/make_task_card.py" \
-    --task "$WORKSPACE" --output "$WORKSPACE/task_card" --kb-db "$KB_DB_PATH" --refresh-kb-only >> "$OUT/agent.log" 2>&1 || true
+    --task "$WORKSPACE" --output "$WORKSPACE/task_card" --kb-db "$KB_DB_PATH" --upgrade-if-stale >> "$OUT/agent.log" 2>&1 || true
 fi
 
 if [[ "$ENSURE_KEY" == "1" && -z "${!API_KEY_ENV:-}" ]]; then

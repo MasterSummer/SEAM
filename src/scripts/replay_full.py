@@ -14,17 +14,125 @@ import sys
 from pathlib import Path
 
 
-def latest_envelope(path: Path) -> dict:
+def all_envelopes(path: Path) -> list[dict]:
     if not path.is_file():
-        return {}
-    latest = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+        return []
+    entries: list[dict] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         if line.strip():
             try:
-                latest = json.loads(line)
+                item = json.loads(line)
+                if isinstance(item, dict):
+                    entries.append(item)
             except json.JSONDecodeError:
                 pass
-    return latest
+    return entries
+
+
+def latest_envelope(path: Path) -> dict:
+    entries = all_envelopes(path)
+    return entries[-1] if entries else {}
+
+
+def _envelope_failed_uuids(env: dict) -> list[str]:
+    out: list[str] = []
+    for item in env.get("failures") or []:
+        u = item.get("workload")
+        if u and str(u) not in out:
+            out.append(str(u))
+    return out
+
+
+def compute_regression_uuids(
+    envelopes: list[dict],
+    current_failed: list[str],
+    prior_historical: list[str] | None = None,
+    cap: int = 12,
+) -> tuple[list[str], list[str]]:
+    """Return (regression_uuids, historical_failed_uuids).
+
+    `regression_uuids` are cases that previously failed in an earlier full run and are now
+    passing — pinning them into local checks prevents whack-a-mole regressions.
+    """
+    historical: list[str] = []
+    seen_h: set[str] = set()
+    for u in prior_historical or []:
+        us = str(u)
+        if us and us not in seen_h:
+            seen_h.add(us)
+            historical.append(us)
+    for env in envelopes:
+        for u in _envelope_failed_uuids(env):
+            if u not in seen_h:
+                seen_h.add(u)
+                historical.append(u)
+    for u in current_failed:
+        us = str(u)
+        if us and us not in seen_h:
+            seen_h.add(us)
+            historical.append(us)
+    cur_set = {str(u) for u in current_failed}
+    # Keep most recently seen non-currently-failing UUIDs up to cap
+    reg = [u for u in historical if u not in cur_set]
+    if len(reg) > cap:
+        reg = reg[-cap:]
+    return reg, historical
+
+
+def detect_stagnation(envelopes: list[dict]) -> dict:
+    """Detect consecutive zero-progress full runs or oscillating failure sets (whack-a-mole)."""
+    full_runs = [e for e in envelopes if isinstance(e.get("metrics"), dict) or e.get("failures") is not None]
+    if len(full_runs) < 2:
+        return {
+            "stagnated": False,
+            "consecutive_no_progress": 0,
+            "oscillating": False,
+            "fixed_since_prev": [],
+            "new_failures_since_prev": [],
+            "runs_analyzed": len(full_runs),
+        }
+
+    def _score(e: dict) -> tuple[float, int]:
+        m = e.get("metrics") or {}
+        p = int(m.get("passed_workloads") or 0)
+        t = int(m.get("total_workloads") or 0)
+        rate = float(m.get("workload_pass_rate")) if m.get("workload_pass_rate") is not None else (p / t if t > 0 else 0.0)
+        return (rate, p)
+
+    latest = full_runs[-1]
+    if (latest.get("metrics") or {}).get("operator_passed"):
+        return {
+            "stagnated": False,
+            "consecutive_no_progress": 0,
+            "oscillating": False,
+            "fixed_since_prev": [],
+            "new_failures_since_prev": [],
+            "runs_analyzed": len(full_runs),
+        }
+
+    no_prog = 0
+    for idx in range(len(full_runs) - 1, 0, -1):
+        curr_s = _score(full_runs[idx])
+        prev_s = _score(full_runs[idx - 1])
+        if curr_s <= prev_s:
+            no_prog += 1
+        else:
+            break
+
+    prev_fail = set(_envelope_failed_uuids(full_runs[-2]))
+    curr_fail = set(_envelope_failed_uuids(full_runs[-1]))
+    fixed_since_prev = sorted(prev_fail - curr_fail)
+    new_failures_since_prev = sorted(curr_fail - prev_fail)
+    oscillating = bool(fixed_since_prev and new_failures_since_prev and _score(full_runs[-1]) <= _score(full_runs[-2]))
+    stagnated = (no_prog >= 2) or oscillating
+    return {
+        "stagnated": stagnated,
+        "consecutive_no_progress": no_prog,
+        "oscillating": oscillating,
+        "fixed_since_prev": fixed_since_prev[:8],
+        "new_failures_since_prev": new_failures_since_prev[:8],
+        "runs_analyzed": len(full_runs),
+    }
 
 
 def _read_json(path: Path) -> dict:
@@ -40,7 +148,8 @@ def _read_json(path: Path) -> dict:
 def format_next_action_prompt(task: Path, repo_root: Path, device: str = "0") -> str:
     """Turn replay.json + analysis/{evidence,diagnosis}.json into a concrete single-case next action."""
     replay = _read_json(task / "replay.json")
-    final = latest_envelope(task / "final-feedback.jsonl")
+    envelopes = all_envelopes(task / "final-feedback.jsonl")
+    final = envelopes[-1] if envelopes else {}
     evidence = _read_json(task / "analysis" / "evidence.json")
     diag = _read_json(task / "analysis" / "diagnosis.json")
     run_meta = _read_json(task.parent / "run.json")
@@ -56,10 +165,12 @@ def format_next_action_prompt(task: Path, repo_root: Path, device: str = "0") ->
     total = int(metrics.get("total_workloads") or 0)
     failed_uuids = [str(u) for u in (replay.get("failed_uuids") or []) if u]
     if not failed_uuids:
-        for item in final.get("failures") or []:
-            u = item.get("workload")
-            if u and str(u) not in failed_uuids:
-                failed_uuids.append(str(u))
+        failed_uuids = _envelope_failed_uuids(final)
+    regression_uuids = [str(u) for u in (replay.get("regression_uuids") or []) if u and str(u) not in set(failed_uuids)]
+    if not regression_uuids and envelopes:
+        regression_uuids, _ = compute_regression_uuids(envelopes, failed_uuids)
+    stagnation = replay.get("stagnation") if isinstance(replay.get("stagnation"), dict) else detect_stagnation(envelopes)
+    is_stagnated = bool(stagnation.get("stagnated"))
 
     first_fail = evidence.get("first_failure") or {}
     first_uid = str(first_fail.get("uuid") or "")
@@ -67,18 +178,37 @@ def format_next_action_prompt(task: Path, repo_root: Path, device: str = "0") ->
 
     fast_iter = repo_root / "src" / "scripts" / "fast_iter.py"
     review_py = repo_root / "src" / "scripts" / "review_solution.py"
+    sanitizer_py = repo_root / "src" / "scripts" / "run_sanitizer.py"
     lines: list[str] = ["CONCRETE TARGETED NEXT ACTION (auto-generated from replay.json + diagnosis):"]
 
     if not build_broken and total > 0:
         rem_n = len(failed_uuids) or max(0, total - passed)
         lines.append(f"- Current score: {passed}/{total} PASSED ({rem_n} failing).")
-        if passed > 0 and (passed / total) >= 0.7:
+        if is_stagnated:
+            reason_bits = []
+            if stagnation.get("oscillating"):
+                reason_bits.append(
+                    f"oscillating regressions (fixed={stagnation.get('fixed_since_prev')}, "
+                    f"new_failures={stagnation.get('new_failures_since_prev')})"
+                )
+            if int(stagnation.get("consecutive_no_progress") or 0) >= 2:
+                reason_bits.append(f"{stagnation['consecutive_no_progress']} consecutive full runs with zero progress")
+            lines.append(
+                f"- STAGNATION BREAKER ({'; '.join(reason_bits)}): prior local patch attempts made ZERO net progress. "
+                f"DO NOT repeat the previous failed hypothesis or stack another heuristic tweak! "
+                f"First run ONE fresh discriminating experiment (inspect top_errors / diff intermediate stages against task_card/reference.py / "
+                f"probe with a tiny synthetic input / run `{sanitizer_py} --tool initcheck|memcheck|racecheck` or `fast_iter.py run --repeat 2`), "
+                f"checkpoint current code, and cleanly redesign the broken branch or sub-stage."
+            )
+        elif passed > 0 and (passed / total) >= 0.7:
             lines.append(
                 f"- HIGH-PASS-RATE GUARDRAIL ({passed}/{total} already pass): DO NOT rewrite architecture or refactor working code; "
                 f"make the smallest targeted fix for the failing case(s) only."
             )
     elif not build_broken and replay.get("summary"):
         lines.append(f"- Latest summary: {replay['summary']}")
+    if regression_uuids:
+        lines.append(f"- Previously fixed high-risk cases (MUST NOT regress): {', '.join(regression_uuids[:6])}")
 
     if diag.get("fault_stage") or diag.get("root_cause"):
         lines.append(f"- Diagnosed fault_stage: `{diag.get('fault_stage', 'unknown')}` | root_cause: {str(diag.get('root_cause') or '')[:240]}")
@@ -194,10 +324,11 @@ def format_next_action_prompt(task: Path, repo_root: Path, device: str = "0") ->
             f"  python3 {fast_iter} run --task {task} --workloads {target_uuid} --limit 1 --device {device} --isolate"
         )
         if 1 < len(failed_uuids) <= 4:
-            all_csv = ",".join(failed_uuids)
+            verify_uuids = list(failed_uuids) + [u for u in regression_uuids[:3] if u not in set(failed_uuids)]
+            all_csv = ",".join(verify_uuids)
             lines.append(
-                f"- STEP 2 (after `{target_uuid}` passes, verify all {len(failed_uuids)} failed UUIDs):\n"
-                f"  python3 {fast_iter} run --task {task} --workloads {all_csv} --limit {len(failed_uuids)} --device {device} --isolate"
+                f"- STEP 2 (after `{target_uuid}` passes, verify all {len(failed_uuids)} failed + previously-fixed regression UUIDs):\n"
+                f"  python3 {fast_iter} run --task {task} --workloads {all_csv} --limit {len(verify_uuids)} --device {device} --isolate"
             )
             lines.append(
                 f"- STEP 3 (quick regression on passing cases, review, then exit cleanly for full eval):\n"
@@ -205,11 +336,20 @@ def format_next_action_prompt(task: Path, repo_root: Path, device: str = "0") ->
                 f"  python3 {review_py} --task {task}"
             )
         elif len(failed_uuids) == 1:
-            lines.append(
-                f"- STEP 2 (after `{target_uuid}` passes, run a quick regression on passing gate cases, review, then exit cleanly for full eval):\n"
-                f"  python3 {fast_iter} run --task {task} --suite gate --limit 4 --device {device} --feedback {task / 'feedback.jsonl'}\n"
-                f"  python3 {review_py} --task {task}"
-            )
+            if regression_uuids:
+                reg_csv = ",".join([target_uuid] + regression_uuids[:3])
+                lines.append(
+                    f"- STEP 2 (after `{target_uuid}` passes, verify target + previously-fixed regression UUIDs, then gate + review):\n"
+                    f"  python3 {fast_iter} run --task {task} --workloads {reg_csv} --limit {1 + len(regression_uuids[:3])} --device {device} --isolate\n"
+                    f"  python3 {fast_iter} run --task {task} --suite gate --limit 4 --device {device} --feedback {task / 'feedback.jsonl'}\n"
+                    f"  python3 {review_py} --task {task}"
+                )
+            else:
+                lines.append(
+                    f"- STEP 2 (after `{target_uuid}` passes, run a quick regression on passing gate cases, review, then exit cleanly for full eval):\n"
+                    f"  python3 {fast_iter} run --task {task} --suite gate --limit 4 --device {device} --feedback {task / 'feedback.jsonl'}\n"
+                    f"  python3 {review_py} --task {task}"
+                )
         else:
             lines.append(
                 f"- STEP 2 (after `{target_uuid}` passes, verify broader replay + gate cases, review, then exit cleanly for full eval):\n"
@@ -243,19 +383,24 @@ def main() -> int:
         print(format_next_action_prompt(task, repo_root, device=str(args.device)))
         return 0
     feedback = Path(args.feedback).expanduser().resolve() if args.feedback else task / "final-feedback.jsonl"
-    envelope = latest_envelope(feedback)
+    output = Path(args.output).expanduser().resolve() if args.output else task / "replay.json"
+    prior_replay = _read_json(output)
+    envelopes = all_envelopes(feedback)
+    envelope = envelopes[-1] if envelopes else {}
     failures = envelope.get("failures") or []
-    uuids = []
-    for item in failures:
-        uuid = item.get("workload")
-        if uuid and uuid not in uuids:
-            uuids.append(str(uuid))
+    uuids = _envelope_failed_uuids(envelope)
+    prior_hist = list(prior_replay.get("historical_failed_uuids") or []) + list(prior_replay.get("failed_uuids") or [])
+    regression_uuids, historical_failed = compute_regression_uuids(envelopes, uuids, prior_historical=prior_hist)
+    stagnation = detect_stagnation(envelopes)
     data = {
         "task": task.name,
         "feedback": str(feedback),
         "status": envelope.get("status"),
         "summary": envelope.get("summary"),
         "failed_uuids": uuids,
+        "regression_uuids": regression_uuids,
+        "historical_failed_uuids": historical_failed,
+        "stagnation": stagnation,
         "failure_statuses": {},
         "command": "",
     }
@@ -269,7 +414,6 @@ def main() -> int:
             f"--workloads {','.join(uuids)} --device {args.device} "
             f"--feedback {task / 'replay-feedback.jsonl'}"
         )
-    output = Path(args.output).expanduser().resolve() if args.output else task / "replay.json"
     output.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(data, ensure_ascii=False))
 
