@@ -2586,12 +2586,18 @@ def test_general_instruments_branch_coverage_microscope_grouping_initcheck_and_s
     gate4_ids = [str(w["uuid"]) for w in gate4]
     assert len(gate4_ids) == 4
     assert gate4_ids[0] == "u-m0-base" and gate4_ids[-1] == "u-fp16-lg"
-    # _parse_probe_output preserves repeatability field
+    # _parse_probe_output preserves repeatability and ref/cand timing stopwatches
     parsed_tr, _ = fi_mod._parse_probe_output(
-        json.dumps({"workload": "u1", "status": "INCORRECT_NUMERICAL", "repeatability": {"reference": {"deterministic": False}}}),
+        json.dumps({
+            "workload": "u1", "status": "INCORRECT_NUMERICAL",
+            "repeatability": {"reference": {"deterministic": False}},
+            "ref_time_s": 0.12, "cand_time_s": 4.85,
+        }),
         is_fast_build=True,
     )
     assert parsed_tr[0]["evaluation"]["repeatability"]["reference"]["deterministic"] is False
+    assert parsed_tr[0]["evaluation"]["ref_time_s"] == 0.12
+    assert parsed_tr[0]["evaluation"]["cand_time_s"] == 4.85
 
     # 2. fast_probe raw microscope: matched_ratio, cap_exceeded_count, value_range, top_errors, and repeatability
     ref = torch.ones((4, 8), dtype=torch.float32) * 10.0
@@ -2642,16 +2648,33 @@ def test_general_instruments_branch_coverage_microscope_grouping_initcheck_and_s
         san_calls.append((uuid, tool))
         return {"available": True, "status": "errors_found", "tool": tool, "uuid": uuid, "error_count": 1, "first_error": "uninitialized read"}
 
+    probe_repeats_seen: list[int] = []
+
+    def fake_probe(t, u, d, timeout=120, repeat=1):
+        probe_repeats_seen.append(int(repeat))
+        return {
+            "uuid": u, "status": "INCORRECT_NUMERICAL", "stage": "candidate",
+            "error_details": [det],
+            "repeatability": {"reference": rep_same, "candidate": rep_same} if repeat >= 2 else None,
+            "ref_time_s": 0.25, "cand_time_s": 1.75,
+        }
+
     monkeypatch.setattr(ef, "run_conditional_sanitizer", fake_san)
-    monkeypatch.setattr(ef, "probe_one", lambda t, u, d, timeout=120, repeat=1: {
-        "uuid": u, "status": "INCORRECT_NUMERICAL", "stage": "candidate",
-        "error_details": [det],
-        "repeatability": {"reference": rep_same, "candidate": rep_same},
-    })
+    monkeypatch.setattr(ef, "probe_one", fake_probe)
+    # Default --probe --sanitize on E3_numerical stays lightweight (AI decides whether to opt into repeat/initcheck)
     monkeypatch.setattr(sys, "argv", ["explain_failure.py", "--task", str(ws_ef), "--probe", "--sanitize", "--no-notes"])
     assert ef.main() == 0
-    # Even though u-fp32-sm is first_failure (non-NaN), initcheck must target smallest NaN UUID (u-m1-mask)
+    assert san_calls == [] and probe_repeats_seen == [1]
+
+    # Explicit opt-in --repeat 2 --sanitizer-tool initcheck runs both and targets smallest NaN UUID (u-m1-mask)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["explain_failure.py", "--task", str(ws_ef), "--probe", "--repeat", "2", "--sanitize", "--sanitizer-tool", "initcheck", "--no-notes"],
+    )
+    assert ef.main() == 0
     assert san_calls and san_calls[0][1] == "initcheck" and san_calls[0][0] == "u-m1-mask"
+    assert probe_repeats_seen[-1] == 2
 
     ev_json = json.loads((ws_ef / "analysis" / "evidence.json").read_text(encoding="utf-8"))
     assert len(ev_json["failure_groups"]) == 3
@@ -2659,6 +2682,7 @@ def test_general_instruments_branch_coverage_microscope_grouping_initcheck_and_s
     assert "Failure Groups (GROUP BY" in fc_md
     assert "Repeatability Probe" in fc_md
     assert "top_errors:" in fc_md
+    assert "probe_timing_s: ref=0.25, cand=1.75" in fc_md
 
     (ws_ef / "replay.json").write_text(json.dumps({"failed_uuids": ["u-fp32-sm", "u-m1-mask", "u-int8-lg"]}), encoding="utf-8")
     na_txt = rf.format_next_action_prompt(ws_ef, REPO_ROOT, device="0")

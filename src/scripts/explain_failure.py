@@ -691,6 +691,8 @@ def probe_one(task: Path, uuid: str, device: int | str, timeout: int = 120, repe
                 "error_details": record.get("error_details"),
                 "input_summary": record.get("input_summary"),
                 "repeatability": record.get("repeatability"),
+                "ref_time_s": record.get("ref_time_s"),
+                "cand_time_s": record.get("cand_time_s"),
             }
     if rc != 0:
         return {"uuid": uuid, "error": (err_s or out_s or f"probe exited {rc}")[-300:]}
@@ -877,7 +879,14 @@ def main() -> int:
     parser.add_argument("--uuid", default="")
     parser.add_argument("--no-notes", action="store_true")
     parser.add_argument("--probe", action="store_true")
-    parser.add_argument("--sanitize", action="store_true", help="conditionally run mssanitizer on E1_runtime failures")
+    parser.add_argument("--repeat", type=int, default=1, help="explicitly repeat probe N times on identical inputs (opt-in; default 1)")
+    parser.add_argument("--sanitize", action="store_true", help="conditionally run mssanitizer on E1_runtime failures (or explicit --sanitizer-tool)")
+    parser.add_argument(
+        "--sanitizer-tool",
+        choices=["auto", "memcheck", "synccheck", "racecheck", "initcheck"],
+        default="auto",
+        help="sanitizer tool when --sanitize is enabled (auto=E1_runtime only; explicit tool runs on demand)",
+    )
     parser.add_argument("--sanitizer-timeout", type=int, default=180)
     parser.add_argument("--device", default="0", help="NPU device id or 'auto' for dynamic pool")
     args = parser.parse_args()
@@ -910,7 +919,7 @@ def main() -> int:
         and runtime_info.get("stage") != "input_gen"
     )
     if can_probe:
-        probe_repeat = 2 if (klass == "E3_numerical" and 1 <= len(ev.get("failures") or []) <= 3) else 1
+        probe_repeat = max(1, int(args.repeat))
         if probe_repeat > 1:
             try:
                 shape_evidence = probe_one(task, fail_uuid, args.device, timeout=240, repeat=probe_repeat)
@@ -964,27 +973,15 @@ def main() -> int:
     # Always remove stale sanitizer.json from prior rounds before deciding whether to run sanitizer now
     (out_dir / "sanitizer.json").unlink(missing_ok=True)
 
-    # Layer 3: conditional mssanitizer on E1_runtime (memcheck/synccheck) OR E3_numerical with NaN (initcheck)
-    cand_has_nan = (
-        bool(failure.get("has_nan"))
-        or any(isinstance(f, dict) and f.get("has_nan") for f in (ev.get("failures") or []))
-        or any(
-            isinstance(d, dict) and d.get("cand_has_nan")
-            for d in (shape_evidence.get("error_details") or [])
-        )
-    )
-    if args.sanitize and fail_uuid and (klass == "E1_runtime" or (klass == "E3_numerical" and cand_has_nan)):
-        if klass == "E1_runtime":
-            san_tool = choose_sanitizer_tool(runtime_info, failure)
-            # Prefer tiny UUID if tiny also reproduced the runtime failure (much faster!)
-            san_uuid = (
-                str(tiny_bisection["tiny_uuid"])
-                if tiny_bisection.get("tiny_uuid") and tiny_bisection.get("tiny_status") != "PASSED"
-                else fail_uuid
-            )
+    # Layer 3: conditional mssanitizer on E1_runtime (when --sanitizer-tool auto), or explicitly requested tool
+    explicit_san_tool = args.sanitizer_tool if args.sanitizer_tool != "auto" else ""
+    if args.sanitize and fail_uuid and (klass == "E1_runtime" or bool(explicit_san_tool)):
+        if explicit_san_tool:
+            san_tool = explicit_san_tool
         else:
-            san_tool = "initcheck"
-            # Pick the smallest NaN-failing UUID specifically so initcheck targets an actual NaN repro quickly
+            san_tool = choose_sanitizer_tool(runtime_info, failure)
+        if san_tool == "initcheck":
+            # Prefer smallest NaN-failing UUID if present so initcheck runs quickly on an actual NaN repro
             nan_uuids = {
                 str(f.get("workload") or "")
                 for f in (ev.get("failures") or [])
@@ -1003,6 +1000,13 @@ def main() -> int:
             san_uuid = (
                 min(nan_uuids, key=lambda u: (numel_by_uid.get(u, 1 << 60), u))
                 if nan_uuids else fail_uuid
+            )
+        else:
+            # Prefer tiny UUID if tiny also reproduced the runtime failure (much faster!)
+            san_uuid = (
+                str(tiny_bisection["tiny_uuid"])
+                if tiny_bisection.get("tiny_uuid") and tiny_bisection.get("tiny_status") != "PASSED"
+                else fail_uuid
             )
         sanitizer_info = run_conditional_sanitizer(
             task=task,
@@ -1072,6 +1076,7 @@ def main() -> int:
         f"- candidate_output: {json.dumps((shape_evidence.get('candidate_outputs') if shape_evidence else None), ensure_ascii=False)}",
         f"- reference_output: {json.dumps((shape_evidence.get('reference_outputs') if shape_evidence else None), ensure_ascii=False)}",
         f"- candidate_error: {shape_evidence.get('candidate_error') if shape_evidence else None}",
+        f"- probe_timing_s: ref={shape_evidence.get('ref_time_s') if shape_evidence else None}, cand={shape_evidence.get('cand_time_s') if shape_evidence else None}",
         f"- local_result: {ev['local_status']} tested={ev['local_tested']} passed={ev['local_passed']}",
         f"- process_flags: {', '.join(flags) if flags else 'none'}",
         f"- next_single_check: {payload['next_single_check']}",

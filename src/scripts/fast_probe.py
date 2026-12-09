@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 import traceback
 import importlib.util
 from pathlib import Path
@@ -580,8 +581,10 @@ def main() -> int:
                 if not isinstance(inputs, (list, tuple)):
                     inputs = [inputs]
                 stage = "reference"
+                ref_t0 = time.perf_counter()
                 outputs = _run_reference(definition.reference, list(inputs), output_keys)
                 _npu_sync()
+                ref_time_s = round(time.perf_counter() - ref_t0, 4)
                 baseline = BaselineHandle(
                     definition_name=definition.name, device="npu:0",
                     workload_uuid=workload.uuid, inputs=list(inputs), outputs=outputs,
@@ -590,8 +593,10 @@ def main() -> int:
                 # Always delegate to official DefaultEvaluator.build_baseline() so L4 custom-input tasks
                 # get exact official inputs (stage is refined to input_gen via traceback on error).
                 stage = "reference"
+                ref_t0 = time.perf_counter()
                 baseline = evaluator.build_baseline(definition, workload, "npu:0", config)
                 _npu_sync()
+                ref_time_s = round(time.perf_counter() - ref_t0, 4)
 
             ref_tensors = [
                 t.detach().cpu() for t in _normalize_outputs(baseline.outputs, output_keys)
@@ -611,7 +616,7 @@ def main() -> int:
                 ]
 
             stage = "candidate"
-            captured: dict = {"tensors": None, "outputs": None, "error": None, "call_snap": None}
+            captured: dict = {"tensors": None, "outputs": None, "error": None, "call_snap": None, "cand_time_s": None}
             gm_map_path = os.environ.get("SEAM_DUMP_GM_MAP", "").strip()
             input_keys = list(definition.inputs.keys())
             gm_state: dict = {"workload": workload.uuid, "entries": []}
@@ -638,6 +643,7 @@ def main() -> int:
                     gm_state["entries"] = list(in_entries)
                     _write_gm_map(gm_map_path, gm_state)
                 try:
+                    cand_t0 = time.perf_counter()
                     val = fn(*args, **kwargs)
                     norm = _normalize_outputs(val, output_keys)
                     # Record output GM pointers BEFORE _npu_sync() so async 507015/OOB crashes still map outputs!
@@ -646,6 +652,7 @@ def main() -> int:
                         gm_state["entries"] = list(gm_state["entries"]) + out_entries
                         _write_gm_map(gm_map_path, gm_state)
                     _npu_sync()
+                    captured["cand_time_s"] = round(time.perf_counter() - cand_t0, 4)
                 except Exception as exc:  # noqa: BLE001
                     captured["error"] = f"{type(exc).__name__}: {exc}"[:300]
                     raise
@@ -745,6 +752,8 @@ def main() -> int:
                 "error_details": error_details,
                 "input_summary": input_summary,
                 "repeatability": repeatability,
+                "ref_time_s": ref_time_s,
+                "cand_time_s": captured["cand_time_s"],
                 "log": (evaluation.log or "")[:500],
             }, ensure_ascii=False), flush=True)
         except Exception as exc:  # noqa: BLE001
