@@ -244,6 +244,18 @@ def format_next_action_prompt(task: Path, repo_root: Path, device: str = "0") ->
                 lines.append(f"- Target failure metrics: status={f_status}, max_abs={f_abs}, max_rel={f_rel}")
 
             shape_ev = evidence.get("shape_evidence") or {}
+            if first_fail.get("ref_has_nan") or shape_ev.get("ref_has_nan"):
+                lines.append(
+                    f"- REFERENCE NaN WARNING on `{target_uuid}`: reference itself produced NaN "
+                    f"(ref_has_nan=True, cand_has_nan={first_fail.get('cand_has_nan', shape_ev.get('cand_has_nan'))}). "
+                    f"Evaluator fails on any NaN even if candidate matches bit-for-bit; verify task_card/reference.py and focus on non-ref-NaN failures first."
+                )
+            if first_fail.get("isolated_pass_after_full_fail") or shape_ev.get("isolated_pass_after_full_fail"):
+                lines.append(
+                    f"- BATCH-VS-ISOLATED DISCREPANCY on `{target_uuid}`: failed in batch full eval ({f_status}) "
+                    f"but PASSED in isolated single-workload probe! Check unchecked aclrtSynchronizeStream/launch return codes, "
+                    f"cross-stage shared uninitialized workspace (at::empty -> at::zeros or separate workspace), or allocator-dependent undefined padding."
+                )
             err_details = shape_ev.get("error_details") or []
             if isinstance(err_details, list) and err_details and isinstance(err_details[0], dict):
                 d0 = err_details[0]

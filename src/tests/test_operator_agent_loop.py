@@ -2880,6 +2880,113 @@ def test_resume_schema_upgrade_regression_memory_and_stagnation_breaker(tmp_path
     assert stag_same["stagnated"] is True
 
 
+def test_review_static_pitfall_warnings_and_explain_ref_nan_and_isolated_pass(tmp_path: Path, monkeypatch):
+    """Verify general static checks (unchecked aclrtSynchronizeStream, templated float CAST_RINT)
+    and objective explain_failure/replay_full attribution (ref_has_nan & isolated_pass_after_full_fail)."""
+    rev = _load_script("review_solution")
+    ef = _load_script("explain_failure")
+    rf = _load_script("replay_full")
+
+    # 1. review_solution static warnings: unchecked aclrtSynchronizeStream + unguarded templated CAST_RINT on fp32
+    ws_rev = tmp_path / "RevPitfalls"
+    (ws_rev / "task_card").mkdir(parents=True)
+    (ws_rev / "op_kernel").mkdir()
+    (ws_rev / "op_host").mkdir()
+    (ws_rev / "task_card" / "boundary_profile.json").write_text(
+        json.dumps({"dtypes": ["float16", "float32"], "has_tail": False, "int32_risk": False}),
+        encoding="utf-8",
+    )
+    (ws_rev / "op_kernel" / "k.h").write_text(
+        "template <typename T>\nvoid foo() { AscendC::Cast(dst, src, AscendC::RoundMode::CAST_RINT, cnt); }\n",
+        encoding="utf-8",
+    )
+    (ws_rev / "op_host" / "h.cpp").write_text(
+        "void barrier(aclrtStream s) {\n    (void)aclrtSynchronizeStream(s);\n}\n",
+        encoding="utf-8",
+    )
+    w_bad = rev.static_boundary_warnings(ws_rev)
+    assert any("CAST_RINT" in w for w in w_bad), w_bad
+    assert any("aclrtSynchronizeStream" in w for w in w_bad), w_bad
+
+    # Fix both properly -> warnings disappear
+    (ws_rev / "op_kernel" / "k.h").write_text(
+        "template <typename T>\nvoid foo() {\n"
+        "    if constexpr (std::is_same_v<T, float>) { AscendC::DataCopy(dst, src, cnt); }\n"
+        "    else { AscendC::Cast(dst, src, AscendC::RoundMode::CAST_RINT, cnt); }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (ws_rev / "op_host" / "h.cpp").write_text(
+        "void barrier(aclrtStream s) {\n    aclError rc = aclrtSynchronizeStream(s);\n    TORCH_CHECK(rc == ACL_SUCCESS);\n}\n",
+        encoding="utf-8",
+    )
+    w_good = rev.static_boundary_warnings(ws_rev)
+    assert not any("CAST_RINT" in w for w in w_good), w_good
+    assert not any("aclrtSynchronizeStream" in w for w in w_good), w_good
+
+    # 2. explain_failure + replay_full surface ref_has_nan explicitly
+    ws_nan = tmp_path / "RefNanOp"
+    (ws_nan / "task_card").mkdir(parents=True)
+    (ws_nan / "solution.json").write_text(json.dumps({"sources": []}), encoding="utf-8")
+    (ws_nan / "final-feedback.jsonl").write_text(
+        json.dumps({
+            "status": "failed",
+            "metrics": {"passed_workloads": 49, "total_workloads": 50, "workload_pass_rate": 0.98, "operator_passed": False},
+            "failures": [{"workload": "u-nan", "status": "INCORRECT_NUMERICAL", "has_nan": True, "max_absolute_error": 0.0}],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    (ws_nan / "replay.json").write_text(json.dumps({"failed_uuids": ["u-nan"]}), encoding="utf-8")
+    monkeypatch.setattr(
+        ef,
+        "probe_one",
+        lambda task, uuid, device, timeout=240, repeat=1: {
+            "status": "INCORRECT_NUMERICAL",
+            "stage": "candidate",
+            "error_details": [{"output_index": 0, "cand_has_nan": True, "ref_has_nan": True, "probe_max_abs": 0.0}],
+        },
+    )
+    monkeypatch.setattr(sys, "argv", ["explain_failure.py", "--task", str(ws_nan), "--device", "0", "--probe"])
+    assert ef.main() == 0
+    ev_nan = json.loads((ws_nan / "analysis" / "evidence.json").read_text(encoding="utf-8"))
+    assert ev_nan["first_failure"]["ref_has_nan"] is True
+    assert "REFERENCE ITSELF PRODUCED NaN" in (ws_nan / "analysis" / "failure-card.md").read_text(encoding="utf-8")
+    na_nan = rf.format_next_action_prompt(ws_nan, REPO_ROOT, device="0")
+    assert "REFERENCE NaN WARNING" in na_nan
+
+    # 3. explain_failure + replay_full surface isolated_pass_after_full_fail on E2_numerical
+    ws_iso = tmp_path / "IsoPassOp"
+    (ws_iso / "task_card").mkdir(parents=True)
+    (ws_iso / "solution.json").write_text(json.dumps({"sources": []}), encoding="utf-8")
+    (ws_iso / "final-feedback.jsonl").write_text(
+        json.dumps({
+            "status": "failed",
+            "metrics": {"passed_workloads": 52, "total_workloads": 53, "workload_pass_rate": 52 / 53, "operator_passed": False},
+            "failures": [{"workload": "u-004", "status": "INCORRECT_NUMERICAL", "max_absolute_error": 8.6e6, "max_relative_error": 1.0}],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    (ws_iso / "replay.json").write_text(json.dumps({"failed_uuids": ["u-004"]}), encoding="utf-8")
+    monkeypatch.setattr(
+        ef,
+        "probe_one",
+        lambda task, uuid, device, timeout=240, repeat=1: {
+            "status": "PASSED",
+            "stage": "passed",
+            "ref_time_s": 0.12,
+            "cand_time_s": 0.08,
+        },
+    )
+    monkeypatch.setattr(sys, "argv", ["explain_failure.py", "--task", str(ws_iso), "--device", "0", "--probe"])
+    assert ef.main() == 0
+    ev_iso = json.loads((ws_iso / "analysis" / "evidence.json").read_text(encoding="utf-8"))
+    assert ev_iso["first_failure"]["isolated_pass_after_full_fail"] is True
+    assert "batch_vs_isolated_discrepancy" in (ws_iso / "analysis" / "failure-card.md").read_text(encoding="utf-8")
+    na_iso = rf.format_next_action_prompt(ws_iso, REPO_ROOT, device="0")
+    assert "BATCH-VS-ISOLATED DISCREPANCY" in na_iso
+
+
+
 
 
 

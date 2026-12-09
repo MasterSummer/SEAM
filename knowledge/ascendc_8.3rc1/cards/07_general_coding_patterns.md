@@ -6,6 +6,7 @@
 
 - **Accumulate in FP32**: for `float16` / `bfloat16` inputs, cast to `float` (`fp32`) before reductions, softmax, variance, exp/log, normalization, or long dot products; cast back to output dtype only before writing out.
 - **Check round mode**: verify `RoundMode::CAST_NONE` / `CAST_RINT` / `CAST_ROUND` via `query_kb.py symbol RoundMode` when casting `fp32 -> fp16/bf16/int8` (especially quantization: ties-to-even + clamp).
+- **CRITICAL same-type `Cast(..., CAST_RINT)` trap in C++ templates**: calling `AscendC::Cast(dst, src, RoundMode::CAST_RINT, cnt)` when BOTH `src` and `dst` are `float` (`fp32 -> fp32`) is **NOT a no-op** — it rounds floating-point values to integers (e.g., quantizing softmax probabilities in `[0, 1]` into `{0, 1}`)! In templated kernels (`template <typename T>`), ALWAYS guard same-type casts with `if constexpr (std::is_same_v<DstT, SrcT>) { /* direct copy / DataCopy / Muls(..., 1.0f) */ } else { Cast(..., RoundMode::CAST_RINT, ...); }`.
 - **Check reference NaN/Inf first**: always read `task_card/reference_audit.md`. If a specific workload's reference itself outputs `NaN`/`Inf`, do NOT corrupt candidate math to match it.
 
 ## Long-Axis Reductions: Softmax & Normalization Patterns

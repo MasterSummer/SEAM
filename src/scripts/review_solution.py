@@ -97,6 +97,7 @@ def static_boundary_warnings(task: Path) -> list[str]:
         return sorted(set(files))
 
     kernel_texts = []
+    has_fp32 = "float32" in set(profile.get("dtypes") or [])
     for path in _iter_cpp_headers(task / "op_kernel"):
         text = path.read_text(errors="replace")
         kernel_texts.append((path.name, text))
@@ -106,10 +107,28 @@ def static_boundary_warnings(task: Path) -> list[str]:
         # High-risk deadlock pattern: SyncAll inside GetBlockIdx conditional
         if re.search(r"if\s*\([^)]*GetBlockIdx[^)]*\)[^{]*\{[^}]*SyncAll", text, re.S):
             warnings.append(f"potential cross-core deadlock (SyncAll inside GetBlockIdx branch): {path.name}")
+        # High-risk numeric trap: templated Cast(..., CAST_RINT) on float->float rounds to integers!
+        if (
+            re.search(r"\btemplate\s*<", text)
+            and "CAST_RINT" in text
+            and "is_same" not in text
+            and (has_fp32 or not profile)
+        ):
+            warnings.append(
+                f"templated Cast(..., CAST_RINT) without std::is_same guard in {path.name}: "
+                "on float->float, CAST_RINT rounds values to integers instead of copying"
+            )
 
     all_cpp = "\n".join(text for _, text in kernel_texts)
     for path in _iter_cpp_headers(task / "op_host"):
-        all_cpp += "\n" + path.read_text(errors="replace")
+        htext = path.read_text(errors="replace")
+        all_cpp += "\n" + htext
+        # High-risk silent failure trap: discarding aclrtSynchronizeStream return code
+        if re.search(r"^\s*(?:\(void\)\s*)?aclrtSynchronizeStream\s*\(", htext, re.M):
+            warnings.append(
+                f"unchecked aclrtSynchronizeStream return value in {path.name}: "
+                "check aclError == ACL_SUCCESS so async kernel/launch failures are not silently swallowed"
+            )
 
     if profile.get("has_tail") and kernel_texts:
         if "DataCopy(" in all_cpp and "DataCopyPad" not in all_cpp:

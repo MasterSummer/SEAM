@@ -35,3 +35,8 @@
   - Verify that loop counts (`numTiles`, `kTiles`, empty-group skips) are computed identically on both AIC and AIV sides; if one side `continue`s on an empty tile while the other waits on a flag, the kernel deadlocks with `507014` (`fault kernel_name=*_mix_aic`).
 - When debugging any suspected sync deadlock, run:
   `python3 src/scripts/run_sanitizer.py --task <workspace> --uuid <tiny_or_fail_uuid> --tool synccheck --device <card>`
+
+## Multi-Stage Host Launch & Stream Sync Rules
+
+- **NEVER discard `aclrtSynchronizeStream` or kernel launch return codes**: calling `(void)aclrtSynchronizeStream(stream);` or ignoring `aclError` silently hides asynchronous AIC/AIV failures or dropped launches, leaving output buffers as untouched zeros/biases and causing intermittent batch-only failures that pass in isolation! Always check `aclError rc = aclrtSynchronizeStream(stream); TORCH_CHECK(rc == ACL_SUCCESS, ...)` (and check `aclrtGetLastError` / launch status).
+- **Multi-stage AIC + AIV pipelines (`KERNEL_TYPE_AIC_ONLY` + `KERNEL_TYPE_AIV_ONLY`)**: do NOT assume consecutive launches on separate cube and vector pipelines can safely share an uninitialized (`at::empty`) workspace or staging buffer across waves without explicit synchronization or `at::zeros` initialization. Give independent stages distinct workspace buffers (or synchronize & verify return codes before reuse).

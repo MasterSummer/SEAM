@@ -36,9 +36,10 @@
 - **Store (UB -> GM)**:
   - Use the **3-argument** `DataCopyPad(dstGm, srcUb, storeParams)` with exact valid byte length (`validElems * sizeof(T)`) so adjacent rows/cores are never overwritten.
 
-## Masking Padding Lanes Before Vector Reductions
+## Masking Padding Lanes Before Vector Compute & Reductions
 
 - Even with `DataCopyPad`, verify that padding lanes in `[validElems, alignedElems)` do not pollute `ReduceSum`, `ReduceMax`, `ReduceMin`, `ArgMax`, or `Sort`/`TopK`.
+- **Tail padding in elementwise `Select` / `Add` / `Mul` before reductions**: when `DataCopyPad` loads only `validWidth < tileWidth` into UB (e.g., a mask or bias/PSE tile on the last column block), do **NOT** run `Select` / `Add` across the full padded `tileWidth` unless `[validWidth, tileWidth)` in **every** operand buffer (including mask and bias UB buffers, not just the main score buffer) is explicitly zeroed or filled with a neutral value — otherwise uninitialized UB garbage in padding lanes corrupts mask selection or subsequent softmax/reductions.
 - For reductions over a tail chunk:
   - Pass exact element count `validElems` to mask/reduction APIs where supported, OR explicitly fill `[validElems, alignedElems)` with neutral identity (`0` / `-inf` / `+inf`) before reducing across `alignedElems`.
 

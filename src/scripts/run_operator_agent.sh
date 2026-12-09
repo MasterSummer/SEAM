@@ -206,18 +206,27 @@ PY
 fi
 
 # Auto-build local CANN 8.3.RC1 KB index once with file lock (safe for 8 concurrent cards),
-# BEFORE make_task_card.py so task_card/kb_context.md can preload matched official examples & docs.
-KB_DB_PATH="${SEAM_ASCENDC_KB:-$REPO_ROOT/knowledge/ascendc_8.3rc1/index/kb.sqlite}"
-if [[ "${SEAM_SKIP_KB_BUILD:-0}" != "1" && ! -f "$KB_DB_PATH" ]]; then
-  python3 - "$REPO_ROOT/src/scripts/build_ascendc_kb.py" "$KB_DB_PATH" >> "$OUT/agent.log" 2>&1 <<'PY' || true
+# and refresh the default index automatically whenever distilled cards/*.md are updated via git pull.
+DEFAULT_KB_DB="$REPO_ROOT/knowledge/ascendc_8.3rc1/index/kb.sqlite"
+KB_DB_PATH="${SEAM_ASCENDC_KB:-$DEFAULT_KB_DB}"
+if [[ "${SEAM_SKIP_KB_BUILD:-0}" != "1" ]]; then
+  python3 - "$REPO_ROOT/src/scripts/build_ascendc_kb.py" "$KB_DB_PATH" "$REPO_ROOT/knowledge/ascendc_8.3rc1/cards" "$DEFAULT_KB_DB" >> "$OUT/agent.log" 2>&1 <<'PY' || true
 import fcntl, subprocess, sys
 from pathlib import Path
-script, db_path = sys.argv[1], Path(sys.argv[2])
+script, db_path, cards_dir, default_db = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4])
 db_path.parent.mkdir(parents=True, exist_ok=True)
-with open(db_path.parent / ".build.lock", "w") as lf:
-    fcntl.flock(lf, fcntl.LOCK_EX)
+def _stale() -> bool:
     if not db_path.is_file():
-        subprocess.run([sys.executable, script, "--output", str(db_path)], check=False)
+        return True
+    if db_path.resolve() == default_db.resolve() and cards_dir.is_dir():
+        db_mtime = db_path.stat().st_mtime
+        return any(c.stat().st_mtime > db_mtime for c in cards_dir.glob("*.md"))
+    return False
+if _stale():
+    with open(db_path.parent / ".build.lock", "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        if _stale():
+            subprocess.run([sys.executable, script, "--output", str(db_path)], check=False)
 PY
 fi
 

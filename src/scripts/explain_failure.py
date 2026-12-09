@@ -948,9 +948,12 @@ def main() -> int:
         if klass == "E4_environment" and probe_stage == "candidate" and probe_status in ("RUNTIME_ERROR", "TIMEOUT", "LAUNCH_ERROR"):
             klass = "E1_runtime"
             reason = f"candidate runtime/timeout reproduced in isolated probe ({probe_status})"
-        elif klass == "E4_environment" and probe_status == "PASSED":
+        elif probe_status == "PASSED":
             shape_evidence["isolated_probe_passed"] = True
-            reason = "device/stream environment failure (isolated probe PASSED on clean single run)"
+            if failure.get("status") not in (None, "", "PASSED"):
+                shape_evidence["isolated_pass_after_full_fail"] = True
+            if klass == "E4_environment":
+                reason = "device/stream environment failure (isolated probe PASSED on clean single run)"
 
         if klass == "E1_runtime":
             t_uid = _tiny_uuid(task)
@@ -1027,6 +1030,18 @@ def main() -> int:
         if shape_evidence.get("probe_stage_conflict_warning")
         else (shape_evidence.get("stage") or runtime_info.get("stage") or failure.get("stage"))
     )
+    err_details_all = shape_evidence.get("error_details") or failure.get("error_details") or []
+    ref_has_nan = any(isinstance(d, dict) and d.get("ref_has_nan") for d in (err_details_all if isinstance(err_details_all, list) else []))
+    cand_has_nan = any(isinstance(d, dict) and d.get("cand_has_nan") for d in (err_details_all if isinstance(err_details_all, list) else []))
+    ref_has_inf = any(
+        isinstance(d, dict) and isinstance(d.get("ref_stats"), dict) and int(d["ref_stats"].get("inf_count") or 0) > 0
+        for d in (err_details_all if isinstance(err_details_all, list) else [])
+    )
+    if isinstance(shape_evidence, dict) and (ref_has_nan or ref_has_inf):
+        shape_evidence["ref_has_nan"] = ref_has_nan
+        shape_evidence["ref_has_inf"] = ref_has_inf
+        shape_evidence["cand_has_nan"] = cand_has_nan
+
     payload = {
         "class": klass,
         "reason": reason,
@@ -1038,6 +1053,10 @@ def main() -> int:
             "max_abs": failure.get("max_absolute_error") or failure.get("max_abs"),
             "max_rel": failure.get("max_relative_error") or failure.get("max_rel"),
             "reference_audit_flagged": ref_flagged,
+            "ref_has_nan": ref_has_nan,
+            "ref_has_inf": ref_has_inf,
+            "cand_has_nan": cand_has_nan,
+            "isolated_pass_after_full_fail": bool(shape_evidence.get("isolated_pass_after_full_fail")),
         },
         "build_error": build_error,
         "runtime_info": runtime_info,
@@ -1068,6 +1087,22 @@ def main() -> int:
         f"- feedback_source: {ev['feedback_source']}",
         f"- first_error: {failure.get('status')} (stage={payload['first_failure']['stage'] or 'unknown'})",
         f"- reference_audit_flagged: {ref_flagged} (overall={ev.get('reference_audit_status')})",
+        *(
+            [
+                f"- reference_output_warning: REFERENCE ITSELF PRODUCED NaN on `{fail_uuid}` "
+                f"(ref_has_nan={ref_has_nan}, cand_has_nan={cand_has_nan}) — evaluator fails on any NaN even if candidate matches bit-for-bit; inspect task_card/reference.py before modifying candidate math"
+            ]
+            if ref_has_nan
+            else []
+        ),
+        *(
+            [
+                f"- batch_vs_isolated_discrepancy: `{fail_uuid}` FAILED in full eval ({failure.get('status')}) "
+                f"but PASSED when probed in isolation — check cross-workload state, unchecked aclrtSynchronizeStream/launch return codes, shared uninitialized workspace, or allocator-dependent padding"
+            ]
+            if shape_evidence.get("isolated_pass_after_full_fail")
+            else []
+        ),
         f"- first_message: {failure.get('message') or failure.get('log') or ''}",
         f"- fault_kernel: {runtime_info.get('fault_kernel') or ''} (candidate={runtime_info.get('is_candidate_kernel')}, codes={runtime_info.get('ascend_codes')}, hw_units={runtime_info.get('hw_units')})",
         f"- exception_reasons: {', '.join(runtime_info.get('exception_reasons') or []) or 'none'}",
