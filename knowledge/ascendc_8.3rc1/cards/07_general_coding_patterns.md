@@ -13,8 +13,8 @@
 
 - **Online Softmax / Multi-pass Softmax (for rows > UB tile)**:
   - Never compute `exp(x)` directly without subtracting `row_max`.
-  - **All-masked row guard (`row_max == -inf`)**: if every element in a row is masked to `-inf`, `(-inf) - (-inf)` produces `NaN`!
-  - Safe rule: replace `safe_max = (row_max == -inf) ? 0.0f : row_max`, so `exp(-inf - 0) = 0`, and guard division when `sum_exp == 0` according to `definition.reference` (typically output `0` or match reference).
+  - **All-masked row guard (`row_max == -inf` or sentinel `-FLT_MAX`)**: if every element in a row is masked to `-inf` (or a huge negative sentinel like `-3.4e38`), `x - row_max` produces `NaN` or `+3.4e38` overflow!
+  - Safe rule: guard `row_max <= -1e37` (or `isinf(row_max)`) before `Adds(..., -row_max)` / `Exp`, and handle `sum_exp == 0` according to `definition.reference` (typically output `0` or uniform mean matching reference).
   - When merging online softmax tiles `(m1, l1)` and `(m2, l2)`, guard `-inf` so `exp(m1 - m_new)` never evaluates `(-inf) - (-inf)`.
 - **Variance / Mean (LayerNorm, GroupNorm, InstanceNorm, AdaIN)**:
   - **Never** use one-pass `E[x^2] - E[x]^2` on large shapes or fp16 inputs: catastrophic cancellation causes negative variance -> `sqrt(<0) = NaN`, and `x^2` overflows fp16 (`> 65504`).
@@ -32,3 +32,8 @@
 - Normalize negative indices (`idx = idx < 0 ? idx + dimSize : idx`) when reference allows them.
 - **Bounds guard**: never multiply an unvalidated index into a GM byte offset (causes `507015`/`507033` hardware exception).
 - **Avoid write-race corruption**: for routing / scatter / finalize ops, prefer **output-owner parallelism (gather view)** where each core exclusively owns disjoint output rows/elements; only use input-parallel scatter when combined with explicit atomic accumulation (`SetAtomicAdd`) or pre-computed conflict-free routing tables.
+
+## Debugging Complex Multi-Stage & Fused Operators
+
+- **Opaque `torch_npu.npu_*` reference semantics probing**: when `task_card/reference.py` calls an opaque fused API and only a specific `(layout, dim, mode, attr)` subset exhibits structured row/block mismatches, do **NOT** guess or oversimplify window/indexing rules into a single branch. Run a tiny synthetic impulse / one-hot / single-column mask probe against `reference.py` to measure the exact index and window mapping directly.
+- **Discrete-selection (`TopK` / `ArgMax` / routing) 1-ULP tie-flip**: when only a tiny fraction of rows (<1%) show whole-block output jumps while candidate and reference share identical finite value ranges (zero NaN/Inf), compare the upstream score/index stage against `reference.py` before modifying downstream compute — 1–2 ULP score differences (e.g., Vector `ReduceSum` vs Cube GEMM) can flip tied top-k indices and swap entire downstream blocks; align the upstream reduction precision/unit and tie-breaking order.
