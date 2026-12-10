@@ -227,7 +227,7 @@ def build_kb_context(
         relevant_cards.append(("Matmul API, HF32 vs FP32 & Split-K", cards_dir / "05_matmul_hf32_fp32_splitk.md"))
         relevant_cards.append(("Sync, EventID & Mix-Core (AIC+AIV)", cards_dir / "04_sync_and_mix_core.md"))
     relevant_cards.append(("General Numerics & Edge Patterns", cards_dir / "07_general_coding_patterns.md"))
-    relevant_cards.append(("Error Codes (507014/507015/507033/507034) & mssanitizer", cards_dir / "06_error_codes_and_sanitizer.md"))
+    relevant_cards.append(("Error Codes (507014/507015/507033/507034/507035) & mssanitizer", cards_dir / "06_error_codes_and_sanitizer.md"))
 
     # 2. Pre-query local kb.sqlite (examples + official docs)
     resolved_db = db_path or Path(os.environ.get("SEAM_ASCENDC_KB", str(kb_root / "index" / "kb.sqlite"))).expanduser()

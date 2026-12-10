@@ -26,13 +26,14 @@ CANN_BUILTIN_KERNEL_PREFIXES = (
     "dropout", "zeroslike", "oneslike", "equal_", "greater_", "less_",
     "abs_", "square_", "sqrt_", "rsqrt_", "exp_", "log_", "maximum_", "minimum_",
 )
-ASCEND_ERR_RE = re.compile(r"\b(507014|507015|507033|507034|500002|107020)\b")
+ASCEND_ERR_RE = re.compile(r"\b(507014|507015|507033|507034|507035|500002|107020)\b")
 HW_UNIT_RE = re.compile(r"\b(MTE2|MTE3|MTE1|VEC|VECTOR|CUBE|FIXP|SCALAR|AICPU)\b", re.IGNORECASE)
 ASCEND_CODE_MEANINGS = {
     "507014": "AICore execution timeout (deadlock/sync mismatch or huge slow kernel)",
     "507015": "AICore exception (GM/UB out-of-bounds, alignment, or illegal instruction)",
     "507033": "Vector core exception (UB/GM out-of-bounds or invalid vector instruction)",
     "507034": "Vector core execution timeout",
+    "507035": "AIV exception / illegal instruction (often unaligned UB address, e.g. Brcb 256B alignment)",
     "500002": "ACL/CANN internal execution error",
     "107020": "Runtime stream synchronization timeout/error",
 }
@@ -380,7 +381,7 @@ def parse_runtime_error(task: Path, failure: dict) -> dict:
     for line in combined.splitlines():
         low = line.lower()
         if any(k in low for k in (
-            "[error]", "fault kernel", "kernel_name=", "507014", "507015", "507033", "507034",
+            "[error]", "fault kernel", "kernel_name=", "507014", "507015", "507033", "507034", "507035",
             "aicore exception", "out of bounds", "illegal instruction", "unaligned",
         )):
             for m_u in HW_UNIT_RE.finditer(line):
@@ -402,7 +403,7 @@ def choose_sanitizer_tool(runtime_info: dict, failure: dict) -> str:
     codes = set(runtime_info.get("ascend_codes") or [])
     reasons = " ".join(runtime_info.get("exception_reasons") or []).lower()
     msg = (str(failure.get("message") or "") + " " + str(failure.get("log") or "")).lower()
-    if codes & {"507015", "507033"} or any(k in (reasons + " " + msg) for k in ("out of bounds", "address", "alignment", "illegal")):
+    if codes & {"507015", "507033", "507035"} or any(k in (reasons + " " + msg) for k in ("out of bounds", "address", "alignment", "illegal")):
         return "memcheck"
     if codes & {"507014", "507034"} or "timeout" in (reasons + " " + msg) or str(failure.get("status")) == "TIMEOUT":
         return "synccheck"
@@ -872,6 +873,51 @@ def build_unknowns(klass: str, failure: dict, tiny_bisection: dict) -> dict:
     }
 
 
+def detect_stream_cascade(failures: list[dict]) -> dict:
+    """Detect 1 root runtime crash poisoning the NPU stream and cascading into many H2D/input_gen failures."""
+    rt_statuses = {"RUNTIME_ERROR", "TIMEOUT", "LAUNCH_ERROR"}
+    rt_fails = [f for f in failures if isinstance(f, dict) and str(f.get("status") or "") in rt_statuses]
+    if len(rt_fails) < 3:
+        return {}
+
+    def _msg_low(f: dict) -> str:
+        return (str(f.get("message") or "") + "\n" + str(f.get("log") or "")).lower()
+
+    def _is_h2d_latch_victim(f: dict) -> bool:
+        m = _msg_low(f)
+        if any(tok in m for tok in ("generator.py", "value.to(", ".to(target_dev)", "aclrtmemcpy", "h2d")):
+            return True
+        if str(f.get("stage") or "") == "input_gen":
+            return True
+        return False
+
+    # Prefer the first non-H2D runtime failure as the root crash (skipping reference-only ERR01001/unsupported errors)
+    root_idx = -1
+    for i, f in enumerate(rt_fails):
+        m = _msg_low(f)
+        if "err01001" in m or "not support" in m or str(f.get("stage") or "") == "reference":
+            continue
+        if not _is_h2d_latch_victim(f):
+            root_idx = i
+            break
+    if root_idx < 0:
+        return {}
+
+    root = rt_fails[root_idx]
+    victims = [f for f in rt_fails[root_idx + 1:] if _is_h2d_latch_victim(f)]
+    if len(victims) < 2:
+        return {}
+    codes = sorted(set(ASCEND_ERR_RE.findall(_msg_low(root) + "\n" + "\n".join(_msg_low(v) for v in victims[:5]))))
+    return {
+        "detected": True,
+        "root_uuid": str(root.get("workload") or ""),
+        "cascaded_count": len(victims),
+        "total_runtime_failures": len(rt_fails),
+        "error_codes": codes,
+        "sample_victims": [str(v.get("workload") or "") for v in victims[:5] if v.get("workload")],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", required=True)
@@ -893,7 +939,10 @@ def main() -> int:
     task = Path(args.task).resolve()
     ev = evidence(task)
     build_error = parse_build_error(task) if _has_active_build_failure(ev) else {}
+    stream_cascade = detect_stream_cascade(ev["failures"])
     failure = first_by_status(ev["failures"], "RUNTIME_ERROR", "TIMEOUT", "LAUNCH_ERROR", "INCORRECT_SHAPE", "INCORRECT_NUMERICAL")
+    if not args.uuid and stream_cascade.get("detected") and stream_cascade.get("root_uuid"):
+        failure = next((f for f in ev["failures"] if f.get("workload") == stream_cascade["root_uuid"]), failure)
     if args.uuid:
         failure = next((f for f in ev["failures"] if f.get("workload") == args.uuid), failure)
     runtime_info = parse_runtime_error(task, failure) if _has_active_runtime_failure(ev) else _empty_runtime_info()
@@ -1066,6 +1115,7 @@ def main() -> int:
         "kb_hints": kb_hints,
         "pass_vs_fail_diff": attr_diff,
         "failure_groups": failure_groups,
+        "stream_cascade": stream_cascade,
         "evidence": ev,
         "process_flags": flags,
         "questions": questions,
@@ -1101,6 +1151,15 @@ def main() -> int:
                 f"but PASSED when probed in isolation — check cross-workload state, unchecked aclrtSynchronizeStream/launch return codes, shared uninitialized workspace, or allocator-dependent padding"
             ]
             if shape_evidence.get("isolated_pass_after_full_fail")
+            else []
+        ),
+        *(
+            [
+                f"- stream_latch_cascade: 1 root crash (`{stream_cascade.get('root_uuid')}`, codes={stream_cascade.get('error_codes')}) "
+                f"poisoned the NPU stream and cascaded into {stream_cascade.get('cascaded_count')} subsequent H2D/input_gen failures — "
+                f"isolate and fix ONLY `{stream_cascade.get('root_uuid')}` first (do not treat cascaded H2D errors as separate bugs)"
+            ]
+            if stream_cascade.get("detected")
             else []
         ),
         f"- first_message: {failure.get('message') or failure.get('log') or ''}",

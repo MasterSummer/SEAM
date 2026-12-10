@@ -43,6 +43,10 @@
   - If `aclnnSub` / `aclnnReplicationPad` in `stage=reference` -> reference op timeout (`task_card/reference_audit.md`);
   - If candidate kernel -> apply the same tiny-vs-large bisection and `synccheck` as `507014`.
 
+### 507035 — AIV Exception / Illegal Instruction (Unaligned UB Address)
+- **Meaning**: AIV (Vector Core) trapped an illegal instruction (`ACL 0x31`), most commonly caused by an **unaligned UB (`UUB`) address** (e.g., `Brcb` source/dest `TBuf` not aligned to **256B**).
+- **Stream-latch cascade pattern**: a single `507035` crash poisons the NPU stream so dozens of subsequent workloads fail inside `generator.py` (`value.to(target_dev)`) without ever launching the kernel! Always isolate ONLY the **first** crashing UUID (`--isolate`) and run `run_sanitizer.py --tool memcheck --uuid <first_uuid>` — fixing that single alignment/instruction bug unlocks all cascaded cases at once.
+
 ### 107020 / 500002 — Stream Sync / Internal ACL Error
 - **Meaning**: Stream synchronization failed or previous kernel left the NPU stream in a wedged/error state.
 - **Action**: replay ONLY the first failing UUID in an isolated blocking process (`--isolate`, `ASCEND_LAUNCH_BLOCKING=1`) to separate the root-cause UUID from cascaded failures.
@@ -61,7 +65,7 @@
 
 - Binary: `/usr/local/Ascend/ascend-toolkit/latest/bin/mssanitizer` (`run_sanitizer.py` auto-sources `set_env.sh`).
 - Tool selection:
-  - `--tool memcheck`: GM/UB out-of-bounds, unaligned access, invalid address (for `507015` / `507033`).
+  - `--tool memcheck`: GM/UB out-of-bounds, unaligned access, invalid address (for `507015` / `507033` / `507035`).
   - `--tool synccheck`: Unmatched `SetFlag`/`WaitFlag`, cross-core sync deadlock (for `507014` / `507034`).
   - `--tool racecheck`: Pipeline/core data races (WAW/WAR/RAW) causing intermittent numerical corruption.
   - `--tool initcheck`: Reading uninitialized UB/GM memory (e.g., dirty padding lanes).

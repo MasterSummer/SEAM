@@ -48,7 +48,7 @@ DEFAULT_SKILLS = (
 )
 TARGET_HEADER_SUBDIRS = ("tikcpp", "register", "tiling", "aclnn")
 
-ERROR_CODE_RE = re.compile(r"\b(507014|507015|507033|507034|500002|107020)\b")
+ERROR_CODE_RE = re.compile(r"\b(507014|507015|507033|507034|507035|500002|107020)\b")
 CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
 STRUCT_CLASS_RE = re.compile(r"^\s*(?:template\s*<[^>]*>\s*)?(struct|class)\s+(?:[A-Z0-9_]+\s+)*([A-Za-z_][A-Za-z0-9_]*)\b")
 ENUM_RE = re.compile(r"^\s*enum(?:\s+class)?\s+([A-Za-z_][A-Za-z0-9_]*)\b")

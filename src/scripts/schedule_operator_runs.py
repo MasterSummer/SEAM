@@ -118,6 +118,10 @@ def decide_followup(
     ev = triage.get("evidence") or {}
     diag_stage = str(ev.get("diagnosis_fault_stage") or "")
     card_healthy = (ev.get("card_probe") or {}).get("healthy")
+    # `disable_input_cpu` is a single-attempt override, NEVER a permanent latch:
+    # reset it here so subsequent attempts return to the canonical NPU_KB_INPUT_CPU=1 stream.
+    was_input_cpu_disabled = bool(state.disable_input_cpu)
+    state.disable_input_cpu = False
     state.last_triage = decision
     if ev.get("pass_rate") is not None:
         try:
@@ -136,7 +140,7 @@ def decide_followup(
         and diag_stage == "input_gen"
         and card_healthy is not False
         and state.input_gen_retries < 1
-        and not state.disable_input_cpu
+        and not was_input_cpu_disabled
         and state.infra_retries < max_infra_retries
     ):
         has_solution = bool(ev.get("solution") or ev.get("has_best"))
@@ -552,10 +556,12 @@ def main() -> int:
                 cmd.append("--resume")
 
             env = os.environ.copy()
-            if task_state.disable_input_cpu:
+            input_cpu_override = bool(task_state.disable_input_cpu)
+            if input_cpu_override:
                 env["NPU_KB_INPUT_CPU"] = "0"
             else:
                 env.setdefault("NPU_KB_INPUT_CPU", "1")
+            used_input_cpu = env.get("NPU_KB_INPUT_CPU", "1")
             env.setdefault("SEAM_NPU_WAIT_TIMEOUT", str(max(1800, args.full_timeout)))
             if pooled_mode:
                 env["SEAM_NPU_POOL"] = pool_cards_csv
@@ -564,7 +570,8 @@ def main() -> int:
                     env["SEAM_NPU_FAST_RESERVE"] = str(args.fast_reserve)
             emit("START", slot_label, task_state.level, task_state.name, f"attempt={task_state.attempts}",
                  f"prio={task_state.priority}", f"resume={int(task_state.resume)}",
-                 f"eval_only={int(task_state.eval_only)}", f"input_cpu={env.get('NPU_KB_INPUT_CPU', '1')}",
+                 f"eval_only={int(task_state.eval_only)}", f"input_cpu={used_input_cpu}",
+                 f"input_cpu_override={int(input_cpu_override)}",
                  f"budget={budget}", time.strftime("%F %T"))
             started = time.time()
             launcher_timeout = compute_launcher_timeout(
@@ -666,7 +673,8 @@ def main() -> int:
                 max_infra_retries=args.max_infra_retries,
             )
             emit("END", slot_label, task_state.level, task_state.name, f"attempt={task_state.attempts}",
-                 f"exit={code}", f"dur={dur}s", f"triage={task_state.last_triage}",
+                 f"exit={code}", f"dur={dur}s", f"input_cpu={used_input_cpu}",
+                 f"triage={task_state.last_triage}",
                  f"action={action}", f"next_prio={task_state.priority}", time.strftime("%F %T"))
 
             if action == "requeue" and next_state is not None:

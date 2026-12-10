@@ -2,6 +2,7 @@
 """Implementation review: source sync, debug leftovers, local case coverage."""
 from __future__ import annotations
 import argparse
+import ast
 import csv
 import hashlib
 import json
@@ -57,6 +58,75 @@ def check_python_api_policy(task: Path, solution: dict) -> tuple[list[str], list
             "(move math into Ascend C op_kernel or official ast_scan will reject it)"
         )
     return crit, out
+
+
+def check_inplace_input_mutation(task: Path, solution: dict) -> list[str]:
+    """Detect in-place writes into `run(...)` input parameters in Python sources.
+
+    Mutating a shared input buffer (e.g. `output_buffer[:n] = out` or `out.copy_(res)`)
+    can overwrite the evaluator's reference tensor and produce a false-pass aliasing artifact.
+    """
+    sources = solution.get("sources") if isinstance(solution, dict) else None
+    py_entries: list[tuple[str, str]] = []
+    if isinstance(sources, list):
+        for s in sources:
+            if isinstance(s, dict) and isinstance(s.get("path"), str) and s["path"].endswith(".py"):
+                py_entries.append((s["path"], str(s.get("content") or "")))
+    if not py_entries:
+        main_py = task / "main.py"
+        if main_py.is_file():
+            py_entries.append(("main.py", main_py.read_text(encoding="utf-8", errors="replace")))
+
+    def _root_name(node: ast.AST) -> str | None:
+        cur = node
+        while isinstance(cur, (ast.Subscript, ast.Attribute)):
+            cur = cur.value
+        return cur.id if isinstance(cur, ast.Name) else None
+
+    warnings: list[str] = []
+    for rel_path, content in py_entries:
+        try:
+            tree = ast.parse(content, filename=rel_path)
+        except SyntaxError:
+            continue
+        for node in tree.body:
+            if not isinstance(node, ast.FunctionDef) or node.name != "run":
+                continue
+            params = {
+                a.arg for a in (list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs))
+            }
+            if not params:
+                continue
+            seen_hits: set[tuple[str, int]] = set()
+            for sub in ast.walk(node):
+                if isinstance(sub, (ast.Assign, ast.AugAssign)):
+                    targets = sub.targets if isinstance(sub, ast.Assign) else [sub.target]
+                    for tgt in targets:
+                        if isinstance(tgt, ast.Subscript):
+                            rname = _root_name(tgt)
+                            if rname in params:
+                                key = (rname, getattr(sub, "lineno", 0))
+                                if key not in seen_hits:
+                                    seen_hits.add(key)
+                                    warnings.append(
+                                        f"in-place write into input parameter `{rname}` in {rel_path}:{key[1]}: "
+                                        "mutating an input buffer can overwrite the evaluator's shared reference tensor "
+                                        "and create a false-pass aliasing artifact (allocate and return a fresh output tensor)"
+                                    )
+                elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+                    attr = sub.func.attr
+                    if attr.endswith("_") and not attr.startswith("__"):
+                        rname = _root_name(sub.func.value)
+                        if rname in params:
+                            key = (rname, getattr(sub, "lineno", 0))
+                            if key not in seen_hits:
+                                seen_hits.add(key)
+                                warnings.append(
+                                    f"in-place method `.{attr}()` on input parameter `{rname}` in {rel_path}:{key[1]}: "
+                                    "mutating an input buffer can overwrite the evaluator's shared reference tensor "
+                                    "and create a false-pass aliasing artifact (allocate and return a fresh output tensor)"
+                                )
+    return warnings
 
 
 def sha256_prefix(path: Path) -> str:
@@ -209,11 +279,12 @@ def main() -> int:
         if not cpp_files or not any("TODO" not in p.read_text(errors="replace") for p in cpp_files):
             critical.append("op_kernel contains only TODO/empty sources")
 
-    # 3. general static Ascend C boundary/sync checks & Python API policy check
+    # 3. general static Ascend C boundary/sync checks, Python API policy & input-aliasing guard
     warnings.extend(static_boundary_warnings(task))
     api_crit, api_warn = check_python_api_policy(task, solution)
     critical.extend(api_crit)
     warnings.extend(api_warn)
+    warnings.extend(check_inplace_input_mutation(task, solution))
 
     # 4. local smoke result and cumulative required case coverage for current candidate
     local = {}

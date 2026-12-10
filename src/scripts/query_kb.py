@@ -26,7 +26,7 @@ DEFAULT_DB = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "index" / "kb.sqlite"
 DEFAULT_CARDS_DIR = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "cards"
 DEFAULT_RAW_DOCS_DIR = REPO_ROOT / "knowledge" / "ascendc_8.3rc1" / "raw_docs"
 RAW_DOC_EXTS = {".md", ".markdown", ".rst", ".txt"}
-ERROR_CODE_RE = re.compile(r"\b(507014|507015|507033|507034|500002|107020)\b")
+ERROR_CODE_RE = re.compile(r"\b(507014|507015|507033|507034|507035|500002|107020)\b")
 CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
 KIND_RANK = {"struct": 0, "class": 1, "enum": 2, "macro": 3, "func": 4}
 

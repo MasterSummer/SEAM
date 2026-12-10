@@ -196,6 +196,19 @@ Never weaken tolerance, delete a failing case, or change expected to candidate o
 EOF
 fi
 
+# Ensure workspace has a lean config.json so full eval does not fall back to
+# npu-kernelbench's default warmup_runs=5, iterations=10 (15x ref profiling bloat).
+if [[ ! -f "$WORKSPACE/config.json" ]]; then
+  cat > "$WORKSPACE/config.json" <<EOF
+{
+  "benchmark_reference": ${SEAM_BENCHMARK_REFERENCE:-true},
+  "warmup_runs": ${SEAM_WARMUP_RUNS:-0},
+  "iterations": ${SEAM_EVAL_ITERATIONS:-1},
+  "seed": ${SEAM_EVAL_SEED:-200}
+}
+EOF
+fi
+
 if [[ -n "${SEAM_REPLAY_UUIDS:-}" ]]; then
   python3 - "$WORKSPACE/replay.json" "$SEAM_REPLAY_UUIDS" <<'PY'
 import json, sys

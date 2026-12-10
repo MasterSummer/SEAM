@@ -420,7 +420,7 @@ def classify_failure_origins(
     ))
     device_stream = any(marker in evidence for marker in (
         "rtstreamsynchronizewithtimeout", "acl stream", "device fault",
-        "aicore exception", "507014", "507015", "507033", "507034", "suspect remote error",
+        "aicore exception", "507014", "507015", "507033", "507034", "507035", "suspect remote error",
     ))
     origins: dict[str, int] = {}
     for failure in failures:

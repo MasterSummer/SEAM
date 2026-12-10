@@ -289,6 +289,14 @@ def format_next_action_prompt(task: Path, repo_root: Path, device: str = "0") ->
                         f"cand_det={r_cand.get('deterministic')} (diff_ratio={r_cand.get('diff_ratio')})"
                     )
 
+        sc = evidence.get("stream_cascade") or {}
+        if sc.get("detected"):
+            lines.append(
+                f"- STREAM LATCH CASCADE: 1 root crash (`{sc.get('root_uuid')}`, codes={sc.get('error_codes')}) "
+                f"poisoned the NPU stream and cascaded into {sc.get('cascaded_count')} subsequent H2D/input_gen failures. "
+                f"Fix ONLY `{sc.get('root_uuid')}` first (`fast_iter.py run --workloads {sc.get('root_uuid')} --isolate` + `run_sanitizer.py --tool memcheck`) to unlock all cascaded cases."
+            )
+
         san = evidence.get("sanitizer") or {}
         san_uid = str(san.get("uuid") or "")
         if san.get("error_count") and (not san_uid or san_uid == target_uuid or san_uid in failed_uuids):

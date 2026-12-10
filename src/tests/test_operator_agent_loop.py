@@ -2986,6 +2986,127 @@ def test_review_static_pitfall_warnings_and_explain_ref_nan_and_isolated_pass(tm
     assert "BATCH-VS-ISOLATED DISCREPANCY" in na_iso
 
 
+def test_scheduler_input_cpu_reset_507035_cascade_and_inplace_buffer_guard(tmp_path: Path, monkeypatch):
+    """Verify the 4 general infrastructure fixes from 2026-12-10 L4 root-cause analysis:
+    1) schedule_operator_runs disable_input_cpu resets after the single retry attempt (no permanent latch);
+    2) 507035 recognized across explain_failure/kernel_eval + H2D stream-latch cascade detected & surfaced;
+    3) review_solution detects in-place writes into run(...) input parameters (false-pass aliasing guard);
+    4) run_operator_agent.sh writes lean default config.json when missing without clobbering existing ones.
+    """
+    sched = _load_script("schedule_operator_runs")
+    ef = _load_script("explain_failure")
+    rf = _load_script("replay_full")
+    ke = _load_script("kernel_eval")
+    rev = _load_script("review_solution")
+
+    # 1. disable_input_cpu is a single-attempt override, NOT a permanent latch
+    st = sched.TaskState(level="level4", name="ScaledDot", out_dir=tmp_path / "sd")
+    t_ig = {
+        "decision": "stop",
+        "evidence": {"diagnosis_fault_stage": "input_gen", "card_probe": {"healthy": True}, "solution": True, "build_gate": 0, "full_exit": 1},
+    }
+    act1, st1 = sched.decide_followup(st, t_ig, card=1, max_resumes=3, max_total_budget=21600, default_extra_budget=3600)
+    assert act1 == "requeue" and st1 is not None
+    assert st1.disable_input_cpu is True and st1.input_gen_retries == 1
+
+    # Subsequent numerical failure -> requeues normal repair with disable_input_cpu RESET to False!
+    t_num = {
+        "decision": "resume",
+        "extra_budget_s": 3600,
+        "evidence": {"diagnosis_fault_stage": "candidate_numerical", "card_probe": {"healthy": True}, "solution": True, "pass_rate": 0.25},
+    }
+    act2, st2 = sched.decide_followup(st1, t_num, card=2, max_resumes=3, max_total_budget=21600, default_extra_budget=3600)
+    assert act2 == "requeue" and st2 is not None
+    assert st2.disable_input_cpu is False, "disable_input_cpu must reset after single override attempt"
+    assert st2.input_gen_retries == 1
+
+    # Another input_gen failure still does NOT loop because input_gen_retries == 1
+    act3, _ = sched.decide_followup(st2, t_ig, card=2, max_resumes=3, max_total_budget=21600, default_extra_budget=3600)
+    assert act3 == "stop"
+
+    # 2. 507035 support + H2D stream-latch cascade detection (1 root crash -> many generator.py H2D failures)
+    assert "507035" in ef.ASCEND_CODE_MEANINGS
+    assert ef.choose_sanitizer_tool({"ascend_codes": ["507035"], "exception_reasons": []}, {}) == "memcheck"
+    from collections import Counter
+    origins_ke, attr_ke, _ = ke.classify_failure_origins(
+        Counter({"RUNTIME_ERROR": 1}),
+        [{"workload": "u-017", "status": "RUNTIME_ERROR", "message": "507035 illegal instruction"}],
+        stderr="EZ9999 507035 AIV illegal instruction",
+        passed=0,
+    )
+    assert attr_ke == "environment" and origins_ke.get("environment") == 1
+
+    ws_cas = tmp_path / "CascadeOp"
+    (ws_cas / "task_card").mkdir(parents=True)
+    (ws_cas / "solution.json").write_text(json.dumps({"sources": []}), encoding="utf-8")
+    failures_cas = [
+        {"workload": "u-001", "status": "RUNTIME_ERROR", "stage": "reference", "message": "ERR01001 aclnnFlashAttentionScoreV3 not support sink"},
+        {"workload": "u-017", "status": "RUNTIME_ERROR", "stage": "candidate", "message": "507035 Illegal instruction unaligned UUB address"},
+        {"workload": "u-018", "status": "RUNTIME_ERROR", "message": "generator.py:402 value.to(target_dev) 507035"},
+        {"workload": "u-019", "status": "RUNTIME_ERROR", "message": "generator.py:402 value.to(target_dev) 507035"},
+        {"workload": "u-020", "status": "RUNTIME_ERROR", "message": "generator.py:402 value.to(target_dev) 507035"},
+    ]
+    (ws_cas / "final-feedback.jsonl").write_text(
+        json.dumps({
+            "status": "failed",
+            "metrics": {"passed_workloads": 1, "total_workloads": 6, "workload_pass_rate": 1 / 6, "operator_passed": False},
+            "failures": failures_cas,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    (ws_cas / "replay.json").write_text(json.dumps({"failed_uuids": ["u-001", "u-017", "u-018", "u-019", "u-020"]}), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["explain_failure.py", "--task", str(ws_cas), "--device", "0"])
+    assert ef.main() == 0
+    ev_cas = json.loads((ws_cas / "analysis" / "evidence.json").read_text(encoding="utf-8"))
+    assert ev_cas["stream_cascade"]["detected"] is True
+    assert ev_cas["stream_cascade"]["root_uuid"] == "u-017"
+    assert ev_cas["stream_cascade"]["cascaded_count"] == 3
+    assert "507035" in ev_cas["stream_cascade"]["error_codes"]
+    assert ev_cas["first_failure"]["uuid"] == "u-017"
+    assert "stream_latch_cascade" in (ws_cas / "analysis" / "failure-card.md").read_text(encoding="utf-8")
+    na_cas = rf.format_next_action_prompt(ws_cas, REPO_ROOT, device="0")
+    assert "STREAM LATCH CASCADE" in na_cas and "u-017" in na_cas
+
+    # 3. review_solution flags in-place writes into run(...) input parameters (Olmo false-pass guard)
+    sol_mut = {
+        "sources": [{
+            "path": "main.py",
+            "content": (
+                "def run(x, output_buffer):\n"
+                "    out = custom_op(x)\n"
+                "    output_buffer[:out.shape[0]] = out\n"
+                "    return output_buffer.clone()\n"
+            ),
+        }]
+    }
+    w_mut = rev.check_inplace_input_mutation(tmp_path, sol_mut)
+    assert any("output_buffer" in w and "false-pass" in w for w in w_mut), w_mut
+
+    sol_copy = {
+        "sources": [{
+            "path": "main.py",
+            "content": "def run(x, out_buf):\n    out_buf.copy_(custom_op(x))\n    return out_buf\n",
+        }]
+    }
+    w_copy = rev.check_inplace_input_mutation(tmp_path, sol_copy)
+    assert any(".copy_()" in w and "out_buf" in w for w in w_copy), w_copy
+
+    sol_clean = {
+        "sources": [{
+            "path": "main.py",
+            "content": "def run(x, output_buffer):\n    res = custom_op(x)\n    return res\n",
+        }]
+    }
+    assert rev.check_inplace_input_mutation(tmp_path, sol_clean) == []
+
+    # 4. run_operator_agent.sh default config.json template exists in script
+    sh_text = (SCRIPTS_DIR / "run_operator_agent.sh").read_text(encoding="utf-8")
+    assert 'if [[ ! -f "$WORKSPACE/config.json" ]]; then' in sh_text
+    assert '"warmup_runs": ${SEAM_WARMUP_RUNS:-0}' in sh_text
+    assert '"iterations": ${SEAM_EVAL_ITERATIONS:-1}' in sh_text
+
+
+
 
 
 

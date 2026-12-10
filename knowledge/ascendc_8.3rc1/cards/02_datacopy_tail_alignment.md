@@ -9,6 +9,8 @@
 
 - Ascend AI Core raw `DataCopy` requires **32-byte alignment** for GM/UB addresses, copy lengths, and strides.
 - Vector instructions (`Add`, `Mul`, `ReduceMax`, `ReduceSum`, `Cast`, etc.) operate on 32B datablocks (256B per full repeat); operand UB addresses must be 32B aligned.
+- **Stricter 256B UB alignment for `Brcb` / broadcast / block instructions**: `AscendC::Brcb` (and certain repeat-level vector ops) require **256-byte aligned UB addresses** (not just 32B!). Putting a `TBuf` at a 64B/128B/192B offset causes AIV `507035` (`Illegal instruction: unaligned UUB address`) that poisons the stream for all subsequent workloads. Always round `TBuf` sizes up to 256B multiples before `Brcb` buffers.
+- **Never leave uninitialized padding in `at::empty` + `narrow().copy_()` staging buffers**: if host code allocates a padded tensor with `at::empty` and only fills a `narrow` slice via `.copy_()`, the untouched padding columns contain allocator garbage and cause intermittent batch-only numerical failures; use `at::zeros` (or explicitly zero the padding slice).
 - **Official CANN 8 bandwidth guidance**: on Atlas A2 (910B), **512B alignment** and larger single DMA transfers (e.g., >= 16 KB where feasible) maximize GM<->UB bandwidth; use `srcStride`/`dstStride`/`blockCount` for regular strided transfers instead of per-row scalar `for` loops.
 - **Never use raw `DataCopy` to write back a non-32B-aligned tail** when multiple cores or adjacent rows share memory: writing extra padded bytes overwrites neighboring valid outputs (silent race corruption).
 
