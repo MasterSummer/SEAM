@@ -24,9 +24,12 @@ try:
     from npu_kernelbench.evaluator.default import DefaultEvaluator, _run_reference
     from npu_kernelbench.evaluator.evaluator import BaselineHandle
     from npu_kernelbench.evaluator.generator import gen_inputs as _official_gen_inputs
+    from npu_kernelbench.evaluator.correctness import resolve_max_error_cap as _official_resolve_cap
+    from npu_kernelbench.evaluator.correctness import resolve_tolerance as _official_resolve_tol
 except ImportError:
     BenchmarkConfig = Definition = Solution = ToleranceSpec = Workload = None  # type: ignore[assignment]
     DefaultEvaluator = _run_reference = BaselineHandle = _official_gen_inputs = None  # type: ignore[assignment]
+    _official_resolve_cap = _official_resolve_tol = None  # type: ignore[assignment]
 
 
 INPUT_GEN_TB_MARKERS = (
@@ -808,12 +811,31 @@ def main() -> int:
                 # (zero overhead on normal non-aliasing ops!).
                 if status_str == "PASSED" and ref_tensors and not captured["called_with_kwargs"]:
                     tol = getattr(workload, "tolerance", None)
-                    atol = _tol_float(tol, "atol", "max_atol", default=1e-5)
-                    rtol = _tol_float(tol, "rtol", "max_rtol", default=1e-5)
+                    atol = _tol_float(tol, "atol", "max_atol", default=None)
+                    rtol = _tol_float(tol, "rtol", "max_rtol", default=None)
                     max_error_cap = _tol_float(tol, "max_error_cap", default=None)
                     req_ratio = _tol_float(tol, "required_matched_ratio", "required_ratio", default=None)
+                    if (atol is None or rtol is None) and callable(_official_resolve_tol) and ref_tensors:
+                        try:
+                            r_atol, r_rtol = _official_resolve_tol(tol, ref_tensors[0].dtype)
+                            atol = r_atol if atol is None else atol
+                            rtol = r_rtol if rtol is None else rtol
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if max_error_cap is None and callable(_official_resolve_cap) and ref_tensors:
+                        try:
+                            max_error_cap = _official_resolve_cap(tol, ref_tensors[0])
+                        except Exception:  # noqa: BLE001
+                            pass
+                    orig_ref_out = baseline.outputs
+                    orig_out_kind = (
+                        "dict" if isinstance(orig_ref_out, dict)
+                        else ("tuple" if isinstance(orig_ref_out, tuple)
+                              else ("list" if isinstance(orig_ref_out, list) else "tensor"))
+                    )
+                    orig_dict_keys = list(orig_ref_out.keys()) if isinstance(orig_ref_out, dict) else list(output_keys)
                     try:
-                        del baseline, ref_out_norm
+                        del orig_ref_out, baseline, ref_out_norm
                         _clear_npu_cache()
                         fresh_inputs = None
                         if callable(prepare):
@@ -835,10 +857,14 @@ def main() -> int:
                                     return None
                                 try:
                                     ref_npu_clean = [t.to("npu:0") for t in ref_tensors]
-                                    ref_out_clean = (
-                                        ref_npu_clean[0] if len(ref_npu_clean) == 1
-                                        else dict(zip(output_keys, ref_npu_clean))
-                                    )
+                                    if orig_out_kind == "dict":
+                                        ref_out_clean = dict(zip(orig_dict_keys, ref_npu_clean))
+                                    elif orig_out_kind == "tuple":
+                                        ref_out_clean = tuple(ref_npu_clean)
+                                    elif orig_out_kind == "list":
+                                        ref_out_clean = list(ref_npu_clean)
+                                    else:
+                                        ref_out_clean = ref_npu_clean[0] if len(ref_npu_clean) == 1 else tuple(ref_npu_clean)
                                     iso_base = BaselineHandle(
                                         definition_name=definition.name, device="npu:0",
                                         workload_uuid=workload.uuid, inputs=list(fresh_inputs), outputs=ref_out_clean,

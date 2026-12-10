@@ -83,6 +83,12 @@ def check_inplace_input_mutation(task: Path, solution: dict) -> list[str]:
             cur = cur.value
         return cur.id if isinstance(cur, ast.Name) else None
 
+    entry_sym = "run"
+    if isinstance(solution, dict):
+        ep = str((solution.get("spec") or {}).get("entry_point") or solution.get("entry_point") or "")
+        if "::" in ep:
+            entry_sym = ep.split("::", 1)[1].strip() or "run"
+
     warnings: list[str] = []
     for rel_path, content in py_entries:
         try:
@@ -90,11 +96,13 @@ def check_inplace_input_mutation(task: Path, solution: dict) -> list[str]:
         except SyntaxError:
             continue
         for node in tree.body:
-            if not isinstance(node, ast.FunctionDef) or node.name != "run":
+            if not isinstance(node, ast.FunctionDef) or node.name not in {entry_sym, "run"}:
                 continue
             params = {
                 a.arg for a in (list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs))
             }
+            if node.args.vararg:
+                params.add(node.args.vararg.arg)
             if not params:
                 continue
             seen_hits: set[tuple[str, int]] = set()
