@@ -1091,6 +1091,9 @@ def main() -> int:
         shape_evidence["ref_has_inf"] = ref_has_inf
         shape_evidence["cand_has_nan"] = cand_has_nan
 
+    alias_info = (shape_evidence.get("aliasing") if isinstance(shape_evidence, dict) else None) or failure.get("aliasing") or {}
+    alias_false_pass = bool(isinstance(alias_info, dict) and alias_info.get("false_pass_detected"))
+
     payload = {
         "class": klass,
         "reason": reason,
@@ -1106,6 +1109,7 @@ def main() -> int:
             "ref_has_inf": ref_has_inf,
             "cand_has_nan": cand_has_nan,
             "isolated_pass_after_full_fail": bool(shape_evidence.get("isolated_pass_after_full_fail")),
+            "aliasing_false_pass": alias_false_pass,
         },
         "build_error": build_error,
         "runtime_info": runtime_info,
@@ -1160,6 +1164,17 @@ def main() -> int:
                 f"isolate and fix ONLY `{stream_cascade.get('root_uuid')}` first (do not treat cascaded H2D errors as separate bugs)"
             ]
             if stream_cascade.get("detected")
+            else []
+        ),
+        *(
+            [
+                f"- aliasing_false_pass: shared-input eval returned PASSED (0.0) on `{fail_uuid}` due to input/output buffer aliasing "
+                f"(ref_aliases_input={alias_info.get('ref_aliases_input')}, cand_aliases_input={alias_info.get('cand_aliases_input')}, "
+                f"cand_aliases_ref={alias_info.get('cand_aliases_ref')}), but independent-input check FAILED "
+                f"(isolated_max_abs={alias_info.get('isolated_max_abs')}, isolated_has_nan={alias_info.get('isolated_has_nan')}) — "
+                f"DO NOT rely on shared-input PASS; fix candidate math and verify on independent cloned inputs"
+            ]
+            if alias_false_pass
             else []
         ),
         f"- first_message: {failure.get('message') or failure.get('log') or ''}",

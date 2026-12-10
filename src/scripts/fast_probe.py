@@ -23,9 +23,10 @@ try:
     from npu_kernelbench.data.workload import ToleranceSpec, Workload
     from npu_kernelbench.evaluator.default import DefaultEvaluator, _run_reference
     from npu_kernelbench.evaluator.evaluator import BaselineHandle
+    from npu_kernelbench.evaluator.generator import gen_inputs as _official_gen_inputs
 except ImportError:
     BenchmarkConfig = Definition = Solution = ToleranceSpec = Workload = None  # type: ignore[assignment]
-    DefaultEvaluator = _run_reference = BaselineHandle = None  # type: ignore[assignment]
+    DefaultEvaluator = _run_reference = BaselineHandle = _official_gen_inputs = None  # type: ignore[assignment]
 
 
 INPUT_GEN_TB_MARKERS = (
@@ -36,6 +37,107 @@ INPUT_GEN_TB_MARKERS = (
     "DsaRandomUniform",
     "evaluator/generator.py",
 )
+
+
+def detect_tensor_aliasing(group_a, group_b) -> list[dict]:
+    """Return index pairs where a tensor in `group_b` shares/overlaps device memory with `group_a`.
+
+    Detects both exact pointer identity (`ptr(a) == ptr(b)`) and sliced views (e.g. `buf[:n]`).
+    Zero HBM cost: compares integer `data_ptr()` byte ranges only.
+    """
+    ranges_a: list[tuple[int, str, int, int]] = []
+    for i, obj in enumerate(group_a or []):
+        if torch.is_tensor(obj):
+            try:
+                start = int(obj.data_ptr())
+                nbytes = int(obj.numel()) * int(obj.element_size())
+                ranges_a.append((i, str(obj.device), start, start + max(1, nbytes)))
+            except Exception:  # noqa: BLE001
+                continue
+    if not ranges_a:
+        return []
+    hits: list[dict] = []
+    for j, obj in enumerate(group_b or []):
+        if not torch.is_tensor(obj):
+            continue
+        try:
+            b_dev = str(obj.device)
+            b_start = int(obj.data_ptr())
+            b_end = b_start + max(1, int(obj.numel()) * int(obj.element_size()))
+        except Exception:  # noqa: BLE001
+            continue
+        for i, a_dev, a_start, a_end in ranges_a:
+            if a_dev == b_dev and a_start < b_end and b_start < a_end:
+                hits.append({"a_idx": i, "b_idx": j})
+    return hits
+
+
+def evaluate_isolated_alias_check(
+    cand_tensors_cpu: list[torch.Tensor],
+    ref_tensors_cpu: list[torch.Tensor],
+    atol: float = 1e-5,
+    rtol: float = 1e-5,
+    max_error_cap: float | None = None,
+    required_ratio: float | None = None,
+    official_check_fn=None,
+) -> dict:
+    """Compare isolated-input candidate outputs against pre-candidate reference outputs."""
+    if callable(official_check_fn):
+        res = official_check_fn()
+        if isinstance(res, dict) and "passed" in res:
+            return res
+    if len(cand_tensors_cpu) != len(ref_tensors_cpu):
+        return {
+            "passed": False,
+            "max_abs": None,
+            "max_rel": None,
+            "has_nan": False,
+            "has_inf": False,
+            "error_details": [{"note": f"output count mismatch: cand={len(cand_tensors_cpu)} vs ref={len(ref_tensors_cpu)}"}],
+        }
+    details = summarize_tensor_error(
+        cand_tensors_cpu,
+        ref_tensors_cpu,
+        atol=atol,
+        rtol=rtol,
+        max_error_cap=max_error_cap,
+        eval_status="INCORRECT_NUMERICAL",
+        required_ratio=required_ratio,
+    )
+    any_nan = any(bool(d.get("cand_has_nan") or d.get("ref_has_nan")) for d in details)
+    any_inf = any(
+        bool(
+            (isinstance(d.get("cand_stats"), dict) and int(d["cand_stats"].get("inf_count") or 0) > 0)
+            or (isinstance(d.get("ref_stats"), dict) and int(d["ref_stats"].get("inf_count") or 0) > 0)
+        )
+        for d in details
+    )
+    max_abs = max((float(d.get("probe_max_abs") or 0.0) for d in details), default=0.0)
+    max_rel = max(
+        (float((d.get("error_pattern") or {}).get("max_rel") or 0.0) for d in details),
+        default=0.0,
+    )
+    passed = not any_nan and not any_inf
+    for d in details:
+        if d.get("shape_mismatch"):
+            passed = False
+        if d.get("cap_exceeded_count") and int(d["cap_exceeded_count"]) > 0:
+            passed = False
+        mr = d.get("matched_ratio")
+        req_r = d.get("required_matched_ratio")
+        if mr is not None and req_r is not None:
+            if float(mr) < float(req_r):
+                passed = False
+        elif d.get("mismatch_count") and int(d["mismatch_count"]) > 0:
+            passed = False
+    return {
+        "passed": passed,
+        "max_abs": _safe_scalar(max_abs),
+        "max_rel": _safe_scalar(max_rel),
+        "has_nan": any_nan,
+        "has_inf": any_inf,
+        "error_details": None if passed else details,
+    }
 
 
 def classify_baseline_error_stage(stage: str, tb_text: str) -> str:
@@ -598,8 +700,10 @@ def main() -> int:
                 _npu_sync()
                 ref_time_s = round(time.perf_counter() - ref_t0, 4)
 
+            ref_out_norm = _normalize_outputs(baseline.outputs, output_keys)
+            ref_alias_in = detect_tensor_aliasing(getattr(baseline, "inputs", None) or [], ref_out_norm)
             ref_tensors = [
-                t.detach().cpu() for t in _normalize_outputs(baseline.outputs, output_keys)
+                t.detach().cpu() for t in ref_out_norm
                 if torch.is_tensor(t)
             ]
             reference_outputs = [
@@ -616,7 +720,10 @@ def main() -> int:
                 ]
 
             stage = "candidate"
-            captured: dict = {"tensors": None, "outputs": None, "error": None, "call_snap": None, "cand_time_s": None}
+            captured: dict = {
+                "tensors": None, "outputs": None, "error": None, "call_snap": None, "cand_time_s": None,
+                "cand_alias_in": [], "cand_alias_ref": [], "called_with_kwargs": False,
+            }
             gm_map_path = os.environ.get("SEAM_DUMP_GM_MAP", "").strip()
             input_keys = list(definition.inputs.keys())
             gm_state: dict = {"workload": workload.uuid, "entries": []}
@@ -631,6 +738,8 @@ def main() -> int:
                 return val.to(dev) if kind == "tensor" else val
 
             def _wrapped_fn(*args, **kwargs):
+                if kwargs:
+                    captured["called_with_kwargs"] = True
                 if repeat >= 2 and captured["call_snap"] is None:
                     captured["call_snap"] = (
                         [_snap_cpu(a) for a in args],
@@ -646,6 +755,8 @@ def main() -> int:
                     cand_t0 = time.perf_counter()
                     val = fn(*args, **kwargs)
                     norm = _normalize_outputs(val, output_keys)
+                    captured["cand_alias_in"] = detect_tensor_aliasing(list(args) + list(kwargs.values()), norm)
+                    captured["cand_alias_ref"] = detect_tensor_aliasing(ref_out_norm, norm)
                     # Record output GM pointers BEFORE _npu_sync() so async 507015/OOB crashes still map outputs!
                     if gm_map_path:
                         out_entries = collect_gm_entries(list(norm), output_keys, role="output")
@@ -668,13 +779,136 @@ def main() -> int:
             evaluation = trace.evaluation
             correctness = evaluation.correctness
             status_str = status_value(evaluation.status)
+            out_max_abs = getattr(correctness, "max_absolute_error", None)
+            out_max_rel = getattr(correctness, "max_relative_error", None)
+            out_has_nan = getattr(correctness, "has_nan", None)
+            out_has_inf = getattr(correctness, "has_inf", None)
+            out_log = (evaluation.log or "")[:500]
             error_details = None
             input_summary = None
+
+            def _clear_npu_cache():
+                try:
+                    if hasattr(torch, "npu") and hasattr(torch.npu, "empty_cache"):
+                        torch.npu.empty_cache()
+                except Exception:  # noqa: BLE001
+                    pass
+
+            aliasing = None
+            if ref_alias_in or captured["cand_alias_in"] or captured["cand_alias_ref"]:
+                aliasing = {
+                    "detected": True,
+                    "ref_aliases_input": bool(ref_alias_in),
+                    "cand_aliases_input": bool(captured["cand_alias_in"]),
+                    "cand_aliases_ref": bool(captured["cand_alias_ref"]),
+                    "false_pass_detected": False,
+                    "isolated_verified": False,
+                }
+                # Only re-verify on independent fresh inputs when shared-input eval reported PASSED
+                # (zero overhead on normal non-aliasing ops!).
+                if status_str == "PASSED" and ref_tensors and not captured["called_with_kwargs"]:
+                    tol = getattr(workload, "tolerance", None)
+                    atol = _tol_float(tol, "atol", "max_atol", default=1e-5)
+                    rtol = _tol_float(tol, "rtol", "max_rtol", default=1e-5)
+                    max_error_cap = _tol_float(tol, "max_error_cap", default=None)
+                    req_ratio = _tol_float(tol, "required_matched_ratio", "required_ratio", default=None)
+                    try:
+                        del baseline, ref_out_norm
+                        _clear_npu_cache()
+                        fresh_inputs = None
+                        if callable(prepare):
+                            fresh_inputs = prepare(workload, "npu:0", config.seed)
+                            _npu_sync()
+                            if fresh_inputs is not None and not isinstance(fresh_inputs, (list, tuple)):
+                                fresh_inputs = [fresh_inputs]
+                        elif callable(_official_gen_inputs):
+                            fresh_inputs = _official_gen_inputs(definition, workload, "npu:0", config.seed)
+                            _npu_sync()
+                        if fresh_inputs is not None:
+                            fresh_val = fn(*list(fresh_inputs))
+                            _npu_sync()
+                            fresh_norm = _normalize_outputs(fresh_val, output_keys)
+                            fresh_cand_cpu = [t.detach().cpu() for t in fresh_norm if torch.is_tensor(t)]
+
+                            def _official_iso_check():
+                                if not hasattr(evaluator, "check_correctness"):
+                                    return None
+                                try:
+                                    ref_npu_clean = [t.to("npu:0") for t in ref_tensors]
+                                    ref_out_clean = (
+                                        ref_npu_clean[0] if len(ref_npu_clean) == 1
+                                        else dict(zip(output_keys, ref_npu_clean))
+                                    )
+                                    iso_base = BaselineHandle(
+                                        definition_name=definition.name, device="npu:0",
+                                        workload_uuid=workload.uuid, inputs=list(fresh_inputs), outputs=ref_out_clean,
+                                    )
+                                    iso_ev = evaluator.check_correctness(definition, workload, iso_base, fresh_val)
+                                    _npu_sync()
+                                    iso_corr = getattr(iso_ev, "correctness", iso_ev)
+                                    iso_ok = (
+                                        status_value(iso_ev.status) == "PASSED"
+                                        if hasattr(iso_ev, "status")
+                                        else bool(iso_ev[0] if isinstance(iso_ev, tuple) else False)
+                                    )
+                                    if isinstance(iso_ev, tuple) and len(iso_ev) >= 2:
+                                        iso_corr = iso_ev[1]
+                                    del ref_npu_clean, iso_base
+                                    return {
+                                        "passed": iso_ok,
+                                        "max_abs": getattr(iso_corr, "max_absolute_error", None),
+                                        "max_rel": getattr(iso_corr, "max_relative_error", None),
+                                        "has_nan": bool(getattr(iso_corr, "has_nan", False)),
+                                        "has_inf": bool(getattr(iso_corr, "has_inf", False)),
+                                        "error_details": None if iso_ok else summarize_tensor_error(
+                                            fresh_cand_cpu,
+                                            ref_tensors,
+                                            atol=1e-5 if atol is None else atol,
+                                            rtol=1e-5 if rtol is None else rtol,
+                                            max_error_cap=max_error_cap,
+                                            eval_status="INCORRECT_NUMERICAL",
+                                            required_ratio=req_ratio,
+                                        ),
+                                    }
+                                except Exception:  # noqa: BLE001
+                                    return None
+
+                            iso = evaluate_isolated_alias_check(
+                                fresh_cand_cpu,
+                                ref_tensors,
+                                atol=1e-5 if atol is None else atol,
+                                rtol=1e-5 if rtol is None else rtol,
+                                max_error_cap=max_error_cap,
+                                required_ratio=req_ratio,
+                                official_check_fn=_official_iso_check,
+                            )
+                            del fresh_inputs, fresh_val, fresh_norm
+                            _clear_npu_cache()
+                            aliasing["isolated_verified"] = True
+                            aliasing["isolated_status"] = "PASSED" if iso["passed"] else "INCORRECT_NUMERICAL"
+                            aliasing["isolated_max_abs"] = iso.get("max_abs")
+                            aliasing["isolated_has_nan"] = iso.get("has_nan")
+                            if not iso["passed"]:
+                                aliasing["false_pass_detected"] = True
+                                status_str = "INCORRECT_NUMERICAL"
+                                out_max_abs = iso.get("max_abs")
+                                out_max_rel = iso.get("max_rel")
+                                out_has_nan = iso.get("has_nan")
+                                out_has_inf = iso.get("has_inf")
+                                error_details = iso.get("error_details")
+                                out_log = (
+                                    f"FALSE_PASS_ALIASING_DETECTED: shared-input eval returned PASSED (0.0) "
+                                    f"due to input/output buffer aliasing, but independent-input check FAILED "
+                                    f"(max_abs={out_max_abs}, has_nan={out_has_nan}). " + out_log
+                                )[:500]
+                    except Exception as exc:  # noqa: BLE001
+                        aliasing["isolated_check_error"] = f"{type(exc).__name__}: {exc}"[:200]
+
             if status_str != "PASSED":
-                raw_inputs = getattr(baseline, "inputs", None)
+                raw_inputs = getattr(baseline, "inputs", None) if "baseline" in locals() else None
                 if isinstance(raw_inputs, (list, tuple)):
                     input_summary = summarize_int_inputs(list(raw_inputs), list(definition.inputs.keys())) or None
-            if status_str != "PASSED" and captured["tensors"] is not None and ref_tensors:
+            if status_str != "PASSED" and error_details is None and captured["tensors"] is not None and ref_tensors:
                 tol = getattr(workload, "tolerance", None)
                 atol = _tol_float(tol, "atol", "max_atol", default=1e-5)
                 rtol = _tol_float(tol, "rtol", "max_rtol", default=1e-5)
@@ -697,13 +931,6 @@ def main() -> int:
                         val.to(dev) if is_t else val
                         for is_t, val, dev in repeat_inputs_snap
                     ]
-
-                def _clear_npu_cache():
-                    try:
-                        if hasattr(torch, "npu") and hasattr(torch.npu, "empty_cache"):
-                            torch.npu.empty_cache()
-                    except Exception:  # noqa: BLE001
-                        pass
 
                 rep_info: dict = {"repeat": repeat}
                 try:
@@ -742,19 +969,20 @@ def main() -> int:
                 "workload": workload.uuid,
                 "status": status_str,
                 "stage": stage,
-                "max_abs": getattr(correctness, "max_absolute_error", None),
-                "max_rel": getattr(correctness, "max_relative_error", None),
-                "has_nan": getattr(correctness, "has_nan", None),
-                "has_inf": getattr(correctness, "has_inf", None),
+                "max_abs": out_max_abs,
+                "max_rel": out_max_rel,
+                "has_nan": out_has_nan,
+                "has_inf": out_has_inf,
                 "candidate_outputs": captured["outputs"],
                 "reference_outputs": reference_outputs,
                 "candidate_error": captured["error"],
                 "error_details": error_details,
                 "input_summary": input_summary,
                 "repeatability": repeatability,
+                "aliasing": aliasing,
                 "ref_time_s": ref_time_s,
                 "cand_time_s": captured["cand_time_s"],
-                "log": (evaluation.log or "")[:500],
+                "log": out_log,
             }, ensure_ascii=False), flush=True)
         except Exception as exc:  # noqa: BLE001
             tb_text = traceback.format_exc()

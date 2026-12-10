@@ -256,6 +256,12 @@ def format_next_action_prompt(task: Path, repo_root: Path, device: str = "0") ->
                     f"but PASSED in isolated single-workload probe! Check unchecked aclrtSynchronizeStream/launch return codes, "
                     f"cross-stage shared uninitialized workspace (at::empty -> at::zeros or separate workspace), or allocator-dependent undefined padding."
                 )
+            if first_fail.get("aliasing_false_pass") or (isinstance(shape_ev.get("aliasing"), dict) and shape_ev["aliasing"].get("false_pass_detected")):
+                lines.append(
+                    f"- FALSE-PASS ALIASING WARNING on `{target_uuid}`: shared-input eval gave a fake PASSED (0.0) "
+                    f"because output aliased a mutated input/reference buffer, while independent-input verification FAILED! "
+                    f"Allocate a fresh output tensor (or fix candidate math) and verify with independent cloned inputs."
+                )
             err_details = shape_ev.get("error_details") or []
             if isinstance(err_details, list) and err_details and isinstance(err_details[0], dict):
                 d0 = err_details[0]

@@ -3106,6 +3106,77 @@ def test_scheduler_input_cpu_reset_507035_cascade_and_inplace_buffer_guard(tmp_p
     assert '"iterations": ${SEAM_EVAL_ITERATIONS:-1}' in sh_text
 
 
+def test_fast_probe_runtime_aliasing_detection_and_explain_surface(tmp_path: Path, monkeypatch):
+    """Verify runtime pointer/slice aliasing detection + isolated independent-input check in fast_probe,
+    and end-to-end surfacing through explain_failure and replay_full."""
+    import torch
+
+    fp = _load_script("fast_probe")
+    ef = _load_script("explain_failure")
+    rf = _load_script("replay_full")
+
+    # 1. Pointer + slice aliasing detection (zero HBM cost)
+    buf = torch.randn(8, 16)
+    fresh = buf.clone()
+    assert fp.detect_tensor_aliasing([buf], [buf]) == [{"a_idx": 0, "b_idx": 0}]
+    assert fp.detect_tensor_aliasing([buf], [buf[2:5]]) == [{"a_idx": 0, "b_idx": 0}]
+    assert fp.detect_tensor_aliasing([buf], [fresh]) == []
+
+    # 2. Isolated alias check catches Olmo ref-NaN and AdvanceStep/KvRC numeric mismatch, while passing honest ops
+    ref_nan = [torch.tensor([1.0, float("nan"), 3.0])]
+    cand_ok_vals = [torch.tensor([1.0, 2.0, 3.0])]
+    iso_nan = fp.evaluate_isolated_alias_check(cand_ok_vals, ref_nan, atol=1e-3, rtol=1e-3)
+    assert iso_nan["passed"] is False and iso_nan["has_nan"] is True
+
+    ref_vals = [torch.tensor([10.0, 20.0, 30.0])]
+    cand_bad = [torch.tensor([10.0, 50.45, 30.0])]
+    iso_bad = fp.evaluate_isolated_alias_check(cand_bad, ref_vals, atol=1e-3, rtol=1e-3)
+    assert iso_bad["passed"] is False and iso_bad["max_abs"] > 30.0 and iso_bad["error_details"]
+
+    cand_good = [torch.tensor([10.0, 20.0001, 30.0])]
+    iso_good = fp.evaluate_isolated_alias_check(cand_good, ref_vals, atol=1e-3, rtol=1e-3)
+    assert iso_good["passed"] is True and iso_good["error_details"] is None
+
+    # 3. explain_failure + replay_full surface aliasing_false_pass cleanly
+    ws_al = tmp_path / "AliasOp"
+    (ws_al / "task_card").mkdir(parents=True)
+    (ws_al / "solution.json").write_text(json.dumps({"sources": []}), encoding="utf-8")
+    (ws_al / "final-feedback.jsonl").write_text(
+        json.dumps({
+            "status": "failed",
+            "metrics": {"passed_workloads": 0, "total_workloads": 1, "workload_pass_rate": 0.0, "operator_passed": False},
+            "failures": [{"workload": "u-001", "status": "INCORRECT_NUMERICAL", "max_absolute_error": 30.45}],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    (ws_al / "replay.json").write_text(json.dumps({"failed_uuids": ["u-001"]}), encoding="utf-8")
+    monkeypatch.setattr(
+        ef,
+        "probe_one",
+        lambda task, uuid, device, timeout=240, repeat=1: {
+            "status": "INCORRECT_NUMERICAL",
+            "stage": "candidate",
+            "aliasing": {
+                "detected": True,
+                "ref_aliases_input": True,
+                "cand_aliases_input": True,
+                "cand_aliases_ref": True,
+                "false_pass_detected": True,
+                "isolated_max_abs": 30.45,
+                "isolated_has_nan": False,
+            },
+        },
+    )
+    monkeypatch.setattr(sys, "argv", ["explain_failure.py", "--task", str(ws_al), "--device", "0", "--probe"])
+    assert ef.main() == 0
+    ev_al = json.loads((ws_al / "analysis" / "evidence.json").read_text(encoding="utf-8"))
+    assert ev_al["first_failure"]["aliasing_false_pass"] is True
+    assert "aliasing_false_pass" in (ws_al / "analysis" / "failure-card.md").read_text(encoding="utf-8")
+    na_al = rf.format_next_action_prompt(ws_al, REPO_ROOT, device="0")
+    assert "FALSE-PASS ALIASING WARNING" in na_al
+
+
+
 
 
 
