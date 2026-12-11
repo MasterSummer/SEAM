@@ -6,6 +6,7 @@ import ast
 import csv
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -340,7 +341,7 @@ def main() -> int:
 
     # 5. KB lookup discipline check (non-blocking warning so agent logs query_kb findings)
     kb_lookup_recorded = has_recorded_kb_lookup(task)
-    if not kb_lookup_recorded:
+    if not kb_lookup_recorded and os.environ.get("SEAM_ABLATION_NO_KB") != "1":
         warnings.append(
             "no KB/API lookup recorded in research.md or notes.md "
             "(read task_card/kb_context.md and run query_kb.py example/symbol before finalizing)"

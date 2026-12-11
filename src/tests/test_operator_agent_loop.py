@@ -3176,6 +3176,111 @@ def test_fast_probe_runtime_aliasing_detection_and_explain_surface(tmp_path: Pat
     assert "FALSE-PASS ALIASING WARNING" in na_al
 
 
+def test_ablation_switches_parse_card_hints_and_shell_isolation(tmp_path: Path, monkeypatch):
+    """Verify strictly orthogonal ablation switches across scheduler, task_card, fast_iter,
+    explain_failure, review_solution, and run_operator_agent.sh (zero leakage, zero default impact)."""
+    import pytest
+
+    sched = _load_script("schedule_operator_runs")
+    card_mod = _load_script("make_task_card")
+    fi = _load_script("fast_iter")
+    ef = _load_script("explain_failure")
+
+    # 1. Scheduler ablation parser
+    tag_full, env_full = sched.parse_ablation_flags("")
+    assert tag_full == "full" and all(v == "0" for v in env_full.values())
+    tag_bare, env_bare = sched.parse_ablation_flags("bare")
+    assert tag_bare == "bare" and all(v == "1" for v in env_bare.values())
+    tag_sub, env_sub = sched.parse_ablation_flags("no_diag, no_kb")
+    assert tag_sub == "no_kb,no_diag"
+    assert env_sub["SEAM_ABLATION_NO_KB"] == "1" and env_sub["SEAM_ABLATION_NO_DIAG"] == "1"
+    assert env_sub["SEAM_ABLATION_NO_MULTISTAGE"] == "0" and env_sub["SEAM_ABLATION_NO_FAST_ITER"] == "0"
+    with pytest.raises(ValueError):
+        sched.parse_ablation_flags("no_such_flag")
+
+    # 2. make_task_card --no-kb and --no-reference-unfold strictly suppress only target artifacts
+    task = tmp_path / "AblOp"
+    _make_sample_task(task)
+    card_nokb = tmp_path / "card_nokb"
+    card_mod.make_card(task, card_nokb, no_kb=True, no_reference_unfold=False)
+    assert not (card_nokb / "kb_context.md").exists() and not (card_nokb / "kb_hints.md").exists()
+    assert (card_nokb / "reference.py").is_file() and (card_nokb / "cases.csv").is_file()
+
+    card_noms = tmp_path / "card_noms"
+    card_mod.make_card(task, card_noms, no_kb=False, no_reference_unfold=True)
+    assert (card_noms / "kb_context.md").is_file()
+    assert not (card_noms / "reference.py").exists() and not (card_noms / "custom_inputs.py").exists()
+
+    # 3. SEAM_ABLATION_NO_KB silences live KB hints; SEAM_ABLATION_NO_DIAG suppresses regression_uuids
+    monkeypatch.setenv("SEAM_ABLATION_NO_KB", "1")
+    assert fi.lookup_build_kb_hints("error: 'struct DataCopyExtParams' has no member") == {}
+    assert fi.lookup_run_kb_hints([{"workload": "u1", "status": "RUNTIME_ERROR"}], {}, tmp_path, "507015") == {}
+    assert ef.lookup_kb_hints("E1_runtime", {}, {"ascend_codes": ["507015"]}, {}) == {}
+    monkeypatch.delenv("SEAM_ABLATION_NO_KB")
+
+    ws_reg = tmp_path / "RegAbl"
+    ws_reg.mkdir()
+    all_wl = [
+        {"uuid": "u1", "inputs": {"x": {"shape": [4, 4], "dtype": "float16"}}},
+        {"uuid": "u2", "inputs": {"x": {"shape": [8, 8], "dtype": "float16"}}},
+        {"uuid": "u3", "inputs": {"x": {"shape": [16, 16], "dtype": "float16"}}},
+    ]
+    (ws_reg / "replay.json").write_text(json.dumps({"failed_uuids": ["u3"], "regression_uuids": ["u2"]}), encoding="utf-8")
+    monkeypatch.setenv("SEAM_ABLATION_NO_DIAG", "1")
+    sel_nodiag = [w["uuid"] for w in fi.select_suite(ws_reg, all_wl, "auto", limit=2, workloads="")]
+    assert sel_nodiag[0] == "u3" and "u2" not in sel_nodiag
+    monkeypatch.delenv("SEAM_ABLATION_NO_DIAG")
+
+    # 4. End-to-end run_operator_agent.sh under SEAM_ABLATION_BARE=1 produces zero-leak prompt & records run.json
+    out_bare = tmp_path / "out_bare"
+    fake_bin = tmp_path / "fakebin_abl"
+    fake_bin.mkdir()
+    (fake_bin / "timeout").write_text("#!/usr/bin/env bash\nwhile [[ \"$1\" == -* ]]; do shift; done\nshift\nexec \"$@\"\n", encoding="utf-8")
+    (fake_bin / "timeout").chmod(0o755)
+    (fake_bin / "dsh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    (fake_bin / "dsh").chmod(0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["CHUANGZHI_KEY"] = "dummy-key"
+    env["SEAM_TMPDIR"] = str(tmp_path / "tmp_abl")
+    env["UV_CACHE_DIR"] = str(tmp_path / "uv")
+    env["PIP_CACHE_DIR"] = str(tmp_path / "pip")
+    env["MODELSCOPE_CACHE"] = str(tmp_path / "ms")
+    env["SEAM_ABLATION_BARE"] = "1"
+    env["SEAM_NO_TRIAGE_DSH"] = "1"
+    proc = subprocess.run(
+        [
+            "bash", str(SCRIPTS_DIR / "run_operator_agent.sh"),
+            str(task), str(tmp_path),
+            "--target-soc", "Ascend910B3",
+            "--operator-output-dir", str(out_bare),
+            "--run-id", "abl-bare",
+            "--device", "0",
+            "--task-budget", "60",
+            "--skip-ref-audit",
+            "--repair-rounds", "0",
+            "--no-diagnose-agent",
+            "--no-triage-agent",
+            "--no-sanitize",
+        ],
+        env=env, capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    prompt_txt = (out_bare / "abl-bare.prompt.txt").read_text(encoding="utf-8")
+    for leaked in ("query_kb.py", "kb_context.md", "diagnose_agent.py", "run_sanitizer.py", "Multi-stage L4 strategy", "fast_iter.py run"):
+        assert leaked not in prompt_txt, f"ablation=bare leaked `{leaked}` into prompt!"
+    assert not (out_bare / "workspace" / "task_card" / "kb_context.md").exists()
+    assert not (out_bare / "workspace" / "task_card" / "reference.py").exists()
+    assert not (out_bare / "workspace" / "analysis" / "diagnosis.md").exists()
+    # Infrastructure fairness invariants (lean config.json) MUST stay intact under ablation!
+    cfg = json.loads((out_bare / "workspace" / "config.json").read_text(encoding="utf-8"))
+    assert cfg["warmup_runs"] == 0 and cfg["iterations"] == 1
+    rj = json.loads((out_bare / "run.json").read_text(encoding="utf-8"))
+    assert rj["ablation"]["tag"] == "bare" and rj["ablation"]["no_kb"] is True and rj["ablation"]["no_diag"] is True
+
+
+
 
 
 

@@ -218,11 +218,46 @@ open(path, 'w').write(json.dumps({"failed_uuids": items}, ensure_ascii=False) + 
 PY
 fi
 
+# Ablation switches (all 0 by default; zero impact on normal SEAM runs).
+# SEAM_ABLATION_BARE=1 enables all 4 component ablations for the Bare Agent baseline.
+ABLATION_BARE="${SEAM_ABLATION_BARE:-0}"
+ABLATION_NO_KB="${SEAM_ABLATION_NO_KB:-0}"
+ABLATION_NO_DIAG="${SEAM_ABLATION_NO_DIAG:-0}"
+ABLATION_NO_MULTISTAGE="${SEAM_ABLATION_NO_MULTISTAGE:-0}"
+ABLATION_NO_FAST_ITER="${SEAM_ABLATION_NO_FAST_ITER:-0}"
+if [[ "$ABLATION_BARE" == "1" ]]; then
+  ABLATION_NO_KB="1"
+  ABLATION_NO_DIAG="1"
+  ABLATION_NO_MULTISTAGE="1"
+  ABLATION_NO_FAST_ITER="1"
+fi
+export SEAM_ABLATION_BARE="$ABLATION_BARE"
+export SEAM_ABLATION_NO_KB="$ABLATION_NO_KB"
+export SEAM_ABLATION_NO_DIAG="$ABLATION_NO_DIAG"
+export SEAM_ABLATION_NO_MULTISTAGE="$ABLATION_NO_MULTISTAGE"
+export SEAM_ABLATION_NO_FAST_ITER="$ABLATION_NO_FAST_ITER"
+if [[ "$ABLATION_NO_KB" == "1" ]]; then
+  export SEAM_DISABLE_KB_HINTS="1"
+fi
+ABLATION_TAG="full"
+if [[ "$ABLATION_BARE" == "1" ]]; then
+  ABLATION_TAG="bare"
+else
+  _ab_parts=()
+  [[ "$ABLATION_NO_KB" == "1" ]] && _ab_parts+=("no_kb")
+  [[ "$ABLATION_NO_DIAG" == "1" ]] && _ab_parts+=("no_diag")
+  [[ "$ABLATION_NO_MULTISTAGE" == "1" ]] && _ab_parts+=("no_multistage")
+  [[ "$ABLATION_NO_FAST_ITER" == "1" ]] && _ab_parts+=("no_fast_iter")
+  if [[ ${#_ab_parts[@]} -gt 0 ]]; then
+    ABLATION_TAG=$(IFS=,; echo "${_ab_parts[*]}")
+  fi
+fi
+
 # Auto-build local CANN 8.3.RC1 KB index once with file lock (safe for 8 concurrent cards),
 # and refresh the default index automatically whenever distilled cards/*.md are updated via git pull.
 DEFAULT_KB_DB="$REPO_ROOT/knowledge/ascendc_8.3rc1/index/kb.sqlite"
 KB_DB_PATH="${SEAM_ASCENDC_KB:-$DEFAULT_KB_DB}"
-if [[ "${SEAM_SKIP_KB_BUILD:-0}" != "1" ]]; then
+if [[ "${SEAM_SKIP_KB_BUILD:-0}" != "1" && "$ABLATION_NO_KB" != "1" ]]; then
   python3 - "$REPO_ROOT/src/scripts/build_ascendc_kb.py" "$KB_DB_PATH" "$REPO_ROOT/knowledge/ascendc_8.3rc1/cards" "$DEFAULT_KB_DB" >> "$OUT/agent.log" 2>&1 <<'PY' || true
 import fcntl, subprocess, sys
 from pathlib import Path
@@ -243,13 +278,16 @@ if _stale():
 PY
 fi
 
+CARD_EXTRA_ARGS=()
+[[ "$ABLATION_NO_KB" == "1" ]] && CARD_EXTRA_ARGS+=(--no-kb)
+[[ "$ABLATION_NO_MULTISTAGE" == "1" ]] && CARD_EXTRA_ARGS+=(--no-reference-unfold)
 if [[ ! -d "$WORKSPACE/task_card" || ! -f "$WORKSPACE/task_card/boundary_profile.json" ]]; then
   python3 "$REPO_ROOT/src/scripts/make_task_card.py" \
-    --task "$TASK_DIR" --output "$WORKSPACE/task_card" --kb-db "$KB_DB_PATH" >> "$OUT/agent.log" 2>&1
+    --task "$TASK_DIR" --output "$WORKSPACE/task_card" --kb-db "$KB_DB_PATH" ${CARD_EXTRA_ARGS[@]+"${CARD_EXTRA_ARGS[@]}"} >> "$OUT/agent.log" 2>&1
 else
   # Always refresh KB/reference.py, and auto-upgrade stale legacy task_card schemas on --resume!
   python3 "$REPO_ROOT/src/scripts/make_task_card.py" \
-    --task "$WORKSPACE" --output "$WORKSPACE/task_card" --kb-db "$KB_DB_PATH" --upgrade-if-stale >> "$OUT/agent.log" 2>&1 || true
+    --task "$WORKSPACE" --output "$WORKSPACE/task_card" --kb-db "$KB_DB_PATH" --upgrade-if-stale ${CARD_EXTRA_ARGS[@]+"${CARD_EXTRA_ARGS[@]}"} >> "$OUT/agent.log" 2>&1 || true
 fi
 
 if [[ "$ENSURE_KEY" == "1" && -z "${!API_KEY_ENV:-}" ]]; then
@@ -265,11 +303,13 @@ write_run_json() {
   local ref_status="${2:-}"
   python3 - "$OUT/run.json" "$RUN_ID" "$TASK_NAME" "$ATTEMPTS" "$RC" "$DUR" \
     "$REVIEW_RC" "$BUILD_GATE" "$triage_dec" "$FULL_RC" "$FULL_DUR" \
-    "$WORKSPACE" "$ref_status" "$RESUME" "$EVAL_ONLY" "$REPAIR_ROUNDS_USED" "${DSH_API_ERROR:-0}" <<'PY'
+    "$WORKSPACE" "$ref_status" "$RESUME" "$EVAL_ONLY" "$REPAIR_ROUNDS_USED" "${DSH_API_ERROR:-0}" \
+    "$ABLATION_TAG" "$ABLATION_BARE" "$ABLATION_NO_KB" "$ABLATION_NO_DIAG" "$ABLATION_NO_MULTISTAGE" "$ABLATION_NO_FAST_ITER" <<'PY'
 import json, sys
 (
     path, run_id, task, attempts, rc, dur, review_rc, build_gate,
     triage_dec, full_rc, full_dur, workspace, ref_status, resume, eval_only, repair_rounds_used, dsh_api_error,
+    ab_tag, ab_bare, ab_no_kb, ab_no_diag, ab_no_ms, ab_no_fi,
 ) = sys.argv[1:]
 data = {
     "run_id": run_id,
@@ -287,6 +327,14 @@ data = {
     "dsh_api_error": bool(int(dsh_api_error)),
     "resume": bool(int(resume)),
     "eval_only": bool(int(eval_only)),
+    "ablation": {
+        "tag": ab_tag,
+        "bare": bool(int(ab_bare)),
+        "no_kb": bool(int(ab_no_kb)),
+        "no_diag": bool(int(ab_no_diag)),
+        "no_multistage": bool(int(ab_no_ms)),
+        "no_fast_iter": bool(int(ab_no_fi)),
+    },
     "workspace": workspace,
 }
 open(path, "w", encoding="utf-8").write(json.dumps(data, ensure_ascii=False) + "\n")
@@ -399,17 +447,50 @@ PHASE1_BUDGET=$((TASK_BUDGET - REPAIR_RESERVE))
 DEADLINE=$((NOW + PHASE1_BUDGET))
 DEADLINE_HUMAN=$(python3 -c "import datetime; print(datetime.datetime.fromtimestamp($DEADLINE).strftime('%Y-%m-%d %H:%M:%S'))")
 
+_raw_feedback_summary() {
+  python3 - "$WORKSPACE/final-feedback.jsonl" <<'PY' 2>/dev/null || true
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if not p.is_file():
+    raise SystemExit(0)
+last = {}
+for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+    if ln.strip():
+        try:
+            last = json.loads(ln)
+        except json.JSONDecodeError:
+            pass
+if not last:
+    raise SystemExit(0)
+fails = [str(f.get("workload")) for f in (last.get("failures") or []) if isinstance(f, dict) and f.get("workload")]
+print(f"Latest full summary: {last.get('summary') or last.get('status')}")
+if fails:
+    print(f"Failing UUIDs ({len(fails)}): {', '.join(fails[:10])}")
+PY
+}
+
 RESUME_SECTION=""
 if [[ "$RESUME" == "1" && "$EVAL_ONLY" != "1" ]]; then
   RESUME_GOAL=$(python3 -c "import json; print(json.load(open('$WORKSPACE/triage.json')).get('resume_goal',''))" 2>/dev/null || true)
-  RESUME_NEXT_ACTION=$(python3 "$REPO_ROOT/src/scripts/replay_full.py" \
-    --task "$WORKSPACE" --repo-root "$REPO_ROOT" --device "$DEVICE" --print-next-action 2>/dev/null || true)
+  if [[ "$ABLATION_NO_DIAG" == "1" ]]; then
+    RESUME_NEXT_ACTION=$(_raw_feedback_summary)
+    RESUME_READ_LINE="- Read final-feedback.jsonl, notes.md, and existing op_host/op_kernel/main.py FIRST."
+  else
+    RESUME_NEXT_ACTION=$(python3 "$REPO_ROOT/src/scripts/replay_full.py" \
+      --task "$WORKSPACE" --repo-root "$REPO_ROOT" --device "$DEVICE" --print-next-action 2>/dev/null || true)
+    RESUME_READ_LINE="- Read analysis/diagnosis.md, analysis/failure-card.md, replay.json, triage.json, $([[ "$ABLATION_NO_MULTISTAGE" != "1" ]] && echo "task_card/reference.py, ")$([[ "$ABLATION_NO_KB" != "1" ]] && echo "task_card/kb_context.md, ")notes.md, and existing checkpoints/ or best/ FIRST."
+  fi
+  RESUME_KB_LINE=""
+  if [[ "$ABLATION_NO_KB" != "1" ]]; then
+    RESUME_KB_LINE="
+- Before editing op_host/op_kernel, run at least one query_kb.py (example/symbol/error) relevant to the diagnosed failure and record the query + takeaway in research.md."
+  fi
   RESUME_SECTION="
 RESUME MODE (continue from existing workspace — DO NOT restart from scratch):
-- Read analysis/diagnosis.md, analysis/failure-card.md, replay.json, triage.json, task_card/reference.py, task_card/kb_context.md, notes.md, and existing checkpoints/ or best/ FIRST.
-- Resume goal from triage: ${RESUME_GOAL:-close remaining failures in replay.json}
-- Before editing op_host/op_kernel, run at least one query_kb.py (example/symbol/error) relevant to the diagnosed failure and record the query + takeaway in research.md.
-- Preserve passing cases; fix only the diagnosed root cause and verify on failing + passing cases before full.
+${RESUME_READ_LINE}
+- Resume goal from triage: ${RESUME_GOAL:-close remaining failures}${RESUME_KB_LINE}
+- Preserve passing cases; fix only the root cause and verify before full.
 
 ${RESUME_NEXT_ACTION}
 "
@@ -429,6 +510,98 @@ else
    If the device is not visible, stop and report an environment blocker immediately."
 fi
 
+FAST_ITER_TOOLS_BLOCK=""
+if [[ "$ABLATION_NO_FAST_ITER" != "1" ]]; then
+  FAST_ITER_TOOLS_BLOCK="
+- local fast iteration (default loop; auto-captures CANN plog and auto-isolates first RUNTIME_ERROR/TIMEOUT):
+  python $REPO_ROOT/src/scripts/fast_iter.py bootstrap --task $WORKSPACE
+  python $REPO_ROOT/src/scripts/fast_iter.py build --task $WORKSPACE
+  python $REPO_ROOT/src/scripts/fast_iter.py run --task $WORKSPACE --suite gate --limit 8 --device $DEVICE --feedback $WORKSPACE/feedback.jsonl"
+fi
+
+KB_TOOLS_BLOCK=""
+if [[ "$ABLATION_NO_KB" != "1" ]]; then
+  KB_TOOLS_BLOCK="
+- local CANN 8.3.RC1 KB lookup (exact local header signatures, error codes, T0/T1 cards, official CANN docs & ops-nn/ops-math/ops-transformer/ops-cv/cann-samples examples — use instead of scanning /usr/local/Ascend/.../include):
+  python $REPO_ROOT/src/scripts/query_kb.py symbol <StructOrAPI>
+  python $REPO_ROOT/src/scripts/query_kb.py error <507015|507014|msg>
+  python $REPO_ROOT/src/scripts/query_kb.py search \"<keywords>\"
+  python $REPO_ROOT/src/scripts/query_kb.py example \"<op_or_api>\""
+fi
+
+DIAG_TOOLS_BLOCK=""
+OPT_DIAG_BLOCK=""
+if [[ "$ABLATION_NO_DIAG" != "1" ]]; then
+  DIAG_TOOLS_BLOCK="
+- diagnostic subagent CLI (autonomous read-only diagnosis with plog + conditional mssanitizer; run when stuck or on runtime/NaN/numerical failure):
+  python $REPO_ROOT/src/scripts/diagnose_agent.py --task $WORKSPACE --device $DEVICE --probe --no-notes --provider $PROVIDER --model $MODEL --base-url $BASE_URL --api-key-env $API_KEY_ENV"
+  OPT_DIAG_BLOCK="
+- sanitizer: \`python $REPO_ROOT/src/scripts/run_sanitizer.py --task $WORKSPACE --uuid <uuid> --tool memcheck|synccheck|racecheck|initcheck --device $DEVICE\`
+- repeatability probe: add \`--repeat 2\` to \`fast_iter.py run --workloads <uuid> --isolate\` to measure reference/candidate determinism on identical inputs."
+fi
+
+RULE1_FILES="definition.json, task_card/api_desc.md, task_card/checklist.md, task_card/boundary_profile.json, task_card/reference_audit.md (if present), invalid_rules.md, cases.csv, and required_cases.csv first, then workload.jsonl."
+if [[ "$ABLATION_NO_MULTISTAGE" != "1" && "$ABLATION_NO_KB" != "1" ]]; then
+  RULE1_FILES="task_card/reference.py (clean unfolded PyTorch reference spec — plus task_card/custom_inputs.py if present), task_card/checklist.md, task_card/boundary_profile.json, task_card/kb_context.md (preloaded CANN 8.3.RC1 cards, manifest & official operator examples), task_card/reference_audit.md (if present),
+   invalid_rules.md, api_desc.md, cases.csv, and required_cases.csv first, then workload.jsonl."
+elif [[ "$ABLATION_NO_MULTISTAGE" != "1" ]]; then
+  RULE1_FILES="task_card/reference.py (clean unfolded PyTorch reference spec — plus task_card/custom_inputs.py if present), task_card/checklist.md, task_card/boundary_profile.json, task_card/reference_audit.md (if present),
+   invalid_rules.md, api_desc.md, cases.csv, and required_cases.csv first, then workload.jsonl."
+elif [[ "$ABLATION_NO_KB" != "1" ]]; then
+  RULE1_FILES="definition.json, task_card/api_desc.md, task_card/checklist.md, task_card/boundary_profile.json, task_card/kb_context.md (preloaded CANN 8.3.RC1 cards, manifest & official operator examples), task_card/reference_audit.md (if present),
+   invalid_rules.md, cases.csv, and required_cases.csv first, then workload.jsonl."
+fi
+
+RULE3_MULTISTAGE=""
+if [[ "$ABLATION_NO_MULTISTAGE" != "1" ]]; then
+  RULE3_MULTISTAGE="
+   - **Multi-stage L4 strategy (100% legal & avoids SyncAll/mix_aic deadlocks)**: for complex multi-stage fused operators (Attention / ChunkGDN / ChunkKDA / Mamba / FFN), prefer splitting the math into 2–3 clean sequential launches of your OWN Ascend C custom op (via a \`stage\` scalar parameter or multiple registered custom ops) passing intermediate NPU GM buffers allocated with \`torch.empty(...)\` in main.py. Launch boundaries provide free hardware global barriers AND let you diff each intermediate stage directly against task_card/reference.py when debugging!"
+fi
+
+RULE3_KB_TRAPS=""
+if [[ "$ABLATION_NO_KB" != "1" ]]; then
+  RULE3_KB_TRAPS="
+   - CANN 8.3.RC1 API traps: DataCopyPad Load (GM->UB) takes 4 args (with padParams) while Store (UB->GM) takes 3 args ONLY (NO padParams); Matmul kernel header is \`#include \"lib/matmul_intf.h\"\` (NEVER \`lib/matmul/matmul_intf.h\`); Host Matmul tiling needs \`#include \"tiling/platform/platform_ascendc.h\"\` + \`#include \"tiling/tiling_api.h\"\`."
+fi
+
+if [[ "$ABLATION_NO_FAST_ITER" == "1" ]]; then
+  RULE4_BLOCK="4. Iteration loop:
+   - Compile and test directly via \`kernel_eval.py full\` (or \`kernel_eval.py smoke --limit 1\` for a quick check).
+   - Snapshot passing milestones with \`checkpoint.py --task $WORKSPACE --label <stage>\`.
+   - Before final full: run \`review_solution.py\` (fix every critical item) and verify solution.json sources are synced."
+elif [[ "$ABLATION_NO_DIAG" == "1" ]]; then
+  RULE4_BLOCK="4. Iteration loop:
+   - Build and run local tests (\`fast_iter.py build\`, \`fast_iter.py run --suite gate --limit 8\`, \`--workloads <uuid> --isolate\`).
+   - Snapshot locally passing milestones with \`checkpoint.py --task $WORKSPACE --label <stage>\`.
+   - Work in short iterations: inspect failing workloads, edit, rebuild, and re-test; record notes in \`notes.md\`.
+   - Before final full: run \`review_solution.py\` (fix every critical item), verify workspace/blockDim/UB sizes, and pass tiny + largest without RUNTIME_ERROR."
+else
+  RULE4_BLOCK="4. Iteration loop:
+   - Build and run the 4-tier boundary ladder (\`--suite gate\`: tiny -> small edges -> medium -> largest).
+     Use \`--suite auto\` after a failed full (prioritizes replay.json), \`--workloads <uuid> --isolate\` for a single failure, and \`fast_iter.py bisect --task $WORKSPACE --device $DEVICE\` when tiny passes but large fails.
+   - Snapshot locally passing milestones with \`checkpoint.py --task $WORKSPACE --label <stage>\`.
+   - On failure (especially runtime/timeout, NaN, or 2 consecutive failed edits), run \`diagnose_agent.py\` and read
+     \`analysis/diagnosis.md\` + \`analysis/failure-card.md\`. Before editing, write \`analysis/unknowns.md\` with known facts,
+     unknowns, rejected paths, and one discriminating experiment.
+   - Work in short iterations: one failing UUID, one hypothesis, one change, one local test, record in \`notes.md\`.
+   - **Scientific debugging discipline**: before editing, record baseline error on the target UUID; if an edit worsens the error or regresses passing cases, **revert immediately** (never stack heuristic offset/magic-number guesses). On multi-stage or opaque numerical errors, diff intermediate stage tensors against \`task_card/reference.py\` or probe with tiny synthetic inputs (zeros/ones/ramp) to isolate the exact diverging stage.
+   - If two consecutive iterations yield no new evidence, invoke \`diagnose_agent.py\` or escalate with the unknown list.
+   - Before final full: run \`review_solution.py\` (fix every critical item), verify workspace/blockDim/UB sizes, and pass tiny + largest without RUNTIME_ERROR.
+   - After a failed full, read \`replay.json\` and fix those UUIDs locally before re-running full."
+fi
+
+RULE5_BLOCK=""
+if [[ "$ABLATION_NO_KB" != "1" ]]; then
+  RULE5_BLOCK="5. Research & KB discipline (REQUIRED triggers — follow cards -> manifest -> query_kb.py -> raw_docs/raw_examples):
+   - BEFORE writing or rewriting op_host/op_kernel: read task_card/kb_context.md and run at least ONE \`query_kb.py example \"<op_or_api>\"\` or \`query_kb.py symbol <StructOrAPI>\` lookup; record the query and takeaway in \`research.md\` (\`review_solution.py\` checks this).
+   - ON ANY compile error (missing member/overload) or runtime/timeout code (\`507xxx\`): inspect \`kb_hints\` returned by \`fast_iter.py\` and run \`query_kb.py symbol <Name>\` or \`query_kb.py error <Code>\` BEFORE guessing or editing.
+   - \`query_kb.py\` and reading \`task_card/kb_context.md\` / \`cards/*.md\` do NOT count toward the anti-wandering limit; only avoid blind scanning of \`/usr/local/Ascend/...\` (if 3+ consecutive unfocused greps occur, move to write/build/test).
+   - Use \`diagnose_agent.py\` for failure root-cause diagnosis; use \`subagent\` only for narrow read-only lookups (<=10 lines, parent owns all edits)."
+else
+  RULE5_BLOCK="5. Research discipline:
+   - Keep reads focused and move quickly to writing, compiling, and testing your solution."
+fi
+
 cat > "$PROMPT" <<EOF
 You are a senior Ascend C / KernelBench engineer. Work directly in this workspace.
 Do NOT call seam_workflow, do not use the old phase pipeline, and do not wait for a separate fixer.
@@ -444,18 +617,7 @@ Task deadline: $DEADLINE ($DEADLINE_HUMAN, about $((TASK_BUDGET / 60)) minutes f
 
 Core tools (primary loop):
 - read / write / edit / glob / grep / bash / subagent
-- bash timeout control (FREEHAND-style): \`tool-bash\` defaults to $((BASH_TIMEOUT_MS / 1000))s and accepts an explicit \`timeoutMs\` up to ${BASH_MAX_TIMEOUT_MS}ms ($((BASH_MAX_TIMEOUT_MS / 1000))s). For long commands (bootstrap/build, sanitizer, or \`kernel_eval.py full\`), pass an explicit \`timeoutMs\` and wait synchronously instead of backgrounding with \`&\` and polling; keep single-case kernel tests short so deadlocks fail fast.
-- local fast iteration (default loop; auto-captures CANN plog and auto-isolates first RUNTIME_ERROR/TIMEOUT):
-  python $REPO_ROOT/src/scripts/fast_iter.py bootstrap --task $WORKSPACE
-  python $REPO_ROOT/src/scripts/fast_iter.py build --task $WORKSPACE
-  python $REPO_ROOT/src/scripts/fast_iter.py run --task $WORKSPACE --suite gate --limit 8 --device $DEVICE --feedback $WORKSPACE/feedback.jsonl
-- local CANN 8.3.RC1 KB lookup (exact local header signatures, error codes, T0/T1 cards, official CANN docs & ops-nn/ops-math/ops-transformer/ops-cv/cann-samples examples — use instead of scanning /usr/local/Ascend/.../include):
-  python $REPO_ROOT/src/scripts/query_kb.py symbol <StructOrAPI>
-  python $REPO_ROOT/src/scripts/query_kb.py error <507015|507014|msg>
-  python $REPO_ROOT/src/scripts/query_kb.py search "<keywords>"
-  python $REPO_ROOT/src/scripts/query_kb.py example "<op_or_api>"
-- diagnostic subagent CLI (autonomous read-only diagnosis with plog + conditional mssanitizer; run when stuck or on runtime/NaN/numerical failure):
-  python $REPO_ROOT/src/scripts/diagnose_agent.py --task $WORKSPACE --device $DEVICE --probe --no-notes --provider $PROVIDER --model $MODEL --base-url $BASE_URL --api-key-env $API_KEY_ENV
+- bash timeout control (FREEHAND-style): \`tool-bash\` defaults to $((BASH_TIMEOUT_MS / 1000))s and accepts an explicit \`timeoutMs\` up to ${BASH_MAX_TIMEOUT_MS}ms ($((BASH_MAX_TIMEOUT_MS / 1000))s). For long commands (bootstrap/build, sanitizer, or \`kernel_eval.py full\`), pass an explicit \`timeoutMs\` and wait synchronously instead of backgrounding with \`&\` and polling; keep single-case kernel tests short so deadlocks fail fast.${FAST_ITER_TOOLS_BLOCK}${KB_TOOLS_BLOCK}${DIAG_TOOLS_BLOCK}
 - implementation review (before full):
   python $REPO_ROOT/src/scripts/review_solution.py --task $WORKSPACE
 - authoritative full (final judge):
@@ -464,50 +626,30 @@ Core tools (primary loop):
     --device $DEVICE --timeout $FULL_TIMEOUT --output-dir $WORKSPACE/evaluations \\
     --feedback $WORKSPACE/feedback.jsonl --kernelbench-root $KB_ROOT
 
-Optional tools (on demand only):
-- sanitizer: \`python $REPO_ROOT/src/scripts/run_sanitizer.py --task $WORKSPACE --uuid <uuid> --tool memcheck|synccheck|racecheck|initcheck --device $DEVICE\`
-- repeatability probe: add \`--repeat 2\` to \`fast_iter.py run --workloads <uuid> --isolate\` to measure reference/candidate determinism on identical inputs.
+Optional tools (on demand only):${OPT_DIAG_BLOCK}
 - checkpoint: \`python $REPO_ROOT/src/scripts/checkpoint.py --task $WORKSPACE --label <stage>\`
 - official smoke (\`kernel_eval.py smoke --limit 1\`), skeleton check (\`validate_task_card.py\`), selftest (\`selftest_eval.py\`).
 
 Rules:
 $PREFLIGHT_LINE
-1. Read task_card/reference.py (clean unfolded PyTorch reference spec — plus task_card/custom_inputs.py if present), task_card/checklist.md, task_card/boundary_profile.json, task_card/kb_context.md (preloaded CANN 8.3.RC1 cards, manifest & official operator examples), task_card/reference_audit.md (if present),
-   invalid_rules.md, api_desc.md, cases.csv, and required_cases.csv first, then workload.jsonl.
-   Before writing code, trace every Optional (None) branch, .float() accumulation point, and sub-stage in task_card/reference.py.
+1. Read ${RULE1_FILES}
+   Before writing code, trace every Optional (None) branch and .float() accumulation point in the reference specification.
    If task_card/reference_audit.md flags UUIDs as reference_nan_inf/reference_error, do NOT distort candidate math to match a broken reference.
 2. Write a valid KernelBench solution.json plus main.py / op_host / op_kernel EARLY (scaffold a minimal compilable solution.json within the first 15 minutes so timeout never leaves solution.json missing).
    Use task_card/question/op_host and task_card/question/op_kernel as signatures/registration skeletons only, and
    /opt/data/npu_kernelbench_runs/llm-cat/workspace only as a packaging reference.
-3. Correctness-First & Multi-Stage Decomposition (CRITICAL — performance is NOT required):
+3. Correctness-First (CRITICAL — performance is NOT required):
    - All mathematical computation MUST run inside your custom Ascend C op_kernel (no PyTorch math bypass, no CPU fallback, no fake success). Non-compute buffer allocation, dtypes, views/reshapes, and sync APIs are allowed in main.py per $REPO_ROOT/docs/operator_constraints.example.json.
-   - Prefer the SIMPLEST provably-correct Ascend C design (fp32 accumulation, simple outer parallelism, explicit null-pointer guards for optional inputs). Avoid unnecessary complex mix_aic / hand-rolled async double buffering unless required to avoid timeout.
-   - **Multi-stage L4 strategy (100% legal & avoids SyncAll/mix_aic deadlocks)**: for complex multi-stage fused operators (Attention / ChunkGDN / ChunkKDA / Mamba / FFN), prefer splitting the math into 2–3 clean sequential launches of your OWN Ascend C custom op (via a \`stage\` scalar parameter or multiple registered custom ops) passing intermediate NPU GM buffers allocated with \`torch.empty(...)\` in main.py. Launch boundaries provide free hardware global barriers AND let you diff each intermediate stage directly against task_card/reference.py when debugging!
-   - CANN 8.3.RC1 API traps: DataCopyPad Load (GM->UB) takes 4 args (with padParams) while Store (UB->GM) takes 3 args ONLY (NO padParams); Matmul kernel header is \`#include "lib/matmul_intf.h"\` (NEVER \`lib/matmul/matmul_intf.h\`); Host Matmul tiling needs \`#include "tiling/platform/platform_ascendc.h"\` + \`#include "tiling/tiling_api.h"\`.
-4. Iteration loop:
-   - Build and run the 4-tier boundary ladder (\`--suite gate\`: tiny -> small edges -> medium -> largest).
-     Use \`--suite auto\` after a failed full (prioritizes replay.json), \`--workloads <uuid> --isolate\` for a single failure, and \`fast_iter.py bisect --task $WORKSPACE --device $DEVICE\` when tiny passes but large fails.
-   - Snapshot locally passing milestones with \`checkpoint.py --task $WORKSPACE --label <stage>\`.
-   - On failure (especially runtime/timeout, NaN, or 2 consecutive failed edits), run \`diagnose_agent.py\` and read
-     \`analysis/diagnosis.md\` + \`analysis/failure-card.md\`. Before editing, write \`analysis/unknowns.md\` with known facts,
-     unknowns, rejected paths, and one discriminating experiment.
-   - Work in short iterations: one failing UUID, one hypothesis, one change, one local test, record in \`notes.md\`.
-   - **Scientific debugging discipline**: before editing, record baseline error on the target UUID; if an edit worsens the error or regresses passing cases, **revert immediately** (never stack heuristic offset/magic-number guesses). On multi-stage or opaque numerical errors, diff intermediate stage tensors against \`task_card/reference.py\` or probe with tiny synthetic inputs (zeros/ones/ramp) to isolate the exact diverging stage.
-   - If two consecutive iterations yield no new evidence, invoke \`diagnose_agent.py\` or escalate with the unknown list.
-   - Before final full: run \`review_solution.py\` (fix every critical item), verify workspace/blockDim/UB sizes, and pass tiny + largest without RUNTIME_ERROR.
-   - After a failed full, read \`replay.json\` and fix those UUIDs locally before re-running full.
-5. Research & KB discipline (REQUIRED triggers — follow cards -> manifest -> query_kb.py -> raw_docs/raw_examples):
-   - BEFORE writing or rewriting op_host/op_kernel: read task_card/kb_context.md and run at least ONE \`query_kb.py example "<op_or_api>"\` or \`query_kb.py symbol <StructOrAPI>\` lookup; record the query and takeaway in \`research.md\` (\`review_solution.py\` checks this).
-   - ON ANY compile error (missing member/overload) or runtime/timeout code (\`507xxx\`): inspect \`kb_hints\` returned by \`fast_iter.py\` and run \`query_kb.py symbol <Name>\` or \`query_kb.py error <Code>\` BEFORE guessing or editing.
-   - \`query_kb.py\` and reading \`task_card/kb_context.md\` / \`cards/*.md\` do NOT count toward the anti-wandering limit; only avoid blind scanning of \`/usr/local/Ascend/...\` (if 3+ consecutive unfocused greps occur, move to write/build/test).
-   - Use \`diagnose_agent.py\` for failure root-cause diagnosis; use \`subagent\` only for narrow read-only lookups (<=10 lines, parent owns all edits).
-6. Read full feedback JSON (all failures, stage, bad_dims/error_pattern, build status, coverage, diff_from_best). Performance is not required.
-7. Budget pacing: 50% buildable candidate; 75% gate pass; 90% run full or preserve best candidate. Do not modify definition.json or workload.jsonl.
+   - Prefer the SIMPLEST provably-correct Ascend C design (fp32 accumulation, simple outer parallelism, explicit null-pointer guards for optional inputs). Avoid unnecessary complex mix_aic / hand-rolled async double buffering unless required to avoid timeout.${RULE3_MULTISTAGE}${RULE3_KB_TRAPS}
+${RULE4_BLOCK}
+${RULE5_BLOCK}
+6. Read full feedback JSON (all failures, stage, build status, coverage). Performance is not required.
+7. Budget pacing: 50% buildable candidate; 75% local/smoke pass; 90% run full or preserve best candidate. Do not modify definition.json or workload.jsonl.
 
 Start now. Work autonomously until the task is solved or the deadline is reached. Do not ask questions.
 EOF
 
-echo "Runtime: thin agent loop (resume=$RESUME eval_only=$EVAL_ONLY)"
+echo "Runtime: thin agent loop (resume=$RESUME eval_only=$EVAL_ONLY ablation=$ABLATION_TAG)"
 echo "Task: $TASK_NAME"
 echo "Workspace: $WORKSPACE"
 echo "Output: $OUT"
@@ -757,8 +899,9 @@ run_final_eval_and_diagnose() {
     rm -f "$WORKSPACE/replay.json"
   fi
 
-  # Run Diagnostic Subagent on ANY non-passed outcome (including build-gate failure & timeout).
-  if [[ "$IS_PASS" != "1" ]]; then
+  # Run Diagnostic Subagent on ANY non-passed outcome (including build-gate failure & timeout),
+  # unless disabled by SEAM_ABLATION_NO_DIAG=1.
+  if [[ "$IS_PASS" != "1" && "$ABLATION_NO_DIAG" != "1" ]]; then
     DIAG_ARGS=(
       --task "$WORKSPACE"
       --output "$WORKSPACE/analysis"
@@ -773,6 +916,9 @@ run_final_eval_and_diagnose() {
     [[ "$NO_DIAGNOSE_AGENT" == "1" ]] && DIAG_ARGS+=(--no-dsh)
     [[ "$NO_SANITIZE" == "1" ]] && DIAG_ARGS+=(--no-sanitize)
     python3 "$REPO_ROOT/src/scripts/diagnose_agent.py" "${DIAG_ARGS[@]}" >> "$OUT/agent.log" 2>&1 || true
+  elif [[ "$ABLATION_NO_DIAG" == "1" ]]; then
+    rm -f "$WORKSPACE/analysis/diagnosis.md" "$WORKSPACE/analysis/diagnosis.json" \
+      "$WORKSPACE/analysis/failure-card.md" "$WORKSPACE/analysis/evidence.json"
   fi
 }
 
@@ -809,13 +955,41 @@ PY
 
   REPAIR_ROUNDS_USED=$((REPAIR_ROUNDS_USED + 1))
   ATTEMPTS=$((ATTEMPTS + 1))
-  python3 "$REPO_ROOT/src/scripts/make_task_card.py" \
-    --task "$WORKSPACE" --output "$WORKSPACE/task_card" --kb-db "$KB_DB_PATH" --refresh-kb-only >> "$OUT/agent.log" 2>&1 || true
+  if [[ "$ABLATION_NO_KB" != "1" || "$ABLATION_NO_MULTISTAGE" != "1" ]]; then
+    python3 "$REPO_ROOT/src/scripts/make_task_card.py" \
+      --task "$WORKSPACE" --output "$WORKSPACE/task_card" --kb-db "$KB_DB_PATH" --refresh-kb-only ${CARD_EXTRA_ARGS[@]+"${CARD_EXTRA_ARGS[@]}"} >> "$OUT/agent.log" 2>&1 || true
+  fi
 
-  REPAIR_NEXT_ACTION=$(python3 "$REPO_ROOT/src/scripts/replay_full.py" \
-    --task "$WORKSPACE" --repo-root "$REPO_ROOT" --device "$DEVICE" --print-next-action 2>/dev/null || true)
   REPAIR_PROMPT="$OUT/repair-${REPAIR_ROUNDS_USED}.prompt.txt"
-  cat > "$REPAIR_PROMPT" <<REPAIR_EOF
+  if [[ "$ABLATION_NO_DIAG" == "1" ]]; then
+    REPAIR_NEXT_ACTION=$(_raw_feedback_summary)
+    cat > "$REPAIR_PROMPT" <<REPAIR_EOF
+CLOSED-LOOP REPAIR ROUND ${REPAIR_ROUNDS_USED}/${REPAIR_ROUNDS} (remaining budget: ${REMAIN}s)
+
+Authoritative full evaluation FAILED in this workspace.
+DO NOT restart from scratch. Preserve all already-passing cases.
+
+${REPAIR_NEXT_ACTION}
+
+Required steps:
+1. Read final-feedback.jsonl and your existing op_host/op_kernel/main.py.
+2. Fix the failing cases and re-verify ($([[ "$ABLATION_NO_FAST_ITER" == "1" ]] && echo "via kernel_eval.py full/smoke" || echo "via fast_iter.py build & run")).
+3. Sync solution.json with workspace sources, run \`python3 $REPO_ROOT/src/scripts/review_solution.py --task $WORKSPACE\`, and finish cleanly so the harness immediately runs authoritative full eval again.
+
+Do not modify definition.json or workload.jsonl. Do not ask questions.
+REPAIR_EOF
+  else
+    REPAIR_NEXT_ACTION=$(python3 "$REPO_ROOT/src/scripts/replay_full.py" \
+      --task "$WORKSPACE" --repo-root "$REPO_ROOT" --device "$DEVICE" --print-next-action 2>/dev/null || true)
+    REPAIR_KB_STEP=""
+    if [[ "$ABLATION_NO_KB" != "1" ]]; then
+      REPAIR_KB_STEP="
+2. Before editing op_host/op_kernel, run at least one targeted KB lookup relevant to the diagnosed bug and log it in research.md:
+   - python3 $REPO_ROOT/src/scripts/query_kb.py example \"$TASK_NAME\" --limit 6
+   - python3 $REPO_ROOT/src/scripts/query_kb.py symbol <StructOrAPI>
+   - python3 $REPO_ROOT/src/scripts/query_kb.py error <CodeOrMsg>"
+    fi
+    cat > "$REPAIR_PROMPT" <<REPAIR_EOF
 CLOSED-LOOP REPAIR ROUND ${REPAIR_ROUNDS_USED}/${REPAIR_ROUNDS} (remaining budget: ${REMAIN}s)
 
 Authoritative full evaluation FAILED and autonomous diagnosis has completed in this workspace.
@@ -824,17 +998,14 @@ DO NOT restart from scratch. Preserve all already-passing cases.
 ${REPAIR_NEXT_ACTION}
 
 Required steps (in order):
-1. Read analysis/diagnosis.md, analysis/failure-card.md, replay.json, task_card/reference.py, and task_card/kb_context.md FIRST.
-2. Before editing op_host/op_kernel, run at least one targeted KB lookup relevant to the diagnosed bug and log it in research.md:
-   - python3 $REPO_ROOT/src/scripts/query_kb.py example "$TASK_NAME" --limit 6
-   - python3 $REPO_ROOT/src/scripts/query_kb.py symbol <StructOrAPI>
-   - python3 $REPO_ROOT/src/scripts/query_kb.py error <CodeOrMsg>
+1. Read analysis/diagnosis.md, analysis/failure-card.md, replay.json$([[ "$ABLATION_NO_MULTISTAGE" != "1" ]] && echo ", task_card/reference.py")$([[ "$ABLATION_NO_KB" != "1" ]] && echo ", and task_card/kb_context.md") FIRST.${REPAIR_KB_STEP}
 3. Make ONE focused hypothesis-driven fix targeting ONLY the diagnosed root cause.
-4. Rebuild with \`python3 $REPO_ROOT/src/scripts/fast_iter.py build --task $WORKSPACE\` and execute STEP 1 -> STEP 2 -> STEP 3 above (do NOT skip straight to full suite before the target UUID passes).
+4. Rebuild and verify ($([[ "$ABLATION_NO_FAST_ITER" == "1" ]] && echo "via kernel_eval.py full/smoke" || echo "with \`python3 $REPO_ROOT/src/scripts/fast_iter.py build --task $WORKSPACE\` and execute STEP 1 -> STEP 2 -> STEP 3 above")).
 5. Sync solution.json with workspace sources, run \`python3 $REPO_ROOT/src/scripts/review_solution.py --task $WORKSPACE\`, and finish cleanly so the harness immediately runs authoritative full eval again.
 
 Do not modify definition.json or workload.jsonl. Do not ask questions.
 REPAIR_EOF
+  fi
 
   echo "starting in-budget repair round ${REPAIR_ROUNDS_USED}/${REPAIR_ROUNDS} (stage=${DIAG_STAGE:-unknown}, repair_budget=${REMAIN}s, reserve=${REPAIR_RESERVE}s)..." >> "$OUT/agent.log"
   REPAIR_START=$(date +%s)

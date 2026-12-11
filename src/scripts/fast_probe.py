@@ -945,11 +945,12 @@ def main() -> int:
                     except Exception as exc:  # noqa: BLE001
                         aliasing["isolated_check_error"] = f"{type(exc).__name__}: {exc}"[:200]
 
-            if status_str != "PASSED":
+            no_diag = os.environ.get("SEAM_ABLATION_NO_DIAG") == "1"
+            if status_str != "PASSED" and not no_diag:
                 raw_inputs = getattr(baseline, "inputs", None) if "baseline" in locals() else None
                 if isinstance(raw_inputs, (list, tuple)):
                     input_summary = summarize_int_inputs(list(raw_inputs), list(definition.inputs.keys())) or None
-            if status_str != "PASSED" and error_details is None and captured["tensors"] is not None and ref_tensors:
+            if status_str != "PASSED" and not no_diag and error_details is None and captured["tensors"] is not None and ref_tensors:
                 tol = getattr(workload, "tolerance", None)
                 atol = _tol_float(tol, "atol", "max_atol", default=1e-5)
                 rtol = _tol_float(tol, "rtol", "max_rtol", default=1e-5)

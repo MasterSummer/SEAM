@@ -86,6 +86,8 @@ def _load_query_kb():
 
 def lookup_build_kb_hints(build_output: str) -> dict:
     """Extract failing C++ symbols from build output and attach live CANN 8.3.RC1 signatures & fixes."""
+    if os.environ.get("SEAM_ABLATION_NO_KB") == "1" or os.environ.get("SEAM_DISABLE_KB_HINTS") == "1":
+        return {}
     raw_text = build_output or ""
     error_lines = [ln.strip() for ln in raw_text.splitlines() if "error:" in ln.lower()][:8]
     if not error_lines:
@@ -160,6 +162,8 @@ def lookup_run_kb_hints(
     stderr_text: str,
 ) -> dict:
     """Attach live CANN 8.3.RC1 troubleshooting card hints on runtime/timeout/NaN failures."""
+    if os.environ.get("SEAM_ABLATION_NO_KB") == "1" or os.environ.get("SEAM_DISABLE_KB_HINTS") == "1":
+        return {}
     if not failures:
         return {}
     blobs = [stderr_text[:4000]]
@@ -590,7 +594,8 @@ def select_suite(task: Path, all_workloads: list[dict], suite: str, limit: int, 
             try:
                 rdata = json.loads(replay.read_text(encoding="utf-8"))
                 wanted = [str(item) for item in (rdata.get("failed_uuids") or [])]
-                reg_wanted = [str(item) for item in (rdata.get("regression_uuids") or [])]
+                if os.environ.get("SEAM_ABLATION_NO_DIAG") != "1":
+                    reg_wanted = [str(item) for item in (rdata.get("regression_uuids") or [])]
             except (json.JSONDecodeError, OSError):
                 wanted, reg_wanted = [], []
         by_uuid = {str(item.get("uuid")): item for item in all_workloads}

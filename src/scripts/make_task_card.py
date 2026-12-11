@@ -440,7 +440,13 @@ def _active_input_names(workload: dict, definition: dict | None = None) -> set[s
     return active
 
 
-def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
+def make_card(
+    task: Path,
+    output: Path,
+    db_path: Path | None = None,
+    no_kb: bool = False,
+    no_reference_unfold: bool = False,
+) -> dict:
     definition = json.loads((task / "definition.json").read_text(encoding="utf-8"))
     workloads = load_workloads(task)
     output.mkdir(parents=True, exist_ok=True)
@@ -480,7 +486,11 @@ def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
 
     # Unfold reference & optional custom_inputs into clean, readable Python files so the agent
     # never has to parse escaped single-line JSON strings from definition.json.
-    write_reference_files(definition, output, fallback_name=task.name)
+    if no_reference_unfold:
+        (output / "reference.py").unlink(missing_ok=True)
+        (output / "custom_inputs.py").unlink(missing_ok=True)
+    else:
+        write_reference_files(definition, output, fallback_name=task.name)
 
     (output / "validation").mkdir(parents=True, exist_ok=True)
     (output / "cases.jsonl").write_text("", encoding="utf-8")
@@ -666,13 +676,17 @@ def make_card(task: Path, output: Path, db_path: Path | None = None) -> dict:
     (output / "checklist.md").write_text("\n".join(checklist), encoding="utf-8")
 
     # Preload task-specific KB context (cards + manifest + matched official examples & docs)
-    build_kb_context(
-        op_name,
-        boundary_profile,
-        output,
-        db_path=db_path,
-        reference_code=str(definition.get("reference") or ""),
-    )
+    if no_kb:
+        (output / "kb_context.md").unlink(missing_ok=True)
+        (output / "kb_hints.md").unlink(missing_ok=True)
+    else:
+        build_kb_context(
+            op_name,
+            boundary_profile,
+            output,
+            db_path=db_path,
+            reference_code=str(definition.get("reference") or ""),
+        )
 
     # Required local cases ordered in 4 tiers (smallest-to-largest):
     # Tier 1: tiny; Tier 2: small edge (empty/tail/non_last/dtype/scalar);
@@ -915,7 +929,11 @@ def main() -> int:
     parser.add_argument("--kb-db", default="")
     parser.add_argument("--refresh-kb-only", action="store_true", help="only refresh task_card/kb_context.md, kb_hints.md, and reference.py")
     parser.add_argument("--upgrade-if-stale", action="store_true", help="refresh KB/reference, and rebuild legacy task_card if missing current schema columns (preserving custom validation hooks)")
+    parser.add_argument("--no-kb", action="store_true", help="ablation: skip generating kb_context.md and kb_hints.md")
+    parser.add_argument("--no-reference-unfold", action="store_true", help="ablation: skip unfolding reference.py and custom_inputs.py")
     args = parser.parse_args()
+    no_kb = bool(args.no_kb or os.environ.get("SEAM_ABLATION_NO_KB") == "1")
+    no_ref_unfold = bool(args.no_reference_unfold or os.environ.get("SEAM_ABLATION_NO_MULTISTAGE") == "1")
     task = Path(args.task).expanduser().resolve()
     output = Path(args.output).expanduser().resolve() if args.output else task / "task_card"
     db_path = Path(args.kb_db).expanduser().resolve() if args.kb_db else None
@@ -926,7 +944,7 @@ def main() -> int:
             hp = output / "validation" / hook_name
             if hp.is_file():
                 saved_hooks[hook_name] = hp.read_text(encoding="utf-8")
-        metadata = make_card(task, output, db_path=db_path)
+        metadata = make_card(task, output, db_path=db_path, no_kb=no_kb, no_reference_unfold=no_ref_unfold)
         for hook_name, content in saved_hooks.items():
             hp = output / "validation" / hook_name
             generated = hp.read_text(encoding="utf-8") if hp.is_file() else ""
@@ -939,17 +957,27 @@ def main() -> int:
         op_name = str(definition.get("name") or task.name)
         bp_path = output / "boundary_profile.json"
         boundary_profile = json.loads(bp_path.read_text(encoding="utf-8")) if bp_path.is_file() else {}
-        ref_written = write_reference_files(definition, output, fallback_name=task.name)
-        info = build_kb_context(
-            op_name,
-            boundary_profile,
-            output,
-            db_path=db_path,
-            reference_code=str(definition.get("reference") or ""),
-        )
+        if no_ref_unfold:
+            (output / "reference.py").unlink(missing_ok=True)
+            (output / "custom_inputs.py").unlink(missing_ok=True)
+            ref_written: dict[str, Any] = {"reference_unfolded": False}
+        else:
+            ref_written = write_reference_files(definition, output, fallback_name=task.name)
+        if no_kb:
+            (output / "kb_context.md").unlink(missing_ok=True)
+            (output / "kb_hints.md").unlink(missing_ok=True)
+            info: dict[str, Any] = {"kb_disabled": True}
+        else:
+            info = build_kb_context(
+                op_name,
+                boundary_profile,
+                output,
+                db_path=db_path,
+                reference_code=str(definition.get("reference") or ""),
+            )
         print(json.dumps({"status": "success", "upgraded": False, "output": str(output), **ref_written, **info}, ensure_ascii=False))
         return 0
-    metadata = make_card(task, output, db_path=db_path)
+    metadata = make_card(task, output, db_path=db_path, no_kb=no_kb, no_reference_unfold=no_ref_unfold)
     print(json.dumps({"status": "success", "output": str(output), **metadata}, ensure_ascii=False))
     return 0
 

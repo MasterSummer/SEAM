@@ -429,6 +429,8 @@ def _extract_build_symbols(build_error: dict) -> list[str]:
 
 def lookup_kb_hints(klass: str, build_error: dict, runtime_info: dict, sanitizer_info: dict) -> dict:
     """Auto-query local Ascend C 8.3.RC1 KB for exact symbol defs (E0) or error cards (E1)."""
+    if os.environ.get("SEAM_ABLATION_NO_KB") == "1" or os.environ.get("SEAM_DISABLE_KB_HINTS") == "1":
+        return {}
     kb_script = Path(__file__).with_name("query_kb.py")
     if not kb_script.is_file():
         return {}
