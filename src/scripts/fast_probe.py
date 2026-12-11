@@ -23,13 +23,28 @@ try:
     from npu_kernelbench.data.workload import ToleranceSpec, Workload
     from npu_kernelbench.evaluator.default import DefaultEvaluator, _run_reference
     from npu_kernelbench.evaluator.evaluator import BaselineHandle
-    from npu_kernelbench.evaluator.generator import gen_inputs as _official_gen_inputs
-    from npu_kernelbench.evaluator.correctness import resolve_max_error_cap as _official_resolve_cap
-    from npu_kernelbench.evaluator.correctness import resolve_tolerance as _official_resolve_tol
 except ImportError:
     BenchmarkConfig = Definition = Solution = ToleranceSpec = Workload = None  # type: ignore[assignment]
-    DefaultEvaluator = _run_reference = BaselineHandle = _official_gen_inputs = None  # type: ignore[assignment]
-    _official_resolve_cap = _official_resolve_tol = None  # type: ignore[assignment]
+    DefaultEvaluator = _run_reference = BaselineHandle = None  # type: ignore[assignment]
+
+try:
+    from npu_kernelbench.evaluator.generator import gen_inputs as _official_gen_inputs
+except ImportError:
+    _official_gen_inputs = None  # type: ignore[assignment]
+
+try:
+    from npu_kernelbench.data.workload import (
+        resolve_max_error_cap as _official_resolve_cap,
+        resolve_tolerance as _official_resolve_tol,
+    )
+except ImportError:
+    try:
+        from npu_kernelbench.evaluator.correctness import (
+            resolve_max_error_cap as _official_resolve_cap,
+            resolve_tolerance as _official_resolve_tol,
+        )
+    except ImportError:
+        _official_resolve_cap = _official_resolve_tol = None  # type: ignore[assignment]
 
 
 INPUT_GEN_TB_MARKERS = (
