@@ -10,11 +10,13 @@ from .base import (
 )
 from .pypto import PyPTOTrack
 from .tilelang import TileLangTrack
+from .triton import TritonTrack
 
 _TRACKS: dict[str, type[TrackSpec]] = {
     "ascendc": AscendCTrack,
     "tilelang": TileLangTrack,
     "pypto": PyPTOTrack,
+    "triton": TritonTrack,
 }
 
 
@@ -33,6 +35,7 @@ __all__ = [
     "AscendCTrack",
     "TileLangTrack",
     "PyPTOTrack",
+    "TritonTrack",
     "normalize_track_name",
     "get_track",
 ]

@@ -50,7 +50,7 @@ Options:
   --npu-pool CARDS           Comma-separated NPU pool when --device auto (default SEAM_NPU_POOL or 0..7)
   --build-jobs N             Default cmake --build -j parallelism (exported as SEAM_BUILD_JOBS)
   --benchmark NAME           Benchmark suite: npu_kernelbench (default) or cann_bench
-  --track NAME               Implementation track: ascendc (default), tilelang, or pypto
+  --track NAME               Implementation track: ascendc (default), tilelang, pypto, or triton
   --perf-mode MODE           Perf phase: off, eval_only, or optimize (auto: off for npu_kernelbench, eval_only for cann_bench)
   -h, --help
 USAGE
@@ -141,7 +141,8 @@ case "$TRACK" in
   ascendc|ascend_c|ascend-c) TRACK="ascendc" ;;
   tilelang|tilelang_ascend|tilelang-ascend) TRACK="tilelang" ;;
   pypto|pto) TRACK="pypto" ;;
-  *) echo "unknown --track: $TRACK (valid: ascendc, tilelang, pypto)" >&2; exit 2 ;;
+  triton|triton_ascend|triton-ascend) TRACK="triton" ;;
+  *) echo "unknown --track: $TRACK (valid: ascendc, tilelang, pypto, triton)" >&2; exit 2 ;;
 esac
 if [[ -z "$PERF_MODE" ]]; then
   if [[ "$BENCHMARK" == "cann_bench" ]]; then

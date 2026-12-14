@@ -122,6 +122,7 @@ def test_normalization_and_registry():
     assert normalize_track_name("ascend-c") == "ascendc"
     assert normalize_track_name("tilelang-ascend") == "tilelang"
     assert normalize_track_name("pto") == "pypto"
+    assert normalize_track_name("triton-ascend") == "triton"
     assert normalize_perf_mode("", "npu_kernelbench") == "off"
     assert normalize_perf_mode("", "cann_bench") == "eval_only"
     assert normalize_perf_mode("optimize", "cann_bench") == "optimize"
@@ -131,6 +132,7 @@ def test_normalization_and_registry():
     assert get_track("ascendc").name == "ascendc"
     assert get_track("tilelang").name == "tilelang"
     assert get_track("pypto").name == "pypto"
+    assert get_track("triton").name == "triton"
 
     with pytest.raises(ValueError):
         normalize_benchmark_name("unknown_bench")
@@ -157,7 +159,7 @@ def test_cann_bench_discover_load_and_task_card_for_all_tracks(tmp_path: Path):
     assert len(task.cases) == 3
     assert "torch.exp" in task.reference_code
 
-    for track in ("ascendc", "tilelang", "pypto"):
+    for track in ("ascendc", "tilelang", "pypto", "triton"):
         card_dir = tmp_path / f"card_{track}"
         info = adapter.build_task_card(task, card_dir, track=track)
         assert info["track"] == track
@@ -313,8 +315,26 @@ def test_track_static_audits_and_review_solution_cli(tmp_path: Path):
     assert audit_pto_ok.critical == []
     assert audit_pto_ok.warnings == []
 
+    # 4. Triton track: missing @triton.jit fails critically; clean kernel passes; wrapper math warns
+    ws_tr = tmp_path / "ws_triton"
+    ws_tr.mkdir()
+    (ws_tr / "exp_tr.py").write_text("import torch\ndef run(x):\n    return torch.exp(x)\n", encoding="utf-8")
+    audit_tr_bad = get_track("triton").static_audit(ws_tr, benchmark="cann_bench")
+    assert any("Triton" in c for c in audit_tr_bad.critical)
+    assert any("torch.exp" in w for w in audit_tr_bad.warnings)
 
-@pytest.mark.parametrize("track", ["ascendc", "tilelang", "pypto"])
+    (ws_tr / "exp_tr.py").write_text(
+        "import torch\nimport triton\nimport triton.language as tl\n\n"
+        "@triton.jit\ndef exp_kernel(x_ptr, y_ptr, n, BLOCK: tl.constexpr):\n    pid = tl.program_id(0)\n\n"
+        "def run(x):\n    y = torch.empty_like(x)\n    exp_kernel[(1,)](x, y, x.numel(), BLOCK=256)\n    return y\n",
+        encoding="utf-8",
+    )
+    audit_tr_ok = get_track("triton").static_audit(ws_tr, benchmark="cann_bench")
+    assert audit_tr_ok.critical == []
+    assert audit_tr_ok.warnings == []
+
+
+@pytest.mark.parametrize("track", ["ascendc", "tilelang", "pypto", "triton"])
 def test_run_operator_agent_cann_bench_eval_only_smoke(tmp_path: Path, track: str):
     bench_root, l1_task = _make_mock_cann_bench(tmp_path, eval_behavior="pass")
     out_dir = tmp_path / f"run_{track}"
@@ -327,8 +347,10 @@ def test_run_operator_agent_cann_bench_eval_only_smoke(tmp_path: Path, track: st
         (ws / "op_kernel" / "exp.cpp").write_text("extern \"C\" __global__ void exp_op() {}\n", encoding="utf-8")
     elif track == "tilelang":
         (ws / "exp_tl.py").write_text("import tilelang.language as T\n@T.prim_func\ndef k(): pass\n", encoding="utf-8")
-    else:
+    elif track == "pypto":
         (ws / "exp_pto.py").write_text("import pypto\n@pypto.kernel\ndef k(): pass\n", encoding="utf-8")
+    else:
+        (ws / "exp_tr.py").write_text("import triton\n@triton.jit\ndef k(): pass\n", encoding="utf-8")
 
     env = os.environ.copy()
     env["SEAM_SKIP_KB_BUILD"] = "1"

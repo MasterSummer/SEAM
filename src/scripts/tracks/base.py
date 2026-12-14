@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
 
-VALID_TRACKS = ("ascendc", "tilelang", "pypto")
+VALID_TRACKS = ("ascendc", "tilelang", "pypto", "triton")
 
 _TRACK_ALIASES = {
     "ascendc": "ascendc",
@@ -17,6 +17,9 @@ _TRACK_ALIASES = {
     "tilelang-ascend": "tilelang",
     "pypto": "pypto",
     "pto": "pypto",
+    "triton": "triton",
+    "triton_ascend": "triton",
+    "triton-ascend": "triton",
 }
 
 REPO_ROOT = Path(__file__).resolve().parents[3]

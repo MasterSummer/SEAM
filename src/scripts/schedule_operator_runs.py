@@ -408,7 +408,7 @@ def main() -> int:
     parser.add_argument("--benchmark", default=os.environ.get("SEAM_BENCHMARK", "npu_kernelbench"),
                         help="benchmark suite: npu_kernelbench (default) or cann_bench")
     parser.add_argument("--track", default=os.environ.get("SEAM_TRACK", "ascendc"),
-                        help="implementation track: ascendc (default), tilelang, or pypto")
+                        help="implementation track: ascendc (default), tilelang, pypto, or triton")
     parser.add_argument("--perf-mode", default=os.environ.get("SEAM_PERF_MODE", ""),
                         help="performance mode: off, eval_only, or optimize (default: off for npu_kernelbench, eval_only for cann_bench)")
     parser.add_argument("--python", default=os.environ.get("FAST_PYTHON", sys.executable))
