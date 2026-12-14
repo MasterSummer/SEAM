@@ -651,6 +651,13 @@ def main() -> int:
     p_ex.add_argument("--limit", type=int, default=8)
 
     args = parser.parse_args()
+    if os.environ.get("SEAM_ABLATION_NO_KB") == "1":
+        disabled = {"disabled": True, "reason": "SEAM_ABLATION_NO_KB=1"}
+        if args.json:
+            print(json.dumps(disabled, ensure_ascii=False, indent=2))
+        else:
+            print("KB disabled (SEAM_ABLATION_NO_KB=1)")
+        return 0
     db_path = Path(args.db).expanduser().resolve()
 
     if args.command == "cards":

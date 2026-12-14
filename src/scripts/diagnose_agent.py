@@ -272,6 +272,34 @@ def _run_dsh_diagnostic(
         f"    provider: {provider}\n"
         f"    model: {model}\n"
     )
+    no_kb = os.environ.get("SEAM_ABLATION_NO_KB") == "1"
+    kb_artifact_line = (
+        ""
+        if no_kb
+        else f"- {task / 'task_card' / 'kb_context.md'} (if exists — preloaded CANN 8.3.RC1 cards & official operator examples)\n"
+    )
+    cards_section = (
+        ""
+        if no_kb
+        else (
+            "Troubleshooting reference cards (read only the relevant card if needed):\n"
+            f"- Runtime/timeout/deadlock: {cards_dir / '04_sync_and_mix_core.md'} and {cards_dir / '06_error_codes_and_sanitizer.md'}\n"
+            f"- Numerics/tail/layout/NaN: {cards_dir / '02_datacopy_tail_alignment.md'} and {cards_dir / '07_general_coding_patterns.md'}\n"
+            f"- Matmul/HF32/Split-K: {cards_dir / '05_matmul_hf32_fp32_splitk.md'}\n\n"
+        )
+    )
+    kb_rule_lines = (
+        ""
+        if no_kb
+        else (
+            "   - local CANN 8.3.RC1 Knowledge Base lookup (exact local header signatures, error codes, T0/T1 cards, official CANN docs & operator examples — use instead of grepping the whole include tree):\n"
+            f"     `python {HERE / 'query_kb.py'} symbol <StructOrAPI>`\n"
+            f"     `python {HERE / 'query_kb.py'} error <CodeOrMsg>`\n"
+            f"     `python {HERE / 'query_kb.py'} search \"<keywords>\"`\n"
+            f"     `python {HERE / 'query_kb.py'} example \"<op_or_api>\"`\n"
+        )
+    )
+
     prompt = f"""You are a Diagnostic Subagent (read-only on operator sources) for an Ascend C KernelBench task.
 Your ONLY job is to diagnose the root cause of the current failure with concrete evidence and write `{diag_json}`.
 
@@ -285,16 +313,10 @@ Start by reading these lab-sheet artifacts:
 - {out_dir / 'sanitizer.json'} (if exists — contains mssanitizer memcheck/synccheck findings)
 - {task / 'task_card' / 'reference.py'} (if exists — clean unfolded PyTorch reference spec)
 - {task / 'task_card' / 'boundary_profile.json'} (if exists)
-- {task / 'task_card' / 'kb_context.md'} (if exists — preloaded CANN 8.3.RC1 cards & official operator examples)
-- {task / 'task_card' / 'reference_audit.md'} (if exists)
+{kb_artifact_line}- {task / 'task_card' / 'reference_audit.md'} (if exists)
 - {task / 'fast_eval' / 'plog'} (isolated CANN hardware error logs, if present)
 
-Troubleshooting reference cards (read only the relevant card if needed):
-- Runtime/timeout/deadlock: {cards_dir / '04_sync_and_mix_core.md'} and {cards_dir / '06_error_codes_and_sanitizer.md'}
-- Numerics/tail/layout/NaN: {cards_dir / '02_datacopy_tail_alignment.md'} and {cards_dir / '07_general_coding_patterns.md'}
-- Matmul/HF32/Split-K: {cards_dir / '05_matmul_hf32_fp32_splitk.md'}
-
-Rules (STRICT):
+{cards_section}Rules (STRICT):
 1. NEVER modify op_host/, op_kernel/, main.py, solution.json, definition.json, or workload.jsonl.
 2. NEVER run `kernel_eval.py full`.
 3. You MAY read source/log/plog files and run fast isolated diagnostic commands via bash:
@@ -302,12 +324,7 @@ Rules (STRICT):
      `python {HERE / 'fast_iter.py'} run --task {task} --workloads <uuid> --limit 1 --device {device} --timeout 90 --isolate`
    - on-demand Ascend mssanitizer (memcheck for GM/UB OOB & alignment; synccheck/racecheck for deadlocks/races; initcheck for uninitialized UB/GM reads / NaN):
      `python {HERE / 'run_sanitizer.py'} --task {task} --uuid <uuid> --tool memcheck|synccheck|racecheck|initcheck --device {device} --timeout 180`
-   - local CANN 8.3.RC1 Knowledge Base lookup (exact local header signatures, error codes, T0/T1 cards, official CANN docs & operator examples — use instead of grepping the whole include tree):
-     `python {HERE / 'query_kb.py'} symbol <StructOrAPI>`
-     `python {HERE / 'query_kb.py'} error <CodeOrMsg>`
-     `python {HERE / 'query_kb.py'} search "<keywords>"`
-     `python {HERE / 'query_kb.py'} example "<op_or_api>"`
-   - tiny vs failing case comparison, or inspecting stderr/plog/source lines.
+{kb_rule_lines}   - tiny vs failing case comparison, or inspecting stderr/plog/source lines.
 4. Separate KNOWN facts, UNKNOWN hypotheses, and REJECTED hypotheses. Do not guess without evidence.
 5. Write valid JSON to `{diag_json}` matching this exact schema:
 {{

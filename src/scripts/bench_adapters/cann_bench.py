@@ -125,13 +125,30 @@ def _find_first_existing(base: Path, names: tuple[str, ...]) -> Path | None:
 
 
 def _extract_shape_and_dtype(raw_case: dict[str, Any]) -> tuple[str, str]:
-    dtype = str(
+    raw_dtype = (
         raw_case.get("dtype")
         or raw_case.get("data_type")
         or raw_case.get("input_dtype")
         or ""
     )
-    shape = raw_case.get("shape") or raw_case.get("shapes") or raw_case.get("input_shape")
+    if isinstance(raw_dtype, str) and raw_dtype.strip().startswith("["):
+        try:
+            raw_dtype = json.loads(raw_dtype)
+        except json.JSONDecodeError:
+            pass
+    if isinstance(raw_dtype, list):
+        seen_dt: list[str] = []
+        for x in raw_dtype:
+            s = str(x).strip()
+            if s and s not in seen_dt:
+                seen_dt.append(s)
+        dtype = ",".join(seen_dt)
+    else:
+        dtype = str(raw_dtype).strip()
+
+    shape = raw_case.get("input_shape")
+    if shape is None:
+        shape = raw_case.get("shape") or raw_case.get("shapes")
     if isinstance(shape, (list, dict)):
         shape_str = json.dumps(shape, ensure_ascii=False)
     elif shape is not None:
@@ -252,10 +269,14 @@ def parse_cann_bench_report(
     raw_compile = data.get("compile_ok")
     if raw_compile is None:
         c_status = str(data.get("compile_status") or data.get("build_status") or "").lower()
+        comp_score = _extract_float(data, "compile_runtime_score", "compilation_score")
+        comp_fails = int(data.get("compile_runtime_fail_cases") or 0)
         if c_status in {"pass", "passed", "ok", "success", "succeeded"}:
             compile_ok = True
         elif c_status in {"fail", "failed", "error", "compile_error", "build_error"}:
             compile_ok = False
+        elif comp_score is not None:
+            compile_ok = not (comp_score <= 0.0 and (comp_fails > 0 or int(data.get("passed_cases") or 0) == 0))
         else:
             compile_ok = not bool(
                 re.search(r"(?:compile|build)\s+(?:failed|error)|CMake Error|error:\s+no matching", combined_logs, re.I)
@@ -268,6 +289,8 @@ def parse_cann_bench_report(
     total = 0
     tested_ids: list[str] = []
     failed_cases: list[dict[str, Any]] = []
+    case_elapsed_us: list[float] = []
+    case_perf_msgs: list[str] = []
     if isinstance(raw_cases, list) and raw_cases:
         total = len(raw_cases)
         for idx, item in enumerate(raw_cases):
@@ -277,6 +300,12 @@ def parse_cann_bench_report(
             tested_ids.append(cid)
             st = str(item.get("status") or "").lower()
             is_ok = item.get("passed") if isinstance(item.get("passed"), bool) else (st in {"pass", "passed", "ok", "success"})
+            el = _extract_float(item, "elapsed_us", "latency_us", "mean_us")
+            if el is not None and el > 0:
+                case_elapsed_us.append(el)
+            pmsg = str(item.get("performance_error_msg") or "").strip()
+            if pmsg and pmsg not in case_perf_msgs:
+                case_perf_msgs.append(pmsg)
             if is_ok:
                 passed += 1
             else:
@@ -288,7 +317,7 @@ def parse_cann_bench_report(
                         "max_abs_err": item.get("max_abs_err", item.get("max_abs_error")),
                         "max_rel_err": item.get("max_rel_err", item.get("max_rel_error")),
                         "max_ulp": item.get("max_ulp", item.get("ulp_error")),
-                        "message": str(item.get("message") or item.get("error") or ""),
+                        "message": str(item.get("error_msg") or item.get("message") or item.get("error") or ""),
                     }
                 )
     else:
@@ -309,14 +338,37 @@ def parse_cann_bench_report(
         hints = [str(x) for x in hints_raw if str(x).strip()]
     else:
         hints = []
+    for pm in case_perf_msgs:
+        if pm not in hints:
+            hints.append(pm)
+
+    latency_us = _extract_float(perf_blob, "latency_us", "mean_us", "avg_us", "kernel_time_us", "elapsed_us")
+    if latency_us is None and case_elapsed_us:
+        latency_us = round(sum(case_elapsed_us) / len(case_elapsed_us), 4)
+
+    # Only populate hap_score / speedup from official OperatorReport when perf was actually collected
+    # (or explicitly present in nested performance/perf dict).
+    has_perf_evidence = (
+        perf_blob is not data
+        or bool(case_elapsed_us)
+        or mode == "perf"
+        or any(k in perf_blob for k in ("hap_score", "hap", "HAP", "latency_us", "mean_us"))
+    )
+    perf_score_val = _extract_float(perf_blob, "hap_score", "hap", "HAP", "performance_score") if has_perf_evidence else None
+    speedup_val = _extract_float(perf_blob, "speedup", "speedup_vs_ref", "avg_speedup") if has_perf_evidence else None
+    raw_perf_meta: dict[str, Any] = dict(perf_blob) if perf_blob is not data else {}
+    for k in ("score", "compilation_score", "compile_runtime_score", "function_score", "performance_score"):
+        if k in data and k not in raw_perf_meta:
+            raw_perf_meta[k] = data[k]
+
     perf = PerfMetrics(
-        latency_us=_extract_float(perf_blob, "latency_us", "mean_us", "avg_us", "kernel_time_us"),
+        latency_us=latency_us,
         reference_us=_extract_float(perf_blob, "reference_us", "golden_us", "baseline_us"),
         roofline_us=_extract_float(perf_blob, "roofline_us", "hardware_bound_us", "theoretical_us"),
-        hap_score=_extract_float(perf_blob, "hap_score", "hap", "HAP"),
-        speedup=_extract_float(perf_blob, "speedup", "speedup_vs_ref"),
+        hap_score=perf_score_val,
+        speedup=speedup_val,
         bottleneck_hints=hints,
-        raw=dict(perf_blob) if perf_blob is not data else {},
+        raw=raw_perf_meta,
     )
 
     if returncode == 124:
@@ -436,7 +488,14 @@ class CannBenchAdapter(BenchmarkAdapter):
                     )
 
         level = task_dir.parent.name if task_dir.parent.name.startswith("level") else "unknown"
-        op_name = str(proto.get("name") or proto.get("op_name") or task_dir.name)
+        op_section = proto.get("operator") if isinstance(proto.get("operator"), dict) else proto
+        op_name = str(
+            op_section.get("name")
+            or op_section.get("op_name")
+            or proto.get("name")
+            or proto.get("op_name")
+            or task_dir.name
+        )
         return CanonicalTask(
             benchmark=self.name,
             level=level,
@@ -451,6 +510,8 @@ class CannBenchAdapter(BenchmarkAdapter):
                 "proto_file": proto_file.name if proto_file else "",
                 "golden_file": golden_file.name if golden_file else "",
                 "cases_file": cases_file.name if cases_file else "",
+                "schema": str(op_section.get("schema") or ""),
+                "difficulty": str(op_section.get("difficulty") or ""),
             },
         )
 
@@ -578,24 +639,13 @@ class CannBenchAdapter(BenchmarkAdapter):
         cand_id = _candidate_fingerprint(workspace, track)
 
         eval_dir = workspace / ("fast_eval" if mode == "fast" else "evaluations")
-        eval_dir.mkdir(parents=True, exist_ok=True)
-        report_json = eval_dir / f"cann_bench_{mode}_report.json"
+        reports_dir = eval_dir / f"reports_{mode}"
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        report_json = reports_dir / f"cann_bench_{mode}_report.json"
 
         source_dir = workspace / "submission" if (workspace / "submission").is_dir() else workspace
-        cmd = [
-            "bash",
-            str(eval_script),
-            "--source-dir", str(source_dir),
-            "--operator", op_name,
-        ]
-        if case_ids:
-            for cid in case_ids:
-                cmd += ["--case-id", str(cid)]
-        if not with_perf:
-            cmd.append("--no-perf")
-        extra_args = os.environ.get("SEAM_CANN_BENCH_EXTRA_ARGS", "").strip()
-        if extra_args:
-            cmd.extend(extra_args.split())
+        per_proc_timeout = max(30, min(timeout, int(os.environ.get("SEAM_WORKLOAD_TIMEOUT", "300") or "300")))
+        build_timeout = max(60, int(os.environ.get("SEAM_COMPILE_TIMEOUT", "600") or "600"))
 
         if not eval_script.is_file():
             res = EvalResult(
@@ -616,10 +666,45 @@ class CannBenchAdapter(BenchmarkAdapter):
 
         started = time.time()
         with npu_lease(device, kind="fast" if mode == "fast" else "full") as leased_dev:
+            cmd = [
+                "bash",
+                str(eval_script),
+                "--source-dir", str(source_dir),
+                "--operator", op_name,
+                "--device", "npu",
+                "--device-id", str(leased_dev),
+                "--reports-dir", str(reports_dir),
+                "--processes-per-card", "1",
+                "--timeout-per-process", str(per_proc_timeout),
+                "--build-timeout", str(build_timeout),
+            ]
+            if case_ids:
+                if len(case_ids) == 1:
+                    cmd += ["--case-id", str(case_ids[0])]
+                else:
+                    # Prefer official --case-id-range a-b so all selected fast cases run in one build.
+                    try:
+                        nums = sorted(int(str(c)) for c in case_ids)
+                        cmd += ["--case-id-range", f"{nums[0]}-{nums[-1]}"]
+                    except ValueError:
+                        cmd += ["--case-id", str(case_ids[0])]
+            if not with_perf:
+                cmd.append("--no-perf")
+            extra_args = os.environ.get("SEAM_CANN_BENCH_EXTRA_ARGS", "").strip()
+            if extra_args:
+                cmd.extend(extra_args.split())
+
             env = os.environ.copy()
             env["ASCEND_RT_VISIBLE_DEVICES"] = str(leased_dev)
             env["SEAM_CANN_BENCH_TRACK"] = track
             env["SEAM_CANN_BENCH_REPORT_OUT"] = str(report_json)
+            # Optional isolated per-card venv prevents concurrent --source-dir wheel uninstall races.
+            venv_override = os.environ.get("SEAM_CANN_BENCH_VENV", "").strip()
+            venv_base = os.environ.get("SEAM_CANN_BENCH_VENV_BASE", "").strip()
+            venv_path = Path(venv_override) if venv_override else (Path(venv_base) / f"card_{leased_dev}" if venv_base else None)
+            if venv_path and (venv_path / "bin").is_dir():
+                env["VIRTUAL_ENV"] = str(venv_path)
+                env["PATH"] = f"{venv_path / 'bin'}:{env.get('PATH', '')}"
             rc, stdout, stderr, timed_out = run_with_pg_timeout(
                 cmd,
                 timeout=timeout,
@@ -630,13 +715,22 @@ class CannBenchAdapter(BenchmarkAdapter):
                 rc = 124
         dur = time.time() - started
 
-        # Locate JSON report produced either at SEAM_CANN_BENCH_REPORT_OUT or stdout path hint
+        # Locate newest JSON report under --reports-dir (or stdout path hint) produced during this run
         parsed_json: dict[str, Any] | None = None
         actual_report = ""
-        candidate_reports = [report_json]
+        candidate_reports: list[Path] = []
+        if reports_dir.is_dir():
+            fresh = sorted(
+                (p for p in reports_dir.rglob("*.json") if p.is_file() and p.stat().st_mtime >= started - 2.0),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            candidate_reports.extend(fresh)
+        if report_json not in candidate_reports:
+            candidate_reports.append(report_json)
         for match in re.findall(r"(/[^\s\"']+\.json)", stdout + "\n" + stderr):
             p = Path(match)
-            if p.is_file():
+            if p.is_file() and p not in candidate_reports:
                 candidate_reports.append(p)
         for rp in candidate_reports:
             if rp.is_file():
@@ -707,10 +801,17 @@ class CannBenchAdapter(BenchmarkAdapter):
     ) -> EvalResult:
         selected_ids = list(case_ids) if case_ids else []
         if not selected_ids:
-            req_csv = Path(workspace) / "task_card" / "required_cases.csv"
-            if req_csv.is_file():
-                with req_csv.open(newline="", encoding="utf-8") as fh:
-                    selected_ids = [r["uuid"] for r in csv.DictReader(fh) if r.get("uuid")][:8]
+            # Default fast gate: run cases 1-5 in one build via --case-id-range 1-5
+            # (or fall back to required_cases.csv when case IDs are non-numeric).
+            task_meta = self.load_task(Path(workspace))
+            numeric_ids = [c.case_id for c in task_meta.cases if str(c.case_id).isdigit()]
+            if numeric_ids:
+                selected_ids = numeric_ids[:5]
+            else:
+                req_csv = Path(workspace) / "task_card" / "required_cases.csv"
+                if req_csv.is_file():
+                    with req_csv.open(newline="", encoding="utf-8") as fh:
+                        selected_ids = [r["uuid"] for r in csv.DictReader(fh) if r.get("uuid")][:5]
         return self._run_eval_script(
             workspace,
             bench_root=bench_root,

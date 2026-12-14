@@ -34,17 +34,22 @@ def _make_mock_cann_bench(tmp_path: Path, *, eval_behavior: str = "pass") -> tup
 
     (l1_task / "desc.md").write_text("# Exp\nCompute element-wise exp(x).\n", encoding="utf-8")
     (l1_task / "proto.yaml").write_text(
-        "name: Exp\nlevel: level1\ndtypes: [float16, float32]\n",
+        "operator:\n"
+        "  name: Exp\n"
+        "  category: Elementwise\n"
+        "  difficulty: L1\n"
+        "  schema: exp(Tensor x, float base=-1.0) -> Tensor y\n",
         encoding="utf-8",
     )
     (l1_task / "golden.py").write_text(
-        "import torch\n\ndef golden(x):\n    return torch.exp(x)\n",
+        "import torch\n\ndef exp(x, base=-1.0, scale=1.0, shift=0.0):\n    return torch.exp(x)\n",
         encoding="utf-8",
     )
     (l1_task / "cases.yaml").write_text(
-        "- case_id: c0\n  shape: [16, 16]\n  dtype: float16\n"
-        "- case_id: c1\n  shape: [256, 256]\n  dtype: float32\n"
-        "- case_id: c2\n  shape: [1024, 2048]\n  dtype: float16\n",
+        "cases:\n"
+        "- operator: Exp\n  case_id: 1\n  input_shape: [[16, 16]]\n  dtype: [float16]\n"
+        "- operator: Exp\n  case_id: 2\n  input_shape: [[256, 256]]\n  dtype: [float32]\n"
+        "- operator: Exp\n  case_id: 3\n  input_shape: [[1024, 2048]]\n  dtype: [bfloat16]\n",
         encoding="utf-8",
     )
 
@@ -63,49 +68,74 @@ def _make_mock_cann_bench(tmp_path: Path, *, eval_behavior: str = "pass") -> tup
         f"""#!/usr/bin/env bash
 set -euo pipefail
 if [[ "${{1:-}}" == "--help" ]]; then
-  echo "Usage: run_evaluation.sh --source-dir DIR --operator OP [--case-id ID] [--no-perf]"
+  echo "Usage: run_evaluation.sh --source-dir DIR --operator OP --device npu --device-id N --reports-dir DIR [--case-id ID | --case-id-range A-B] [--no-perf]"
   exit 0
 fi
 HAS_NO_PERF=0
-ARGS_LOG="${{SEAM_CANN_BENCH_REPORT_OUT:-/tmp/mock_report.json}}.args"
-printf '%s\\n' "$@" > "$ARGS_LOG"
+REPORTS_DIR=""
+prev=""
 for a in "$@"; do
   [[ "$a" == "--no-perf" ]] && HAS_NO_PERF=1
+  [[ "$prev" == "--reports-dir" ]] && REPORTS_DIR="$a"
+  prev="$a"
 done
-python3 - "${{SEAM_CANN_BENCH_REPORT_OUT:-}}" "$HAS_NO_PERF" "{eval_behavior}" <<'PY'
+mkdir -p "${{REPORTS_DIR:-/tmp}}"
+ARGS_LOG="${{REPORTS_DIR:-/tmp}}/mock_invoked.args"
+printf '%s\\n' "$@" > "$ARGS_LOG"
+REPORT_FILE="${{REPORTS_DIR:-/tmp}}/eval_report_mock.json"
+python3 - "$REPORT_FILE" "$HAS_NO_PERF" "{eval_behavior}" <<'PY'
 import json, sys
 out_path, no_perf, behavior = sys.argv[1], sys.argv[2] == "1", sys.argv[3]
 if behavior == "pass":
     report = {{
-        "compile_ok": True,
-        "status": "passed",
-        "cases": [
-            {{"case_id": "c0", "status": "PASSED", "max_ulp": 0.5}},
-            {{"case_id": "c1", "status": "PASSED", "max_ulp": 1.0}},
+        "total_operators": 1,
+        "total_cases": 2,
+        "passed_cases": 2,
+        "failed_cases": 0,
+        "overall_score": 0.92 if not no_perf else 1.0,
+        "operators": [
+            {{
+                "total_cases": 2,
+                "passed_cases": 2,
+                "failed_cases": 0,
+                "pass_rate": 1.0,
+                "avg_speedup": 0.0 if no_perf else 1.60,
+                "score": 0.92 if not no_perf else 1.0,
+                "compilation_score": 1.0,
+                "compile_runtime_score": 1.0,
+                "compile_runtime_fail_cases": 0,
+                "function_score": 1.0,
+                "performance_score": 0.0 if no_perf else 0.734,
+                "cases": [
+                    {{"operator": "Exp", "case_id": "1", "status": "success", "elapsed_us": None if no_perf else 40.0, "error_msg": None}},
+                    {{"operator": "Exp", "case_id": "2", "status": "success", "elapsed_us": None if no_perf else 45.0, "error_msg": None}},
+                ],
+            }}
         ],
     }}
-    if not no_perf:
-        report["performance"] = {{
-            "latency_us": 42.5,
-            "reference_us": 68.0,
-            "roofline_us": 31.2,
-            "hap_score": 0.734,
-            "speedup": 1.60,
-            "bottleneck_hints": ["MTE2 memory bound on large shapes"],
-        }}
     rc = 0
 else:
     report = {{
-        "compile_ok": True,
-        "status": "failed",
-        "cases": [
-            {{"case_id": "c0", "status": "PASSED", "max_ulp": 0.5}},
-            {{"case_id": "c1", "status": "FAILED", "max_abs_err": 0.25, "max_ulp": 128}},
+        "total_operators": 1,
+        "total_cases": 2,
+        "passed_cases": 1,
+        "failed_cases": 1,
+        "operators": [
+            {{
+                "total_cases": 2,
+                "passed_cases": 1,
+                "failed_cases": 1,
+                "compilation_score": 1.0,
+                "compile_runtime_score": 1.0,
+                "cases": [
+                    {{"operator": "Exp", "case_id": "1", "status": "success", "elapsed_us": None}},
+                    {{"operator": "Exp", "case_id": "2", "status": "failed", "elapsed_us": None, "error_msg": "ULP mismatch"}},
+                ],
+            }}
         ],
     }}
     rc = 1
-if out_path:
-    open(out_path, "w", encoding="utf-8").write(json.dumps(report))
+open(out_path, "w", encoding="utf-8").write(json.dumps(report))
 print(json.dumps(report))
 raise SystemExit(rc)
 PY
@@ -243,17 +273,21 @@ def test_cann_bench_fast_full_and_perf_eval_mock(tmp_path: Path):
     r_fast = adapter.fast_eval(ws, bench_root=bench_root, track="ascendc", device="0", feedback_path=fb_fast)
     assert r_fast.operator_passed is True
     assert not r_fast.perf.has_data()
-    fast_args = (ws / "fast_eval" / "cann_bench_fast_report.json.args").read_text(encoding="utf-8")
+    fast_args = (ws / "fast_eval" / "reports_fast" / "mock_invoked.args").read_text(encoding="utf-8")
     assert "--no-perf" in fast_args
-    assert "--case-id" in fast_args
+    assert "--device-id\n0" in fast_args
+    assert "--case-id-range\n1-3" in fast_args
+    assert "--reports-dir" in fast_args
 
     fb_perf = ws / "perf-feedback.jsonl"
     r_perf = adapter.full_eval(ws, bench_root=bench_root, track="ascendc", device="0", with_perf=True, feedback_path=fb_perf)
     assert r_perf.operator_passed is True
     assert r_perf.perf.hap_score == pytest.approx(0.734)
     assert r_perf.perf.latency_us == pytest.approx(42.5)
-    perf_args = (ws / "evaluations" / "cann_bench_perf_report.json.args").read_text(encoding="utf-8")
+    assert r_perf.perf.speedup == pytest.approx(1.60)
+    perf_args = (ws / "evaluations" / "reports_perf" / "mock_invoked.args").read_text(encoding="utf-8")
     assert "--no-perf" not in perf_args
+    assert "--device-id\n0" in perf_args
     replay = json.loads((ws / "replay.json").read_text(encoding="utf-8"))
     assert replay["operator_passed"] is True
     assert replay["perf"]["hap_score"] == pytest.approx(0.734)
@@ -409,3 +443,69 @@ def test_probe_cann_bench_env_script_syntax_and_mock_run(tmp_path: Path):
     assert "level1: 1 tasks" in text
     assert "level4: 1 tasks" in text
     assert "run_evaluation.sh" in text
+
+
+def test_no_kb_ablation_blocks_query_kb_and_diagnose_agent_prompt(tmp_path: Path):
+    # 1. query_kb.py returns disabled payload without reading kb.sqlite when SEAM_ABLATION_NO_KB=1
+    env = os.environ.copy()
+    env["SEAM_ABLATION_NO_KB"] = "1"
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "query_kb.py"), "--json", "cards"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    payload = json.loads(proc.stdout)
+    assert payload.get("disabled") is True
+
+    # 2. diagnose_agent.py omits query_kb.py and cards/*.md when SEAM_ABLATION_NO_KB=1
+    diag_src = (SCRIPTS_DIR / "diagnose_agent.py").read_text(encoding="utf-8")
+    assert "SEAM_ABLATION_NO_KB" in diag_src
+    # Capture prompt emitted by _run_dsh_diagnose via a fake dsh script
+    fake_dsh = tmp_path / "dsh"
+    captured = tmp_path / "prompt.txt"
+    fake_dsh.write_text(
+        f"#!/usr/bin/env bash\nprintf '%s' \"${{@: -1}}\" > {str(captured)!r}\nexit 0\n",
+        encoding="utf-8",
+    )
+    fake_dsh.chmod(fake_dsh.stat().st_mode | stat.S_IXUSR)
+    import diagnose_agent as da  # noqa: E402
+
+    ws = tmp_path / "ws"
+    out_dir = ws / "analysis"
+    out_dir.mkdir(parents=True)
+    old_val = os.environ.get("SEAM_ABLATION_NO_KB")
+    old_path = os.environ.get("PATH", "")
+    old_key = os.environ.get("TEST_DIAG_KEY")
+    try:
+        os.environ["SEAM_ABLATION_NO_KB"] = "1"
+        os.environ["PATH"] = f"{tmp_path}:{old_path}"
+        os.environ["TEST_DIAG_KEY"] = "dummy-key"
+        da._run_dsh_diagnostic(
+            ws,
+            out_dir,
+            device="0",
+            timeout_s=10,
+            provider="test",
+            model="test-model",
+            base_url="http://127.0.0.1:1/v1",
+            api_key_env="TEST_DIAG_KEY",
+            api_key="dummy-key",
+            profile="headless",
+        )
+    finally:
+        if old_val is None:
+            os.environ.pop("SEAM_ABLATION_NO_KB", None)
+        else:
+            os.environ["SEAM_ABLATION_NO_KB"] = old_val
+        os.environ["PATH"] = old_path
+        if old_key is None:
+            os.environ.pop("TEST_DIAG_KEY", None)
+        else:
+            os.environ["TEST_DIAG_KEY"] = old_key
+    prompt_txt = captured.read_text(encoding="utf-8")
+    assert "query_kb.py" not in prompt_txt
+    assert "kb_context.md" not in prompt_txt
+    assert "04_sync_and_mix_core.md" not in prompt_txt

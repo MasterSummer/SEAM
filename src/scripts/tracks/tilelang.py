@@ -30,6 +30,7 @@ class TileLangTrack(TrackSpec):
     def prompt_rules(self, benchmark: str) -> str:
         return (
             "- Track: **TileLang (`tilelang-ascend`)**.\n"
+            "- Follow the official packaging layout in `<CANN_BENCH_ROOT>/examples/tilelang_cann_example`.\n"
             "- Express the operator computation inside `@T.prim_func` TileLang kernel(s) compiled for the target Ascend SoC.\n"
             "- Python wrapper code may allocate output/intermediate buffers, validate shapes/dtypes, and launch compiled TileLang kernels, "
             "but MUST NOT fall back to `torch.*` / `torch_npu.*` mathematical operators.\n"

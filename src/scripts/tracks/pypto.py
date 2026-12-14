@@ -30,6 +30,7 @@ class PyPTOTrack(TrackSpec):
     def prompt_rules(self, benchmark: str) -> str:
         return (
             "- Track: **PyPTO**.\n"
+            "- Follow the official packaging layout in `<CANN_BENCH_ROOT>/examples/pypto_example` or `<CANN_BENCH_ROOT>/examples/pypto_pro_example`.\n"
             "- Implement the operator using PyPTO tile programming primitives/frontend APIs targeting Ascend NPU.\n"
             "- Python host glue may allocate buffers and invoke the compiled PyPTO kernel, "
             "but MUST NOT bypass computation with `torch.*` / `torch_npu.*` math APIs.\n"

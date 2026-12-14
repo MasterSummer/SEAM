@@ -30,6 +30,7 @@ class TritonTrack(TrackSpec):
     def prompt_rules(self, benchmark: str) -> str:
         return (
             "- Track: **Triton (`triton-ascend`)**.\n"
+            "- Follow the official packaging layout in `<CANN_BENCH_ROOT>/examples/triton_ascend_cann_example`.\n"
             "- Express the operator computation inside `@triton.jit` kernel(s) using `triton.language as tl` targeting Ascend NPU.\n"
             "- Python wrapper code may allocate output/intermediate buffers, compute launch grids, and launch the Triton kernel, "
             "but MUST NOT fall back to `torch.*` / `torch_npu.*` mathematical operators.\n"
