@@ -661,6 +661,7 @@ else
 fi
 
 if [[ "$BENCHMARK" == "cann_bench" ]]; then
+mkdir -p "$WORKSPACE/submission"
 TRACK_RULES=$(python3 - "$REPO_ROOT/src/scripts" "$TRACK" "$BENCHMARK" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -683,6 +684,7 @@ Perf mode: $PERF_MODE
 Target SoC: $TARGET_SOC
 $NPU_LINE
 Workspace: $WORKSPACE
+Submission dir (put your buildable CANN Bench operator package here): $WORKSPACE/submission
 Official task data: $TASK_DIR
 CANN Bench root: $KB_ROOT
 Task deadline: $DEADLINE ($DEADLINE_HUMAN, about $((TASK_BUDGET / 60)) minutes from launch)
@@ -700,7 +702,7 @@ Core tools (primary loop):
 
 Rules:
 1. Read task_card/api_desc.md, task_card/reference.py (if present), task_card/cases.csv, task_card/required_cases.csv, task_card/checklist.md, and task_card/kb_context.md (if present) FIRST.
-2. Track rules:
+2. Track rules (place your buildable operator package under \`$WORKSPACE/submission/\`, matching the official example layout under \`$KB_ROOT/examples/\`):
 ${TRACK_RULES}
 3. Correctness first, then performance:
    - Pass representative fast cases (\`--mode fast\`) and full accuracy (\`--mode full\`, \`--no-perf\`) BEFORE optimizing for HAP/latency.
