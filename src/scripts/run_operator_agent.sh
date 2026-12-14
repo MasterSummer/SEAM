@@ -49,6 +49,9 @@ Options:
   --min-repair-budget SEC    Minimum remaining budget to start a repair round (default 900)
   --npu-pool CARDS           Comma-separated NPU pool when --device auto (default SEAM_NPU_POOL or 0..7)
   --build-jobs N             Default cmake --build -j parallelism (exported as SEAM_BUILD_JOBS)
+  --benchmark NAME           Benchmark suite: npu_kernelbench (default) or cann_bench
+  --track NAME               Implementation track: ascendc (default), tilelang, or pypto
+  --perf-mode MODE           Perf phase: off, eval_only, or optimize (auto: off for npu_kernelbench, eval_only for cann_bench)
   -h, --help
 USAGE
 }
@@ -84,6 +87,9 @@ REPAIR_RESERVE="${SEAM_REPAIR_RESERVE:-0}"
 MIN_REPAIR_BUDGET="${SEAM_MIN_REPAIR_BUDGET:-900}"
 NPU_POOL="${SEAM_NPU_POOL:-0,1,2,3,4,5,6,7}"
 BUILD_JOBS="${SEAM_BUILD_JOBS:-}"
+BENCHMARK="${SEAM_BENCHMARK:-npu_kernelbench}"
+TRACK="${SEAM_TRACK:-ascendc}"
+PERF_MODE="${SEAM_PERF_MODE:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -118,10 +124,39 @@ while [[ $# -gt 0 ]]; do
     --min-repair-budget) MIN_REPAIR_BUDGET="$2"; shift 2 ;;
     --npu-pool) NPU_POOL="$2"; shift 2 ;;
     --build-jobs) BUILD_JOBS="$2"; shift 2 ;;
+    --benchmark) BENCHMARK="$2"; shift 2 ;;
+    --track) TRACK="$2"; shift 2 ;;
+    --perf-mode) PERF_MODE="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+case "$BENCHMARK" in
+  npu_kernelbench|npu-kernelbench|kernelbench) BENCHMARK="npu_kernelbench" ;;
+  cann_bench|cann-bench|cannbench) BENCHMARK="cann_bench" ;;
+  *) echo "unknown --benchmark: $BENCHMARK (valid: npu_kernelbench, cann_bench)" >&2; exit 2 ;;
+esac
+case "$TRACK" in
+  ascendc|ascend_c|ascend-c) TRACK="ascendc" ;;
+  tilelang|tilelang_ascend|tilelang-ascend) TRACK="tilelang" ;;
+  pypto|pto) TRACK="pypto" ;;
+  *) echo "unknown --track: $TRACK (valid: ascendc, tilelang, pypto)" >&2; exit 2 ;;
+esac
+if [[ -z "$PERF_MODE" ]]; then
+  if [[ "$BENCHMARK" == "cann_bench" ]]; then
+    PERF_MODE="eval_only"
+  else
+    PERF_MODE="off"
+  fi
+fi
+case "$PERF_MODE" in
+  off|eval_only|optimize) ;;
+  *) echo "unknown --perf-mode: $PERF_MODE (valid: off, eval_only, optimize)" >&2; exit 2 ;;
+esac
+export SEAM_BENCHMARK="$BENCHMARK"
+export SEAM_TRACK="$TRACK"
+export SEAM_PERF_MODE="$PERF_MODE"
 
 [[ -n "$TARGET_SOC" ]] || { echo "--target-soc is required" >&2; exit 2; }
 [[ -n "$DEVICE" ]] || { echo "--device is required" >&2; exit 2; }
@@ -257,7 +292,7 @@ fi
 # and refresh the default index automatically whenever distilled cards/*.md are updated via git pull.
 DEFAULT_KB_DB="$REPO_ROOT/knowledge/ascendc_8.3rc1/index/kb.sqlite"
 KB_DB_PATH="${SEAM_ASCENDC_KB:-$DEFAULT_KB_DB}"
-if [[ "${SEAM_SKIP_KB_BUILD:-0}" != "1" && "$ABLATION_NO_KB" != "1" ]]; then
+if [[ "${SEAM_SKIP_KB_BUILD:-0}" != "1" && "$ABLATION_NO_KB" != "1" && "$TRACK" == "ascendc" ]]; then
   python3 - "$REPO_ROOT/src/scripts/build_ascendc_kb.py" "$KB_DB_PATH" "$REPO_ROOT/knowledge/ascendc_8.3rc1/cards" "$DEFAULT_KB_DB" >> "$OUT/agent.log" 2>&1 <<'PY' || true
 import fcntl, subprocess, sys
 from pathlib import Path
@@ -281,7 +316,11 @@ fi
 CARD_EXTRA_ARGS=()
 [[ "$ABLATION_NO_KB" == "1" ]] && CARD_EXTRA_ARGS+=(--no-kb)
 [[ "$ABLATION_NO_MULTISTAGE" == "1" ]] && CARD_EXTRA_ARGS+=(--no-reference-unfold)
-if [[ ! -d "$WORKSPACE/task_card" || ! -f "$WORKSPACE/task_card/boundary_profile.json" ]]; then
+if [[ "$BENCHMARK" == "cann_bench" ]]; then
+  python3 "$REPO_ROOT/src/scripts/bench_adapters/cann_bench.py" task-card \
+    --task "$TASK_DIR" --output "$WORKSPACE/task_card" --track "$TRACK" \
+    --kb-db "$KB_DB_PATH" ${CARD_EXTRA_ARGS[@]+"${CARD_EXTRA_ARGS[@]}"} >> "$OUT/agent.log" 2>&1
+elif [[ ! -d "$WORKSPACE/task_card" || ! -f "$WORKSPACE/task_card/boundary_profile.json" ]]; then
   python3 "$REPO_ROOT/src/scripts/make_task_card.py" \
     --task "$TASK_DIR" --output "$WORKSPACE/task_card" --kb-db "$KB_DB_PATH" ${CARD_EXTRA_ARGS[@]+"${CARD_EXTRA_ARGS[@]}"} >> "$OUT/agent.log" 2>&1
 else
@@ -298,22 +337,38 @@ if [[ "$EVAL_ONLY" != "1" && -z "${!API_KEY_ENV:-}" ]]; then
   exit 2
 fi
 
+HAP_SCORE=""
+LATENCY_US=""
+
 write_run_json() {
   local triage_dec="${1:-}"
   local ref_status="${2:-}"
   python3 - "$OUT/run.json" "$RUN_ID" "$TASK_NAME" "$ATTEMPTS" "$RC" "$DUR" \
     "$REVIEW_RC" "$BUILD_GATE" "$triage_dec" "$FULL_RC" "$FULL_DUR" \
     "$WORKSPACE" "$ref_status" "$RESUME" "$EVAL_ONLY" "$REPAIR_ROUNDS_USED" "${DSH_API_ERROR:-0}" \
-    "$ABLATION_TAG" "$ABLATION_BARE" "$ABLATION_NO_KB" "$ABLATION_NO_DIAG" "$ABLATION_NO_MULTISTAGE" "$ABLATION_NO_FAST_ITER" <<'PY'
+    "$ABLATION_TAG" "$ABLATION_BARE" "$ABLATION_NO_KB" "$ABLATION_NO_DIAG" "$ABLATION_NO_MULTISTAGE" "$ABLATION_NO_FAST_ITER" \
+    "$BENCHMARK" "$TRACK" "$PERF_MODE" "$HAP_SCORE" "$LATENCY_US" <<'PY'
 import json, sys
 (
     path, run_id, task, attempts, rc, dur, review_rc, build_gate,
     triage_dec, full_rc, full_dur, workspace, ref_status, resume, eval_only, repair_rounds_used, dsh_api_error,
     ab_tag, ab_bare, ab_no_kb, ab_no_diag, ab_no_ms, ab_no_fi,
+    benchmark, track, perf_mode, hap_raw, lat_raw,
 ) = sys.argv[1:]
+def _opt_float(raw: str):
+    raw = raw.strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
 data = {
     "run_id": run_id,
     "task": task,
+    "benchmark": benchmark,
+    "track": track,
+    "perf_mode": perf_mode,
     "agent_attempts": int(attempts),
     "agent_exit": int(rc),
     "agent_duration_s": int(dur),
@@ -323,6 +378,8 @@ data = {
     "triage_decision": triage_dec,
     "full_exit": int(full_rc),
     "full_duration_s": int(full_dur),
+    "hap_score": _opt_float(hap_raw),
+    "latency_us": _opt_float(lat_raw),
     "repair_rounds_used": int(repair_rounds_used),
     "dsh_api_error": bool(int(dsh_api_error)),
     "resume": bool(int(resume)),
@@ -349,7 +406,7 @@ if [[ -f "$WORKSPACE/task_card/reference_audit.json" ]]; then
   EXISTING_REF_STATUS=$(python3 -c "import json; print(json.load(open('$WORKSPACE/task_card/reference_audit.json')).get('overall_status',''))" 2>/dev/null || echo "")
 fi
 NEED_REF_AUDIT=0
-if [[ "$SKIP_REF_AUDIT" != "1" && "$EVAL_ONLY" != "1" ]]; then
+if [[ "$BENCHMARK" == "npu_kernelbench" && "$SKIP_REF_AUDIT" != "1" && "$EVAL_ONLY" != "1" ]]; then
   if [[ ! -f "$WORKSPACE/task_card/reference_audit.json" ]]; then
     NEED_REF_AUDIT=1
   elif [[ "$STRICT_REF_AUDIT" != "1" && "$EXISTING_REF_STATUS" == "timeout_inconclusive" ]]; then
@@ -602,6 +659,57 @@ else
    - Keep reads focused and move quickly to writing, compiling, and testing your solution."
 fi
 
+if [[ "$BENCHMARK" == "cann_bench" ]]; then
+TRACK_RULES=$(python3 - "$REPO_ROOT/src/scripts" "$TRACK" "$BENCHMARK" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from tracks import get_track
+print(get_track(sys.argv[2]).prompt_rules(sys.argv[3]))
+PY
+)
+CANN_KB_TOOLS=""
+if [[ "$ABLATION_NO_KB" != "1" && "$TRACK" == "ascendc" ]]; then
+  CANN_KB_TOOLS="$KB_TOOLS_BLOCK"
+fi
+cat > "$PROMPT" <<EOF
+You are a senior Ascend NPU operator engineer working on CANN Bench (track: $TRACK).
+Work directly in this workspace. Do NOT call seam_workflow or wait for a separate fixer.
+${RESUME_SECTION}
+Task: $TASK_NAME
+Benchmark: $BENCHMARK
+Track: $TRACK
+Perf mode: $PERF_MODE
+Target SoC: $TARGET_SOC
+$NPU_LINE
+Workspace: $WORKSPACE
+Official task data: $TASK_DIR
+CANN Bench root: $KB_ROOT
+Task deadline: $DEADLINE ($DEADLINE_HUMAN, about $((TASK_BUDGET / 60)) minutes from launch)
+
+Core tools (primary loop):
+- read / write / edit / glob / grep / bash / subagent
+- fast representative accuracy check (--no-perf):
+  python3 $REPO_ROOT/src/scripts/bench_adapters/cann_bench.py eval --task $WORKSPACE --bench-root $KB_ROOT --track $TRACK --mode fast --device $DEVICE --feedback $WORKSPACE/feedback.jsonl
+- full accuracy evaluation (--no-perf):
+  python3 $REPO_ROOT/src/scripts/bench_adapters/cann_bench.py eval --task $WORKSPACE --bench-root $KB_ROOT --track $TRACK --mode full --device $DEVICE --timeout $FULL_TIMEOUT --feedback $WORKSPACE/feedback.jsonl
+- performance & HAP evaluation (after 100% accuracy passes):
+  python3 $REPO_ROOT/src/scripts/bench_adapters/cann_bench.py eval --task $WORKSPACE --bench-root $KB_ROOT --track $TRACK --mode perf --device $DEVICE --timeout $FULL_TIMEOUT --feedback $WORKSPACE/perf-feedback.jsonl${CANN_KB_TOOLS}
+- static anti-cheat & implementation review:
+  python3 $REPO_ROOT/src/scripts/review_solution.py --task $WORKSPACE --benchmark cann_bench --track $TRACK
+
+Rules:
+1. Read task_card/api_desc.md, task_card/reference.py (if present), task_card/cases.csv, task_card/required_cases.csv, task_card/checklist.md, and task_card/kb_context.md (if present) FIRST.
+2. Track rules:
+${TRACK_RULES}
+3. Correctness first, then performance:
+   - Pass representative fast cases (\`--mode fast\`) and full accuracy (\`--mode full\`, \`--no-perf\`) BEFORE optimizing for HAP/latency.
+   - Run \`review_solution.py --task $WORKSPACE --benchmark cann_bench --track $TRACK\` and fix every critical issue before finishing.
+   - Do NOT modify original benchmark task spec files (\`desc.md\`, \`proto.yaml\`, \`golden.py\`, \`cases.*\`).
+4. If perf mode is \`optimize\` and full accuracy is 100%, inspect HAP / latency metrics from \`--mode perf\` and iterate carefully without regressing accuracy.
+
+Start now. Work autonomously until the task is solved or the deadline is reached. Do not ask questions.
+EOF
+else
 cat > "$PROMPT" <<EOF
 You are a senior Ascend C / KernelBench engineer. Work directly in this workspace.
 Do NOT call seam_workflow, do not use the old phase pipeline, and do not wait for a separate fixer.
@@ -648,8 +756,9 @@ ${RULE5_BLOCK}
 
 Start now. Work autonomously until the task is solved or the deadline is reached. Do not ask questions.
 EOF
+fi
 
-echo "Runtime: thin agent loop (resume=$RESUME eval_only=$EVAL_ONLY ablation=$ABLATION_TAG)"
+echo "Runtime: thin agent loop (benchmark=$BENCHMARK track=$TRACK perf_mode=$PERF_MODE resume=$RESUME eval_only=$EVAL_ONLY ablation=$ABLATION_TAG)"
 echo "Task: $TASK_NAME"
 echo "Workspace: $WORKSPACE"
 echo "Output: $OUT"
@@ -806,6 +915,46 @@ run_final_eval_and_diagnose() {
   FULL_RC=2
   FULL_DUR=0
   IS_PASS=0
+  HAP_SCORE=""
+  LATENCY_US=""
+
+  if [[ "$BENCHMARK" == "cann_bench" ]]; then
+    echo "implementation review (cann_bench / $TRACK)..." >> "$OUT/agent.log"
+    python3 "$REPO_ROOT/src/scripts/review_solution.py" \
+      --task "$WORKSPACE" --benchmark cann_bench --track "$TRACK" \
+      --output "$WORKSPACE/review.json" >> "$OUT/agent.log" 2>&1 || REVIEW_RC=$?
+
+    echo "final authoritative CANN Bench accuracy eval (track=$TRACK, timeout=${FULL_TIMEOUT}s)..." >> "$OUT/agent.log"
+    FULL_START=$(date +%s)
+    set +e
+    python3 "$REPO_ROOT/src/scripts/bench_adapters/cann_bench.py" eval \
+      --task "$WORKSPACE" --bench-root "$KB_ROOT" --track "$TRACK" \
+      --mode full --device "$DEVICE" --timeout "$FULL_TIMEOUT" \
+      --feedback "$WORKSPACE/final-feedback.jsonl" >> "$OUT/agent.log" 2>&1
+    FULL_RC=$?
+    set -e
+    FULL_DUR=$(( $(date +%s) - FULL_START ))
+
+    IS_PASS=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/final-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; print(1 if e.get('metrics',{}).get('operator_passed') else 0)" 2>/dev/null || echo 0)
+
+    if [[ "$IS_PASS" == "1" && "$PERF_MODE" != "off" ]]; then
+      echo "accuracy passed 100%; running CANN Bench perf/HAP eval (perf_mode=$PERF_MODE)..." >> "$OUT/agent.log"
+      mkdir -p "$WORKSPACE/best_correct"
+      set +e
+      python3 "$REPO_ROOT/src/scripts/bench_adapters/cann_bench.py" eval \
+        --task "$WORKSPACE" --bench-root "$KB_ROOT" --track "$TRACK" \
+        --mode perf --device "$DEVICE" --timeout "$FULL_TIMEOUT" \
+        --feedback "$WORKSPACE/perf-feedback.jsonl" >> "$OUT/agent.log" 2>&1
+      set -e
+      if [[ -f "$WORKSPACE/perf-feedback.jsonl" ]]; then
+        HAP_SCORE=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/perf-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; v=e.get('metrics',{}).get('hap_score'); print('' if v is None else v)" 2>/dev/null || echo "")
+        LATENCY_US=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/perf-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; v=e.get('metrics',{}).get('latency_us'); print('' if v is None else v)" 2>/dev/null || echo "")
+      fi
+    fi
+
+    write_run_json "" "$REF_AUDIT_STATUS"
+    return 0
+  fi
 
   # Review workspace solution if present.
   if [[ -f "$WORKSPACE/solution.json" ]]; then
@@ -955,13 +1104,36 @@ PY
 
   REPAIR_ROUNDS_USED=$((REPAIR_ROUNDS_USED + 1))
   ATTEMPTS=$((ATTEMPTS + 1))
-  if [[ "$ABLATION_NO_KB" != "1" || "$ABLATION_NO_MULTISTAGE" != "1" ]]; then
+  if [[ "$BENCHMARK" == "cann_bench" ]]; then
+    python3 "$REPO_ROOT/src/scripts/bench_adapters/cann_bench.py" task-card \
+      --task "$TASK_DIR" --output "$WORKSPACE/task_card" --track "$TRACK" \
+      --kb-db "$KB_DB_PATH" ${CARD_EXTRA_ARGS[@]+"${CARD_EXTRA_ARGS[@]}"} >> "$OUT/agent.log" 2>&1 || true
+  elif [[ "$ABLATION_NO_KB" != "1" || "$ABLATION_NO_MULTISTAGE" != "1" ]]; then
     python3 "$REPO_ROOT/src/scripts/make_task_card.py" \
       --task "$WORKSPACE" --output "$WORKSPACE/task_card" --kb-db "$KB_DB_PATH" --refresh-kb-only ${CARD_EXTRA_ARGS[@]+"${CARD_EXTRA_ARGS[@]}"} >> "$OUT/agent.log" 2>&1 || true
   fi
 
   REPAIR_PROMPT="$OUT/repair-${REPAIR_ROUNDS_USED}.prompt.txt"
-  if [[ "$ABLATION_NO_DIAG" == "1" ]]; then
+  if [[ "$BENCHMARK" == "cann_bench" ]]; then
+    REPAIR_NEXT_ACTION=$(_raw_feedback_summary)
+    cat > "$REPAIR_PROMPT" <<REPAIR_EOF
+CLOSED-LOOP REPAIR ROUND ${REPAIR_ROUNDS_USED}/${REPAIR_ROUNDS} (CANN Bench / track: ${TRACK}, remaining budget: ${REMAIN}s)
+
+Authoritative CANN Bench full accuracy evaluation FAILED in this workspace.
+DO NOT restart from scratch. Preserve all already-passing cases.
+
+${REPAIR_NEXT_ACTION}
+
+Required steps:
+1. Read final-feedback.jsonl, replay.json, task_card/api_desc.md, and task_card/reference.py (if present).
+2. Fix the failing cases for track \`${TRACK}\` and re-verify via:
+   - fast check: \`python3 $REPO_ROOT/src/scripts/bench_adapters/cann_bench.py eval --task $WORKSPACE --bench-root $KB_ROOT --track $TRACK --mode fast --device $DEVICE\`
+   - full accuracy check: \`python3 $REPO_ROOT/src/scripts/bench_adapters/cann_bench.py eval --task $WORKSPACE --bench-root $KB_ROOT --track $TRACK --mode full --device $DEVICE\`
+3. Run \`python3 $REPO_ROOT/src/scripts/review_solution.py --task $WORKSPACE --benchmark cann_bench --track $TRACK\` and resolve every critical issue before finishing.
+
+Do not modify original benchmark task spec files. Do not ask questions.
+REPAIR_EOF
+  elif [[ "$ABLATION_NO_DIAG" == "1" ]]; then
     REPAIR_NEXT_ACTION=$(_raw_feedback_summary)
     cat > "$REPAIR_PROMPT" <<REPAIR_EOF
 CLOSED-LOOP REPAIR ROUND ${REPAIR_ROUNDS_USED}/${REPAIR_ROUNDS} (remaining budget: ${REMAIN}s)

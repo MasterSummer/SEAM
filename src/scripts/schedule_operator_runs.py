@@ -25,6 +25,8 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 from npu_pool import kill_process_group  # noqa: E402
+from bench_adapters.base import normalize_benchmark_name, normalize_perf_mode  # noqa: E402
+from tracks.base import normalize_track_name  # noqa: E402
 
 RUNNER = HERE / "run_operator_agent.sh"
 PROBE = HERE / "device_probe.py"
@@ -403,9 +405,18 @@ def main() -> int:
                         help="optional global batch wall-clock deadline in seconds (0 = unlimited); cleanly terminates all child process groups on expiry")
     parser.add_argument("--ablation", default=os.environ.get("SEAM_ABLATION", ""),
                         help="optional comma-separated ablation flags: bare, no_kb, no_diag, no_multistage, no_fast_iter")
+    parser.add_argument("--benchmark", default=os.environ.get("SEAM_BENCHMARK", "npu_kernelbench"),
+                        help="benchmark suite: npu_kernelbench (default) or cann_bench")
+    parser.add_argument("--track", default=os.environ.get("SEAM_TRACK", "ascendc"),
+                        help="implementation track: ascendc (default), tilelang, or pypto")
+    parser.add_argument("--perf-mode", default=os.environ.get("SEAM_PERF_MODE", ""),
+                        help="performance mode: off, eval_only, or optimize (default: off for npu_kernelbench, eval_only for cann_bench)")
     parser.add_argument("--python", default=os.environ.get("FAST_PYTHON", sys.executable))
     args = parser.parse_args()
     ablation_tag, ablation_env = parse_ablation_flags(args.ablation, env=dict(os.environ))
+    benchmark = normalize_benchmark_name(args.benchmark)
+    track = normalize_track_name(args.track)
+    perf_mode = normalize_perf_mode(args.perf_mode, benchmark=benchmark)
 
     data_root = Path(args.data_root).expanduser().resolve()
     kb_root = Path(args.kernelbench_root).expanduser().resolve()
@@ -584,6 +595,12 @@ def main() -> int:
                 cmd += ["--npu-pool", pool_cards_csv]
             if build_jobs > 0:
                 cmd += ["--build-jobs", str(build_jobs)]
+            if benchmark != "npu_kernelbench":
+                cmd += ["--benchmark", benchmark]
+            if track != "ascendc":
+                cmd += ["--track", track]
+            if perf_mode != ("eval_only" if benchmark == "cann_bench" else "off"):
+                cmd += ["--perf-mode", perf_mode]
             if args.skip_ref_audit:
                 cmd.append("--skip-ref-audit")
             if task_state.eval_only:
@@ -610,6 +627,7 @@ def main() -> int:
                  f"prio={task_state.priority}", f"resume={int(task_state.resume)}",
                  f"eval_only={int(task_state.eval_only)}", f"input_cpu={used_input_cpu}",
                  f"input_cpu_override={int(input_cpu_override)}", f"ablation={ablation_tag}",
+                 f"benchmark={benchmark}", f"track={track}", f"perf_mode={perf_mode}",
                  f"budget={budget}", time.strftime("%F %T"))
             started = time.time()
             launcher_timeout = compute_launcher_timeout(
@@ -748,6 +766,9 @@ def main() -> int:
         {
             "level": s.level,
             "name": s.name,
+            "benchmark": benchmark,
+            "track": track,
+            "perf_mode": perf_mode,
             "status": s.status,
             "attempts": s.attempts,
             "repair_resumes": s.repair_resumes,
@@ -762,7 +783,15 @@ def main() -> int:
     ]
     (out_root / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     emit("DONE", stop_reason.get("reason") or "completed", time.strftime("%F %T"))
-    print(json.dumps({"output_root": str(out_root), "tasks": len(summary), "ablation": ablation_tag, "stop_reason": stop_reason.get("reason") or "completed"}, ensure_ascii=False))
+    print(json.dumps({
+        "output_root": str(out_root),
+        "tasks": len(summary),
+        "benchmark": benchmark,
+        "track": track,
+        "perf_mode": perf_mode,
+        "ablation": ablation_tag,
+        "stop_reason": stop_reason.get("reason") or "completed",
+    }, ensure_ascii=False))
     return 124 if stop_reason.get("reason") == "batch_timeout" else (143 if stop_reason.get("reason", "").startswith("signal_") else 0)
 
 

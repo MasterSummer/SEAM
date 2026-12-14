@@ -1,0 +1,815 @@
+#!/usr/bin/env python3
+"""CANN Bench (hicann/cann-bench) adapter for SEAM.
+
+Supports:
+  - Discovering tasks under tasks/level{1..5}/<op>/
+  - Parsing desc.md, proto.yaml/json, golden.py, cases.yaml/csv/json
+  - Generating SEAM task_card/ files compatible with Ascend C, TileLang, and PyPTO tracks
+  - Running scripts/run_evaluation.sh with NPU pool lease and process-group timeout
+  - Translating CANN Bench accuracy + HAP/msprof reports into SEAM FeedbackEnvelope JSON
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+SCRIPTS_DIR = HERE.parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from bench_adapters.base import (  # noqa: E402
+    BenchmarkAdapter,
+    CanonicalTask,
+    CaseSpec,
+    EvalResult,
+    PerfMetrics,
+)
+from npu_pool import npu_lease, run_with_pg_timeout  # noqa: E402
+
+try:
+    import yaml  # type: ignore
+except ImportError:  # pragma: no cover - fallback parser handles common YAML cleanly
+    yaml = None
+
+
+def _load_structured_file(path: Path) -> Any:
+    """Load JSON or YAML with a lightweight stdlib fallback when PyYAML is absent."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if path.suffix.lower() == ".json":
+        return json.loads(text)
+    if yaml is not None:
+        return yaml.safe_load(text)
+    # Lightweight fallback for simple key: value / list YAML used in proto.yaml & cases.yaml
+    stripped = text.strip()
+    if not stripped:
+        return {}
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        pass
+    out: dict[str, Any] = {}
+    items: list[dict[str, Any]] = []
+    current_item: dict[str, Any] | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        if re.match(r"^\s*-\s+", line):
+            body = re.sub(r"^\s*-\s+", "", line).strip()
+            if ":" in body:
+                k, v = body.split(":", 1)
+                current_item = {k.strip(): _coerce_scalar(v.strip())}
+                items.append(current_item)
+            else:
+                items.append({"value": _coerce_scalar(body)})
+                current_item = None
+        elif ":" in line:
+            k, v = line.split(":", 1)
+            key = k.strip()
+            val = v.strip()
+            if current_item is not None and raw_line.startswith(("  ", "\t")):
+                current_item[key] = _coerce_scalar(val)
+            else:
+                current_item = None
+                out[key] = _coerce_scalar(val)
+    if items and not out:
+        return items
+    if items:
+        out["cases"] = items
+    return out
+
+
+def _coerce_scalar(raw: str) -> Any:
+    if not raw:
+        return ""
+    if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
+        return raw[1:-1]
+    low = raw.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low in ("null", "none", "~"):
+        return None
+    if raw.startswith("[") or raw.startswith("{"):
+        try:
+            return json.loads(raw.replace("'", '"'))
+        except json.JSONDecodeError:
+            return raw
+    try:
+        return int(raw)
+    except ValueError:
+        pass
+    try:
+        return float(raw)
+    except ValueError:
+        return raw
+
+
+def _find_first_existing(base: Path, names: tuple[str, ...]) -> Path | None:
+    for name in names:
+        candidate = base / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _extract_shape_and_dtype(raw_case: dict[str, Any]) -> tuple[str, str]:
+    dtype = str(
+        raw_case.get("dtype")
+        or raw_case.get("data_type")
+        or raw_case.get("input_dtype")
+        or ""
+    )
+    shape = raw_case.get("shape") or raw_case.get("shapes") or raw_case.get("input_shape")
+    if isinstance(shape, (list, dict)):
+        shape_str = json.dumps(shape, ensure_ascii=False)
+    elif shape is not None:
+        shape_str = str(shape)
+    else:
+        shape_str = ""
+    if not dtype and isinstance(raw_case.get("inputs"), list):
+        dtypes = sorted({str(x.get("dtype")) for x in raw_case["inputs"] if isinstance(x, dict) and x.get("dtype")})
+        dtype = ",".join(dtypes)
+    if not shape_str and isinstance(raw_case.get("inputs"), list):
+        shapes = [x.get("shape") for x in raw_case["inputs"] if isinstance(x, dict) and x.get("shape") is not None]
+        if shapes:
+            shape_str = json.dumps(shapes, ensure_ascii=False)
+    return shape_str, dtype
+
+
+def _classify_case_tier(idx: int, shape_summary: str) -> str:
+    nums = [int(x) for x in re.findall(r"\d+", shape_summary)]
+    if not nums:
+        return "tiny" if idx == 0 else "medium"
+    prod = 1
+    for n in nums[:6]:
+        if n > 0:
+            prod *= n
+    if prod <= 1024:
+        return "tiny"
+    if prod <= 65536:
+        return "small"
+    if prod <= 1048576:
+        return "medium"
+    return "large"
+
+
+def _candidate_fingerprint(workspace: Path, track: str) -> str:
+    h = hashlib.sha256()
+    h.update(track.encode("utf-8"))
+    exts = {".cpp", ".h", ".hpp", ".py", ".cmake", ".json"}
+    files = sorted(
+        p for p in workspace.rglob("*")
+        if p.is_file()
+        and p.suffix in exts
+        and not any(
+            part in {"task_card", "evaluations", "analysis", "fast_eval", "checkpoints", "best", "best_correct", "best_perf", "build_tmp", ".git"}
+            for part in p.relative_to(workspace).parts
+        )
+    )
+    for fp in files[:128]:
+        rel = fp.relative_to(workspace).as_posix()
+        h.update(rel.encode("utf-8"))
+        h.update(fp.read_bytes())
+    return h.hexdigest()[:12]
+
+
+def _select_representative_cases(cases: list[CaseSpec], limit: int = 8) -> list[CaseSpec]:
+    if len(cases) <= limit:
+        return list(cases)
+    selected: list[CaseSpec] = []
+    seen: set[str] = set()
+    # Cover distinct tiers & dtypes first
+    for tier in ("tiny", "small", "medium", "large"):
+        for c in cases:
+            if c.tier == tier and c.case_id not in seen:
+                selected.append(c)
+                seen.add(c.case_id)
+                break
+    seen_dtypes = {c.dtype for c in selected if c.dtype}
+    for c in cases:
+        if len(selected) >= limit:
+            break
+        if c.dtype and c.dtype not in seen_dtypes and c.case_id not in seen:
+            selected.append(c)
+            seen.add(c.case_id)
+            seen_dtypes.add(c.dtype)
+    for c in cases:
+        if len(selected) >= limit:
+            break
+        if c.case_id not in seen:
+            selected.append(c)
+            seen.add(c.case_id)
+    return selected[:limit]
+
+
+def _extract_float(mapping: dict[str, Any], *keys: str) -> float | None:
+    for key in keys:
+        val = mapping.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def parse_cann_bench_report(
+    report: dict[str, Any] | None,
+    *,
+    stdout: str = "",
+    stderr: str = "",
+    returncode: int = 0,
+    track: str = "ascendc",
+    mode: str = "full",
+    duration_s: float = 0.0,
+    raw_report_path: str = "",
+    candidate_id: str = "",
+) -> EvalResult:
+    """Normalize diverse CANN Bench JSON/text report formats into EvalResult."""
+    data = report if isinstance(report, dict) else {}
+    # Unwrap single-operator nested envelopes if present (e.g. {"operators": [{...}]} or {"results": [{...}]})
+    if not any(k in data for k in ("cases", "case_results", "passed", "compile_ok", "compile_status")):
+        for list_key in ("operators", "results", "tasks"):
+            seq = data.get(list_key)
+            if isinstance(seq, list) and seq and isinstance(seq[0], dict):
+                data = seq[0]
+                break
+
+    combined_logs = f"{stdout}\n{stderr}".strip()
+    raw_compile = data.get("compile_ok")
+    if raw_compile is None:
+        c_status = str(data.get("compile_status") or data.get("build_status") or "").lower()
+        if c_status in {"pass", "passed", "ok", "success", "succeeded"}:
+            compile_ok = True
+        elif c_status in {"fail", "failed", "error", "compile_error", "build_error"}:
+            compile_ok = False
+        else:
+            compile_ok = not bool(
+                re.search(r"(?:compile|build)\s+(?:failed|error)|CMake Error|error:\s+no matching", combined_logs, re.I)
+            )
+    else:
+        compile_ok = bool(raw_compile)
+
+    raw_cases = data.get("cases") or data.get("case_results") or data.get("workloads") or []
+    passed = 0
+    total = 0
+    tested_ids: list[str] = []
+    failed_cases: list[dict[str, Any]] = []
+    if isinstance(raw_cases, list) and raw_cases:
+        total = len(raw_cases)
+        for idx, item in enumerate(raw_cases):
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("case_id") or item.get("id") or item.get("uuid") or f"case-{idx}")
+            tested_ids.append(cid)
+            st = str(item.get("status") or "").lower()
+            is_ok = item.get("passed") if isinstance(item.get("passed"), bool) else (st in {"pass", "passed", "ok", "success"})
+            if is_ok:
+                passed += 1
+            else:
+                failed_cases.append(
+                    {
+                        "case_id": cid,
+                        "uuid": cid,
+                        "status": str(item.get("status") or "FAILED"),
+                        "max_abs_err": item.get("max_abs_err", item.get("max_abs_error")),
+                        "max_rel_err": item.get("max_rel_err", item.get("max_rel_error")),
+                        "max_ulp": item.get("max_ulp", item.get("ulp_error")),
+                        "message": str(item.get("message") or item.get("error") or ""),
+                    }
+                )
+    else:
+        total = int(data.get("total_cases") or data.get("total") or 0)
+        passed = int(data.get("passed_cases") or data.get("passed") or 0)
+        for item in data.get("failed_cases") or data.get("failures") or []:
+            if isinstance(item, dict):
+                cid = str(item.get("case_id") or item.get("id") or item.get("uuid") or "unknown")
+                failed_cases.append({**item, "case_id": cid, "uuid": cid})
+
+    perf_blob = data.get("performance") if isinstance(data.get("performance"), dict) else data.get("perf")
+    if not isinstance(perf_blob, dict):
+        perf_blob = data
+    hints_raw = perf_blob.get("bottleneck_hints") or perf_blob.get("bottlenecks") or []
+    if isinstance(hints_raw, str):
+        hints = [hints_raw] if hints_raw.strip() else []
+    elif isinstance(hints_raw, list):
+        hints = [str(x) for x in hints_raw if str(x).strip()]
+    else:
+        hints = []
+    perf = PerfMetrics(
+        latency_us=_extract_float(perf_blob, "latency_us", "mean_us", "avg_us", "kernel_time_us"),
+        reference_us=_extract_float(perf_blob, "reference_us", "golden_us", "baseline_us"),
+        roofline_us=_extract_float(perf_blob, "roofline_us", "hardware_bound_us", "theoretical_us"),
+        hap_score=_extract_float(perf_blob, "hap_score", "hap", "HAP"),
+        speedup=_extract_float(perf_blob, "speedup", "speedup_vs_ref"),
+        bottleneck_hints=hints,
+        raw=dict(perf_blob) if perf_blob is not data else {},
+    )
+
+    if returncode == 124:
+        status = "timeout"
+        error_stage = "timeout"
+    elif not compile_ok:
+        status = "build_error"
+        error_stage = "build"
+    elif total > 0 and passed == total and returncode == 0:
+        status = "passed"
+        error_stage = ""
+    elif total > 0 and passed < total:
+        status = "failed"
+        error_stage = "accuracy"
+        if any("runtime" in str(fc.get("status", "")).lower() or "5070" in str(fc.get("message", "")) for fc in failed_cases):
+            error_stage = "runtime"
+    elif returncode == 0 and str(data.get("status") or "").lower() in {"pass", "passed", "ok"}:
+        status = "passed"
+        error_stage = ""
+    else:
+        status = "infra_error" if not data and returncode != 0 else "failed"
+        error_stage = "infra" if status == "infra_error" else "runtime"
+
+    err_summary = str(data.get("error_summary") or data.get("error") or data.get("message") or "")
+    if not err_summary and status != "passed":
+        tail = [ln.strip() for ln in combined_logs.splitlines() if ln.strip()][-6:]
+        err_summary = " | ".join(tail)[:800]
+
+    return EvalResult(
+        benchmark="cann_bench",
+        track=track,
+        mode=mode,
+        status=status,
+        compile_ok=compile_ok,
+        passed=passed,
+        total=total,
+        failed_cases=failed_cases,
+        error_stage=error_stage,
+        error_summary=err_summary,
+        duration_s=duration_s,
+        tested_case_ids=tested_ids,
+        perf=perf,
+        raw_report_path=raw_report_path,
+        candidate_id=candidate_id,
+    )
+
+
+class CannBenchAdapter(BenchmarkAdapter):
+    name = "cann_bench"
+
+    def discover_tasks(self, root: Path, levels: list[str] | None = None) -> list[tuple[str, str, Path]]:
+        root = Path(root).resolve()
+        tasks_root = root / "tasks" if (root / "tasks").is_dir() else root
+        want_levels = set(levels) if levels else None
+        out: list[tuple[str, str, Path]] = []
+        for level_dir in sorted(tasks_root.iterdir()):
+            if not level_dir.is_dir() or not level_dir.name.startswith("level"):
+                continue
+            if want_levels and level_dir.name not in want_levels:
+                continue
+            for task_dir in sorted(level_dir.iterdir()):
+                if not task_dir.is_dir():
+                    continue
+                if _find_first_existing(
+                    task_dir,
+                    ("desc.md", "proto.yaml", "proto.json", "golden.py", "cases.yaml", "cases.csv", "cases.json"),
+                ):
+                    out.append((level_dir.name, task_dir.name, task_dir))
+        return out
+
+    def load_task(self, task_dir: Path) -> CanonicalTask:
+        task_dir = Path(task_dir).resolve()
+        desc_file = _find_first_existing(task_dir, ("desc.md", "README.md", "description.md"))
+        proto_file = _find_first_existing(task_dir, ("proto.yaml", "proto.yml", "proto.json", "op_proto.yaml"))
+        golden_file = _find_first_existing(task_dir, ("golden.py", "reference.py", "ref.py"))
+        cases_file = _find_first_existing(task_dir, ("cases.yaml", "cases.yml", "cases.csv", "cases.json", "test_cases.csv"))
+
+        description = desc_file.read_text(encoding="utf-8", errors="replace") if desc_file else ""
+        proto_loaded = _load_structured_file(proto_file) if proto_file else {}
+        proto = proto_loaded if isinstance(proto_loaded, dict) else {"raw": proto_loaded}
+        reference_code = golden_file.read_text(encoding="utf-8", errors="replace") if golden_file else ""
+
+        cases: list[CaseSpec] = []
+        if cases_file is not None:
+            if cases_file.suffix.lower() == ".csv":
+                with cases_file.open(newline="", encoding="utf-8", errors="replace") as fh:
+                    for idx, row in enumerate(csv.DictReader(fh)):
+                        cid = str(row.get("case_id") or row.get("id") or row.get("uuid") or idx)
+                        shape_s, dtype_s = _extract_shape_and_dtype(row)
+                        cases.append(
+                            CaseSpec(
+                                case_id=cid,
+                                shape_summary=shape_s,
+                                dtype=dtype_s,
+                                tier=_classify_case_tier(idx, shape_s),
+                                raw=dict(row),
+                            )
+                        )
+            else:
+                loaded = _load_structured_file(cases_file)
+                seq = loaded if isinstance(loaded, list) else (
+                    loaded.get("cases") or loaded.get("test_cases") or [] if isinstance(loaded, dict) else []
+                )
+                for idx, item in enumerate(seq):
+                    if not isinstance(item, dict):
+                        continue
+                    cid = str(item.get("case_id") or item.get("id") or item.get("uuid") or idx)
+                    shape_s, dtype_s = _extract_shape_and_dtype(item)
+                    cases.append(
+                        CaseSpec(
+                            case_id=cid,
+                            shape_summary=shape_s,
+                            dtype=dtype_s,
+                            tier=_classify_case_tier(idx, shape_s),
+                            raw=item,
+                        )
+                    )
+
+        level = task_dir.parent.name if task_dir.parent.name.startswith("level") else "unknown"
+        op_name = str(proto.get("name") or proto.get("op_name") or task_dir.name)
+        return CanonicalTask(
+            benchmark=self.name,
+            level=level,
+            name=op_name,
+            task_dir=task_dir,
+            description=description,
+            proto=proto,
+            reference_code=reference_code,
+            cases=cases,
+            metadata={
+                "desc_file": desc_file.name if desc_file else "",
+                "proto_file": proto_file.name if proto_file else "",
+                "golden_file": golden_file.name if golden_file else "",
+                "cases_file": cases_file.name if cases_file else "",
+            },
+        )
+
+    def build_task_card(
+        self,
+        task: CanonicalTask,
+        output_dir: Path,
+        *,
+        track: str = "ascendc",
+        kb_db: Path | None = None,
+        no_kb: bool = False,
+        no_reference_unfold: bool = False,
+    ) -> dict[str, Any]:
+        from tracks import get_track  # noqa: E402
+
+        output_dir = Path(output_dir).resolve()
+        output_dir.mkdir(parents=True, exist_ok=True)
+        track_spec = get_track(track)
+
+        # 1. api_desc.md
+        api_desc_parts = [
+            f"# {task.name} (CANN Bench / {task.level})",
+            "",
+            f"- Benchmark: `{task.benchmark}`",
+            f"- Active track: `{track_spec.name}`",
+            f"- Total cases: `{len(task.cases)}`",
+            "",
+        ]
+        if task.description.strip():
+            api_desc_parts += ["## Specification", "", task.description.strip(), ""]
+        if task.proto:
+            api_desc_parts += [
+                "## Operator Prototype",
+                "",
+                "```json",
+                json.dumps(task.proto, ensure_ascii=False, indent=2),
+                "```",
+                "",
+            ]
+        (output_dir / "api_desc.md").write_text("\n".join(api_desc_parts), encoding="utf-8")
+
+        # 2. reference.py
+        if task.reference_code.strip() and not no_reference_unfold:
+            (output_dir / "reference.py").write_text(task.reference_code, encoding="utf-8")
+
+        # 3. cases.csv & required_cases.csv
+        with (output_dir / "cases.csv").open("w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["uuid", "tier", "dtype", "shape"])
+            for c in task.cases:
+                w.writerow([c.case_id, c.tier, c.dtype, c.shape_summary])
+
+        rep_cases = _select_representative_cases(task.cases, limit=8)
+        with (output_dir / "required_cases.csv").open("w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["uuid", "tier", "reason"])
+            for c in rep_cases:
+                w.writerow([c.case_id, c.tier, f"representative_{c.tier}_{c.dtype or 'default'}"])
+
+        # 4. boundary_profile.json
+        tiers = sorted({c.tier for c in task.cases})
+        dtypes = sorted({c.dtype for c in task.cases if c.dtype})
+        profile = {
+            "schema": "seam.cann_bench.boundary.v1",
+            "benchmark": self.name,
+            "track": track_spec.name,
+            "task": task.name,
+            "level": task.level,
+            "total_cases": len(task.cases),
+            "tiers": tiers,
+            "dtypes": dtypes,
+            "representative_case_ids": [c.case_id for c in rep_cases],
+        }
+        (output_dir / "boundary_profile.json").write_text(
+            json.dumps(profile, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+
+        # 5. checklist.md
+        checklist = [
+            f"# Checklist — {task.name} ({track_spec.name})",
+            "",
+            "- Read `task_card/api_desc.md`, `task_card/reference.py` (if present), and `task_card/cases.csv`.",
+            f"- Follow track `{track_spec.name}` packaging and anti-cheat rules (no torch/torch_npu math fallback).",
+            "- Pass representative fast cases (`--no-perf`) before running full accuracy.",
+            "- After full accuracy passes 100%, collect HAP / latency baseline before any performance tuning.",
+        ]
+        (output_dir / "checklist.md").write_text("\n".join(checklist) + "\n", encoding="utf-8")
+
+        # 6. kb_context.md (delegated to track starter cards + optional Ascend C KB query)
+        kb_written = False
+        if not no_kb:
+            kb_sections = [track_spec.load_kb_context(task.name, kb_db=kb_db)]
+            kb_text = "\n\n".join(s for s in kb_sections if s.strip())
+            if kb_text.strip():
+                (output_dir / "kb_context.md").write_text(kb_text + "\n", encoding="utf-8")
+                kb_written = True
+
+        return {
+            "task": task.name,
+            "track": track_spec.name,
+            "cases": len(task.cases),
+            "required_cases": len(rep_cases),
+            "kb_written": kb_written,
+            "output_dir": str(output_dir),
+        }
+
+    def _run_eval_script(
+        self,
+        workspace: Path,
+        *,
+        bench_root: Path,
+        track: str,
+        mode: str,
+        case_ids: list[str] | None,
+        device: str,
+        timeout: int,
+        with_perf: bool,
+        feedback_path: Path | None,
+    ) -> EvalResult:
+        workspace = Path(workspace).resolve()
+        bench_root = Path(bench_root).resolve()
+        eval_script = bench_root / "scripts" / "run_evaluation.sh"
+        task_meta = self.load_task(workspace)
+        op_name = task_meta.name
+        cand_id = _candidate_fingerprint(workspace, track)
+
+        eval_dir = workspace / ("fast_eval" if mode == "fast" else "evaluations")
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        report_json = eval_dir / f"cann_bench_{mode}_report.json"
+
+        source_dir = workspace / "submission" if (workspace / "submission").is_dir() else workspace
+        cmd = [
+            "bash",
+            str(eval_script),
+            "--source-dir", str(source_dir),
+            "--operator", op_name,
+        ]
+        if case_ids:
+            for cid in case_ids:
+                cmd += ["--case-id", str(cid)]
+        if not with_perf:
+            cmd.append("--no-perf")
+        extra_args = os.environ.get("SEAM_CANN_BENCH_EXTRA_ARGS", "").strip()
+        if extra_args:
+            cmd.extend(extra_args.split())
+
+        if not eval_script.is_file():
+            res = EvalResult(
+                benchmark=self.name,
+                track=track,
+                mode=mode,
+                status="infra_error",
+                compile_ok=False,
+                passed=0,
+                total=len(task_meta.cases),
+                error_stage="infra",
+                error_summary=f"CANN Bench evaluation script not found: {eval_script}",
+                duration_s=0.0,
+                candidate_id=cand_id,
+            )
+            self._persist_result(workspace, res, op_name, eval_dir, feedback_path)
+            return res
+
+        started = time.time()
+        with npu_lease(device, kind="fast" if mode == "fast" else "full") as leased_dev:
+            env = os.environ.copy()
+            env["ASCEND_RT_VISIBLE_DEVICES"] = str(leased_dev)
+            env["SEAM_CANN_BENCH_TRACK"] = track
+            env["SEAM_CANN_BENCH_REPORT_OUT"] = str(report_json)
+            rc, stdout, stderr, timed_out = run_with_pg_timeout(
+                cmd,
+                timeout=timeout,
+                cwd=str(bench_root),
+                env=env,
+            )
+            if timed_out:
+                rc = 124
+        dur = time.time() - started
+
+        # Locate JSON report produced either at SEAM_CANN_BENCH_REPORT_OUT or stdout path hint
+        parsed_json: dict[str, Any] | None = None
+        actual_report = ""
+        candidate_reports = [report_json]
+        for match in re.findall(r"(/[^\s\"']+\.json)", stdout + "\n" + stderr):
+            p = Path(match)
+            if p.is_file():
+                candidate_reports.append(p)
+        for rp in candidate_reports:
+            if rp.is_file():
+                try:
+                    loaded = json.loads(rp.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(loaded, dict):
+                        parsed_json = loaded
+                        actual_report = str(rp)
+                        break
+                except json.JSONDecodeError:
+                    continue
+
+        result = parse_cann_bench_report(
+            parsed_json,
+            stdout=stdout,
+            stderr=stderr,
+            returncode=rc,
+            track=track,
+            mode=mode,
+            duration_s=dur,
+            raw_report_path=actual_report,
+            candidate_id=cand_id,
+        )
+        self._persist_result(workspace, result, op_name, eval_dir, feedback_path)
+        return result
+
+    def _persist_result(
+        self,
+        workspace: Path,
+        result: EvalResult,
+        task_name: str,
+        eval_dir: Path,
+        feedback_path: Path | None,
+    ) -> None:
+        summary_file = eval_dir / "result.json"
+        summary_file.write_text(json.dumps(result.to_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        envelope = result.to_feedback_envelope(task_name=task_name)
+        if feedback_path is not None:
+            feedback_path.parent.mkdir(parents=True, exist_ok=True)
+            with feedback_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(envelope, ensure_ascii=False) + "\n")
+        if result.mode != "fast":
+            replay = {
+                "benchmark": self.name,
+                "track": result.track,
+                "operator_passed": result.operator_passed,
+                "passed": result.passed,
+                "total": result.total,
+                "failed_uuids": [
+                    str(fc.get("case_id") or fc.get("uuid"))
+                    for fc in result.failed_cases
+                    if fc.get("case_id") or fc.get("uuid")
+                ],
+                "perf": result.perf.to_dict() if result.perf.has_data() else {},
+            }
+            (workspace / "replay.json").write_text(json.dumps(replay, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def fast_eval(
+        self,
+        workspace: Path,
+        *,
+        bench_root: Path,
+        track: str = "ascendc",
+        case_ids: list[str] | None = None,
+        device: str = "0",
+        timeout: int = 300,
+        feedback_path: Path | None = None,
+    ) -> EvalResult:
+        selected_ids = list(case_ids) if case_ids else []
+        if not selected_ids:
+            req_csv = Path(workspace) / "task_card" / "required_cases.csv"
+            if req_csv.is_file():
+                with req_csv.open(newline="", encoding="utf-8") as fh:
+                    selected_ids = [r["uuid"] for r in csv.DictReader(fh) if r.get("uuid")][:8]
+        return self._run_eval_script(
+            workspace,
+            bench_root=bench_root,
+            track=track,
+            mode="fast",
+            case_ids=selected_ids or None,
+            device=device,
+            timeout=timeout,
+            with_perf=False,
+            feedback_path=feedback_path,
+        )
+
+    def full_eval(
+        self,
+        workspace: Path,
+        *,
+        bench_root: Path,
+        track: str = "ascendc",
+        device: str = "0",
+        timeout: int = 2400,
+        with_perf: bool = False,
+        feedback_path: Path | None = None,
+    ) -> EvalResult:
+        return self._run_eval_script(
+            workspace,
+            bench_root=bench_root,
+            track=track,
+            mode="perf" if with_perf else "full",
+            case_ids=None,
+            device=device,
+            timeout=timeout,
+            with_perf=with_perf,
+            feedback_path=feedback_path,
+        )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_card = sub.add_parser("task-card", help="Build SEAM task_card/ from a CANN Bench task dir")
+    p_card.add_argument("--task", required=True)
+    p_card.add_argument("--output", required=True)
+    p_card.add_argument("--track", default="ascendc")
+    p_card.add_argument("--kb-db", default="")
+    p_card.add_argument("--no-kb", action="store_true")
+    p_card.add_argument("--no-reference-unfold", action="store_true")
+
+    p_eval = sub.add_parser("eval", help="Run CANN Bench fast/full/perf evaluation")
+    p_eval.add_argument("--task", required=True)
+    p_eval.add_argument("--bench-root", required=True)
+    p_eval.add_argument("--track", default="ascendc")
+    p_eval.add_argument("--mode", choices=("fast", "full", "perf"), default="full")
+    p_eval.add_argument("--case-ids", default="", help="Comma-separated case IDs for fast mode")
+    p_eval.add_argument("--device", default="0")
+    p_eval.add_argument("--timeout", type=int, default=0)
+    p_eval.add_argument("--feedback", default="")
+
+    args = parser.parse_args()
+    adapter = CannBenchAdapter()
+
+    if args.cmd == "task-card":
+        task = adapter.load_task(Path(args.task))
+        info = adapter.build_task_card(
+            task,
+            Path(args.output),
+            track=args.track,
+            kb_db=Path(args.kb_db) if args.kb_db else None,
+            no_kb=args.no_kb,
+            no_reference_unfold=args.no_reference_unfold,
+        )
+        print(json.dumps(info, ensure_ascii=False))
+        return 0
+
+    fb = Path(args.feedback) if args.feedback else None
+    if args.mode == "fast":
+        cids = [c.strip() for c in args.case_ids.split(",") if c.strip()] or None
+        res = adapter.fast_eval(
+            Path(args.task),
+            bench_root=Path(args.bench_root),
+            track=args.track,
+            case_ids=cids,
+            device=args.device,
+            timeout=args.timeout or 300,
+            feedback_path=fb,
+        )
+    else:
+        res = adapter.full_eval(
+            Path(args.task),
+            bench_root=Path(args.bench_root),
+            track=args.track,
+            device=args.device,
+            timeout=args.timeout or 2400,
+            with_perf=(args.mode == "perf"),
+            feedback_path=fb,
+        )
+    print(json.dumps(res.to_dict(), ensure_ascii=False))
+    return 0 if res.operator_passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

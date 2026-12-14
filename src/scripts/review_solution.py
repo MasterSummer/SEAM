@@ -244,56 +244,77 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", required=True)
     parser.add_argument("--output", default="")
+    parser.add_argument("--benchmark", default=os.environ.get("SEAM_BENCHMARK", "npu_kernelbench"))
+    parser.add_argument("--track", default=os.environ.get("SEAM_TRACK", "ascendc"))
     args = parser.parse_args()
     task = Path(args.task).resolve()
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from bench_adapters.base import normalize_benchmark_name
+    from tracks import get_track, normalize_track_name
+
+    benchmark = normalize_benchmark_name(args.benchmark)
+    track = normalize_track_name(args.track)
     critical, warnings = [], []
     solution_path = task / "solution.json"
     candidate_id = sha256_prefix(solution_path)
-    if not solution_path.is_file():
-        critical.append("solution.json missing")
-        solution = {}
-    else:
-        try:
-            parsed_sol = json.loads(solution_path.read_text(encoding="utf-8", errors="replace"))
-            solution = parsed_sol if isinstance(parsed_sol, dict) else {}
-            if not isinstance(parsed_sol, dict):
-                critical.append("solution.json is not a JSON object")
-        except (json.JSONDecodeError, OSError) as exc:
-            critical.append(f"solution.json invalid JSON: {exc}")
+    solution: dict = {}
+
+    if benchmark == "npu_kernelbench" and track == "ascendc":
+        if not solution_path.is_file():
+            critical.append("solution.json missing")
             solution = {}
+        else:
+            try:
+                parsed_sol = json.loads(solution_path.read_text(encoding="utf-8", errors="replace"))
+                solution = parsed_sol if isinstance(parsed_sol, dict) else {}
+                if not isinstance(parsed_sol, dict):
+                    critical.append("solution.json is not a JSON object")
+            except (json.JSONDecodeError, OSError) as exc:
+                critical.append(f"solution.json invalid JSON: {exc}")
+                solution = {}
 
-    # 1. solution sources vs workspace files
-    for entry in solution.get("sources") or []:
-        path = task / entry.get("path", "")
-        content = entry.get("content", "")
-        if not path.is_file():
-            critical.append(f"source missing: {entry.get('path')}")
-        elif path.read_text(errors="replace") != content:
-            critical.append(f"source drifted from solution.json: {entry.get('path')}")
+        # 1. solution sources vs workspace files
+        for entry in solution.get("sources") or []:
+            path = task / entry.get("path", "")
+            content = entry.get("content", "")
+            if not path.is_file():
+                critical.append(f"source missing: {entry.get('path')}")
+            elif path.read_text(errors="replace") != content:
+                critical.append(f"source drifted from solution.json: {entry.get('path')}")
 
-    # 2. debug/probe/TODO kernels
-    kernel_dir = task / "op_kernel"
-    if kernel_dir.is_dir():
-        cpp_files = list(kernel_dir.glob("*.cpp"))
-        for path in cpp_files:
-            text = path.read_text(errors="replace")
-            if "probe" in path.name.lower():
-                critical.append(f"probe named as final kernel: {path.name}")
-            if "TODO" in text:
-                critical.append(f"TODO left in kernel: {path.name}")
-            if "debug build" in text.lower():
-                critical.append(f"debug build submitted as final kernel: {path.name}")
-            elif "DEBUG" in text:
-                warnings.append(f"debug marker in kernel: {path.name}")
-        if not cpp_files or not any("TODO" not in p.read_text(errors="replace") for p in cpp_files):
-            critical.append("op_kernel contains only TODO/empty sources")
+        # 2. debug/probe/TODO kernels
+        kernel_dir = task / "op_kernel"
+        if kernel_dir.is_dir():
+            cpp_files = list(kernel_dir.glob("*.cpp"))
+            for path in cpp_files:
+                text = path.read_text(errors="replace")
+                if "probe" in path.name.lower():
+                    critical.append(f"probe named as final kernel: {path.name}")
+                if "TODO" in text:
+                    critical.append(f"TODO left in kernel: {path.name}")
+                if "debug build" in text.lower():
+                    critical.append(f"debug build submitted as final kernel: {path.name}")
+                elif "DEBUG" in text:
+                    warnings.append(f"debug marker in kernel: {path.name}")
+            if not cpp_files or not any("TODO" not in p.read_text(errors="replace") for p in cpp_files):
+                critical.append("op_kernel contains only TODO/empty sources")
 
-    # 3. general static Ascend C boundary/sync checks, Python API policy & input-aliasing guard
-    warnings.extend(static_boundary_warnings(task))
-    api_crit, api_warn = check_python_api_policy(task, solution)
-    critical.extend(api_crit)
-    warnings.extend(api_warn)
-    warnings.extend(check_inplace_input_mutation(task, solution))
+        # 3. general static Ascend C boundary/sync checks, Python API policy & input-aliasing guard
+        warnings.extend(static_boundary_warnings(task))
+        api_crit, api_warn = check_python_api_policy(task, solution)
+        critical.extend(api_crit)
+        warnings.extend(api_warn)
+        warnings.extend(check_inplace_input_mutation(task, solution))
+    else:
+        track_spec = get_track(track)
+        audit = track_spec.static_audit(task, benchmark=benchmark)
+        critical.extend(audit.critical)
+        warnings.extend(audit.warnings)
+        if track == "ascendc":
+            warnings.extend(static_boundary_warnings(task))
+        warnings.extend(check_inplace_input_mutation(task, solution))
 
     # 4. local smoke result and cumulative required case coverage for current candidate
     local = {}
@@ -350,6 +371,8 @@ def main() -> int:
     status = "fail" if critical else ("warn" if warnings else "pass")
     report = {
         "status": status,
+        "benchmark": benchmark,
+        "track": track,
         "candidate_id": candidate_id,
         "critical": critical,
         "warnings": warnings,
