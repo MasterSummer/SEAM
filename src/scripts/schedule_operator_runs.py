@@ -417,6 +417,10 @@ def main() -> int:
                         help="implementation track: ascendc (default), tilelang, pypto, or triton")
     parser.add_argument("--perf-mode", default=os.environ.get("SEAM_PERF_MODE", ""),
                         help="performance mode: off, eval_only, or optimize (default: off for npu_kernelbench, eval_only for cann_bench)")
+    parser.add_argument("--perf-rounds", type=int, default=int(os.environ.get("SEAM_PERF_ROUNDS", "0") or "0"),
+                        help="Stage 2 correctness-locked performance rounds when --perf-mode optimize (0 = runner default)")
+    parser.add_argument("--perf-reserve", type=int, default=int(os.environ.get("SEAM_PERF_RESERVE", "0") or "0"),
+                        help="budget reserved for Stage 2 perf optimization in seconds (0 = runner default)")
     parser.add_argument("--python", default=os.environ.get("FAST_PYTHON", sys.executable))
     args = parser.parse_args()
     ablation_tag, ablation_env = parse_ablation_flags(args.ablation, env=dict(os.environ))
@@ -608,6 +612,10 @@ def main() -> int:
                 cmd += ["--track", track]
             if perf_mode != ("eval_only" if benchmark == "cann_bench" else "off"):
                 cmd += ["--perf-mode", perf_mode]
+            if args.perf_rounds > 0:
+                cmd += ["--perf-rounds", str(args.perf_rounds)]
+            if args.perf_reserve > 0:
+                cmd += ["--perf-reserve", str(args.perf_reserve)]
             if args.skip_ref_audit:
                 cmd.append("--skip-ref-audit")
             if task_state.eval_only:

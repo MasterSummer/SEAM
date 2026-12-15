@@ -55,9 +55,9 @@ def _make_mock_cann_bench(tmp_path: Path, *, eval_behavior: str = "pass") -> tup
 
     (l4_task / "desc.md").write_text("# SparseAttn\nFused sparse attention.\n", encoding="utf-8")
     (l4_task / "proto.json").write_text(json.dumps({"name": "SparseAttn", "level": "level4"}), encoding="utf-8")
-    (l4_task / "golden.py").write_text("def golden(q, k, v):\n    return q\n", encoding="utf-8")
+    (l4_task / "golden.py").write_text("def golden(q):\n    return q\n", encoding="utf-8")
     (l4_task / "cases.csv").write_text(
-        "case_id,shape,dtype\ns0,\"[1, 8, 64]\",bfloat16\ns1,\"[4, 16, 1024]\",bfloat16\n",
+        "case_id,input_shape,dtype\ns0,\"[[1, 8, 64]]\",\"[\\\"bfloat16\\\"]\"\ns1,\"[[4, 16, 1024]]\",\"[\\\"bfloat16\\\"]\"\n",
         encoding="utf-8",
     )
 
@@ -602,3 +602,274 @@ def test_review_solution_merges_full_eval_coverage_and_scheduler_resumes_submiss
 
     import schedule_operator_runs as sched  # noqa: E402
     assert sched.should_resume_existing(tmp_path / "out") is True
+
+
+def test_cann_bench_fast_perf_mode_baseline_injection_and_summary(tmp_path: Path):
+    bench_root, l1_task = _make_mock_cann_bench(tmp_path, eval_behavior="pass")
+    meta_dir = bench_root / "tasks" / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    (meta_dir / "910b3.json").write_text(
+        json.dumps(
+            {
+                "_metadata": {"hardware": "910b3"},
+                "level1": {
+                    "exp": {
+                        "1": {"baseline_perf_us": 100.0, "t_hw_us": 33.333},
+                        "2": {"baseline_perf_us": 200.0, "t_hw_us": 66.667},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ws = tmp_path / "ws_perf"
+    ws.mkdir()
+    for f in l1_task.iterdir():
+        (ws / f.name).write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
+
+    adapter = CannBenchAdapter()
+    task = adapter.load_task(l1_task)
+    adapter.build_task_card(task, ws / "task_card", track="ascendc")
+
+    cases_csv = (ws / "task_card" / "cases.csv").read_text(encoding="utf-8")
+    assert "baseline_perf_us" in cases_csv
+    assert "100.000" in cases_csv
+    bp = json.loads((ws / "task_card" / "boundary_profile.json").read_text(encoding="utf-8"))
+    assert bp["baseline_hardware"] == "910b3"
+    assert bp["baseline_cases_available"] == 2
+
+    # Partial single-case quick perf probe: must pass --case-id 1, --warmup 1, --repeat 3
+    # and write under fast_eval/perf_fast_result.json without touching evaluations/result.json
+    r_pfast = adapter.full_eval(
+        ws,
+        bench_root=bench_root,
+        track="ascendc",
+        device="2",
+        with_perf=True,
+        case_ids=["1"],
+        warmup=1,
+        repeat=3,
+    )
+    assert r_pfast.operator_passed is True
+    assert r_pfast.perf.latency_us == pytest.approx(42.5)
+    assert (ws / "fast_eval" / "perf_fast_result.json").is_file()
+    assert (ws / "fast_eval" / "perf_fast_summary.md").is_file()
+    assert not (ws / "evaluations" / "result.json").exists()
+    assert not (ws / "evaluations" / "perf_result.json").exists()
+    args_txt = (ws / "fast_eval" / "reports_perf_fast" / "mock_invoked.args").read_text(encoding="utf-8")
+    assert "--case-id\n1" in args_txt
+    assert "--warmup\n1" in args_txt
+    assert "--repeat\n3" in args_txt
+    assert "--no-perf" not in args_txt
+    summary_md = (ws / "fast_eval" / "perf_fast_summary.md").read_text(encoding="utf-8")
+    assert "Slowest / Lowest-Speedup Cases First" in summary_md
+    assert "100.00" in summary_md
+
+
+def test_collect_golden_baselines_dry_run_and_optional_cpu_microbench(tmp_path: Path):
+    bench_root, l1_task = _make_mock_cann_bench(tmp_path, eval_behavior="pass")
+    meta_path = bench_root / "tasks" / "metadata" / "910b3.json"
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    # Pre-populate level1/exp completely; leave level4/sparse_attn missing
+    meta_path.write_text(
+        json.dumps(
+            {
+                "_metadata": {"hardware": "910b3"},
+                "level1": {
+                    "exp": {
+                        "1": {"baseline_perf_us": 12.3, "t_hw_us": 4.1},
+                        "2": {"baseline_perf_us": 24.6, "t_hw_us": 8.2},
+                        "3": {"baseline_perf_us": 48.9, "t_hw_us": 16.3},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    import collect_cann_bench_golden_baselines as cg  # noqa: E402
+
+    dry = cg.merge_golden_baselines(bench_root, meta_path, dry_run=True)
+    assert dry["missing_ops"] == 1
+    assert dry["ops"][0]["op"] == "level4/sparse_attn"
+
+    try:
+        import torch  # noqa: F401, PLC0415
+        has_torch = True
+    except ImportError:
+        has_torch = False
+
+    if has_torch:
+        import bench_kernel_fast as bkf  # noqa: E402
+
+        bres = bkf.bench_cases(l1_task, case_ids=["1", "2"], warmup=1, repeat=2, cpu_mode=True, golden_only=True)
+        assert bres["status"] == "ok"
+        assert len(bres["cases"]) == 2
+        assert bres["cases"][0]["golden_us"] > 0
+
+        # Non-destructive merge preserves existing level1/exp and populates level4/sparse_attn
+        merged = cg.merge_golden_baselines(
+            bench_root, meta_path, warmup=1, repeat=2, cpu_mode=True, dry_run=False
+        )
+        assert merged["collected_cases"] == 2
+        saved = json.loads(meta_path.read_text(encoding="utf-8"))
+        assert saved["level1"]["exp"]["1"]["baseline_perf_us"] == pytest.approx(12.3)
+        assert saved["level4"]["sparse_attn"]["s0"]["baseline_perf_us"] > 0
+        assert saved["level4"]["sparse_attn"]["s0"]["t_hw_us"] >= 1.0
+
+
+def test_run_operator_agent_stage2_optimize_promote_and_rollback(tmp_path: Path):
+    """End-to-end state-machine test of --perf-mode optimize:
+    Phase 1 writes v1 (pass, hap=0.40, lat=80us);
+    Stage 2 Round 1 upgrades to v2_fast (pass, hap=0.85, lat=25us) -> promoted to best_perf/;
+    Stage 2 Round 2 writes v3_broken (fails accuracy) -> rolled back to v2_fast automatically!
+    """
+    bench_root, l1_task = _make_mock_cann_bench(tmp_path, eval_behavior="pass")
+    # Replace mock run_evaluation.sh with version-aware evaluator reading submission/op_kernel/exp.cpp
+    eval_sh = bench_root / "scripts" / "run_evaluation.sh"
+    eval_sh.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+HAS_NO_PERF=0
+SRC_DIR=""
+REPORTS_DIR=""
+prev=""
+for a in "$@"; do
+  [[ "$a" == "--no-perf" ]] && HAS_NO_PERF=1
+  [[ "$prev" == "--source-dir" ]] && SRC_DIR="$a"
+  [[ "$prev" == "--reports-dir" ]] && REPORTS_DIR="$a"
+  prev="$a"
+done
+mkdir -p "${REPORTS_DIR:-/tmp}"
+REPORT_FILE="${REPORTS_DIR:-/tmp}/eval_report_mock.json"
+python3 - "$SRC_DIR" "$REPORT_FILE" "$HAS_NO_PERF" <<'PY'
+import json, pathlib, sys
+src_dir, out_path, no_perf = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3] == "1"
+cpp = src_dir / "op_kernel" / "exp.cpp"
+txt = cpp.read_text(encoding="utf-8") if cpp.is_file() else ""
+if "V3_BROKEN" in txt:
+    report = {
+        "total_operators": 1, "total_cases": 2, "passed_cases": 1, "failed_cases": 1,
+        "operators": [{"total_cases": 2, "passed_cases": 1, "failed_cases": 1, "compile_runtime_score": 1.0,
+                       "cases": [{"case_id": "1", "status": "success"}, {"case_id": "2", "status": "failed", "error_msg": "ULP mismatch"}]}]
+    }
+    rc = 1
+elif "V2_FAST" in txt:
+    report = {
+        "total_operators": 1, "total_cases": 2, "passed_cases": 2, "failed_cases": 0,
+        "operators": [{"total_cases": 2, "passed_cases": 2, "failed_cases": 0, "compile_runtime_score": 1.0,
+                       "performance_score": 0.0 if no_perf else 0.85, "avg_speedup": 0.0 if no_perf else 2.2,
+                       "cases": [{"case_id": "1", "status": "success", "elapsed_us": None if no_perf else 20.0},
+                                 {"case_id": "2", "status": "success", "elapsed_us": None if no_perf else 30.0}]}]
+    }
+    rc = 0
+else:
+    report = {
+        "total_operators": 1, "total_cases": 2, "passed_cases": 2, "failed_cases": 0,
+        "operators": [{"total_cases": 2, "passed_cases": 2, "failed_cases": 0, "compile_runtime_score": 1.0,
+                       "performance_score": 0.0 if no_perf else 0.40, "avg_speedup": 0.0 if no_perf else 0.7,
+                       "cases": [{"case_id": "1", "status": "success", "elapsed_us": None if no_perf else 70.0},
+                                 {"case_id": "2", "status": "success", "elapsed_us": None if no_perf else 90.0}]}]
+    }
+    rc = 0
+open(out_path, "w", encoding="utf-8").write(json.dumps(report))
+raise SystemExit(rc)
+PY
+""",
+        encoding="utf-8",
+    )
+    eval_sh.chmod(eval_sh.stat().st_mode | stat.S_IXUSR)
+
+    # Create mock dsh + portable timeout shim (for macOS where GNU timeout isn't in /usr/bin)
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    fake_timeout = fake_bin / "timeout"
+    fake_timeout.write_text(
+        "#!/usr/bin/env bash\n"
+        "while [[ \"$1\" == -* ]]; do\n"
+        "  [[ \"$1\" == --signal* || \"$1\" == -s || \"$1\" == -k ]] && shift\n"
+        "  shift\n"
+        "done\n"
+        "shift\n"
+        "exec \"$@\"\n",
+        encoding="utf-8",
+    )
+    fake_timeout.chmod(fake_timeout.stat().st_mode | stat.S_IXUSR)
+    counter_file = tmp_path / "dsh_calls.txt"
+    fake_dsh = fake_bin / "dsh"
+    fake_dsh.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+n=0
+[[ -f {str(counter_file)!r} ]] && n=$(cat {str(counter_file)!r})
+n=$((n + 1))
+echo "$n" > {str(counter_file)!r}
+mkdir -p submission/op_kernel
+if [[ "$n" -eq 1 ]]; then
+  echo 'extern "C" __global__ void exp_op() {{ /* V1_BASE */ }}' > submission/op_kernel/exp.cpp
+elif [[ "$n" -eq 2 ]]; then
+  echo 'extern "C" __global__ void exp_op() {{ /* V2_FAST */ }}' > submission/op_kernel/exp.cpp
+else
+  echo 'extern "C" __global__ void exp_op() {{ /* V3_BROKEN */ }}' > submission/op_kernel/exp.cpp
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_dsh.chmod(fake_dsh.stat().st_mode | stat.S_IXUSR)
+
+    out_dir = tmp_path / "run_opt"
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["SEAM_SKIP_KB_BUILD"] = "1"
+    env["SEAM_TMPDIR"] = str(tmp_path / "seam_tmp")
+    env["UV_CACHE_DIR"] = str(tmp_path / "uv_cache")
+    env["PIP_CACHE_DIR"] = str(tmp_path / "pip_cache")
+    env["MODELSCOPE_CACHE"] = str(tmp_path / "ms_cache")
+    env["TEST_OPT_KEY"] = "dummy-key"
+
+    proc = subprocess.run(
+        [
+            "bash",
+            str(SCRIPTS_DIR / "run_operator_agent.sh"),
+            str(l1_task),
+            str(bench_root),
+            "--benchmark", "cann_bench",
+            "--track", "ascendc",
+            "--perf-mode", "optimize",
+            "--perf-rounds", "2",
+            "--perf-reserve", "30",
+            "--min-perf-budget", "5",
+            "--task-budget", "120",
+            "--target-soc", "Ascend910B3",
+            "--device", "0",
+            "--api-key-env", "TEST_OPT_KEY",
+            "--operator-output-dir", str(out_dir),
+            "--no-triage-agent",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    run_meta = json.loads((out_dir / "run.json").read_text(encoding="utf-8"))
+    assert run_meta["perf_mode"] == "optimize"
+    assert run_meta["perf_rounds_used"] == 2
+    assert run_meta["baseline_hap_score"] == pytest.approx(0.40)
+    assert run_meta["baseline_latency_us"] == pytest.approx(80.0)
+    assert run_meta["best_hap_score"] == pytest.approx(0.85)
+    assert run_meta["best_latency_us"] == pytest.approx(25.0)
+    assert run_meta["hap_score"] == pytest.approx(0.85)
+    assert run_meta["latency_us"] == pytest.approx(25.0)
+    assert run_meta["full_exit"] == 0
+    assert run_meta["harness_tampered"] is False
+    # Round 2 broke accuracy, so submission/ MUST have rolled back to V2_FAST!
+    final_cpp = (out_dir / "workspace" / "submission" / "op_kernel" / "exp.cpp").read_text(encoding="utf-8")
+    assert "V2_FAST" in final_cpp
+    assert "V3_BROKEN" not in final_cpp
+    assert (out_dir / "workspace" / "best_correct" / "submission" / "op_kernel" / "exp.cpp").is_file()
+    assert (out_dir / "workspace" / "best_perf" / "perf_meta.json").is_file()
+    assert (out_dir / "perf-opt-1.prompt.txt").is_file()
+    assert (out_dir / "perf-opt-2.prompt.txt").is_file()

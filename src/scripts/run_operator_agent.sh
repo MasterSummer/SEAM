@@ -52,6 +52,9 @@ Options:
   --benchmark NAME           Benchmark suite: npu_kernelbench (default) or cann_bench
   --track NAME               Implementation track: ascendc (default), tilelang, pypto, or triton
   --perf-mode MODE           Perf phase: off, eval_only, or optimize (auto: off for npu_kernelbench, eval_only for cann_bench)
+  --perf-rounds N            Stage 2 correctness-locked performance optimization rounds when --perf-mode optimize (default 2)
+  --perf-reserve SEC         Budget reserved for Stage 2 performance optimization when --perf-mode optimize (default 1800)
+  --min-perf-budget SEC      Minimum remaining budget to start a Stage 2 perf round (default 600)
   -h, --help
 USAGE
 }
@@ -91,6 +94,9 @@ BUILD_JOBS="${SEAM_BUILD_JOBS:-}"
 BENCHMARK="${SEAM_BENCHMARK:-npu_kernelbench}"
 TRACK="${SEAM_TRACK:-ascendc}"
 PERF_MODE="${SEAM_PERF_MODE:-}"
+PERF_ROUNDS="${SEAM_PERF_ROUNDS:-}"
+PERF_RESERVE="${SEAM_PERF_RESERVE:-}"
+MIN_PERF_BUDGET="${SEAM_MIN_PERF_BUDGET:-600}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -128,6 +134,9 @@ while [[ $# -gt 0 ]]; do
     --benchmark) BENCHMARK="$2"; shift 2 ;;
     --track) TRACK="$2"; shift 2 ;;
     --perf-mode) PERF_MODE="$2"; shift 2 ;;
+    --perf-rounds) PERF_ROUNDS="$2"; shift 2 ;;
+    --perf-reserve) PERF_RESERVE="$2"; shift 2 ;;
+    --min-perf-budget) MIN_PERF_BUDGET="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -158,6 +167,20 @@ case "$PERF_MODE" in
 esac
 if [[ -z "$TASK_BUDGET" ]]; then
   TASK_BUDGET="10800"
+fi
+if [[ -z "$PERF_ROUNDS" ]]; then
+  if [[ "$BENCHMARK" == "cann_bench" && "$PERF_MODE" == "optimize" ]]; then
+    PERF_ROUNDS="2"
+  else
+    PERF_ROUNDS="0"
+  fi
+fi
+if [[ -z "$PERF_RESERVE" ]]; then
+  if [[ "$BENCHMARK" == "cann_bench" && "$PERF_MODE" == "optimize" ]]; then
+    PERF_RESERVE="1800"
+  else
+    PERF_RESERVE="0"
+  fi
 fi
 export SEAM_BENCHMARK="$BENCHMARK"
 export SEAM_TRACK="$TRACK"
@@ -344,6 +367,11 @@ fi
 
 HAP_SCORE=""
 LATENCY_US=""
+BASELINE_HAP_SCORE=""
+BASELINE_LATENCY_US=""
+BEST_HAP_SCORE=""
+BEST_LATENCY_US=""
+PERF_ROUNDS_USED=0
 PERF_STATUS=""
 HARNESS_TAMPERED=0
 HARNESS_GIT_BEFORE=""
@@ -371,13 +399,15 @@ write_run_json() {
     "$REVIEW_RC" "$BUILD_GATE" "$triage_dec" "$FULL_RC" "$FULL_DUR" \
     "$WORKSPACE" "$ref_status" "$RESUME" "$EVAL_ONLY" "$REPAIR_ROUNDS_USED" "${DSH_API_ERROR:-0}" \
     "$ABLATION_TAG" "$ABLATION_BARE" "$ABLATION_NO_KB" "$ABLATION_NO_DIAG" "$ABLATION_NO_MULTISTAGE" "$ABLATION_NO_FAST_ITER" \
-    "$BENCHMARK" "$TRACK" "$PERF_MODE" "$HAP_SCORE" "$LATENCY_US" "$PERF_STATUS" "$HARNESS_TAMPERED" <<'PY'
+    "$BENCHMARK" "$TRACK" "$PERF_MODE" "$HAP_SCORE" "$LATENCY_US" "$PERF_STATUS" "$HARNESS_TAMPERED" \
+    "$PERF_ROUNDS_USED" "$BASELINE_HAP_SCORE" "$BASELINE_LATENCY_US" "$BEST_HAP_SCORE" "$BEST_LATENCY_US" <<'PY'
 import json, sys
 (
     path, run_id, task, attempts, rc, dur, review_rc, build_gate,
     triage_dec, full_rc, full_dur, workspace, ref_status, resume, eval_only, repair_rounds_used, dsh_api_error,
     ab_tag, ab_bare, ab_no_kb, ab_no_diag, ab_no_ms, ab_no_fi,
     benchmark, track, perf_mode, hap_raw, lat_raw, perf_status, harness_tampered,
+    perf_rounds_used, base_hap_raw, base_lat_raw, best_hap_raw, best_lat_raw,
 ) = sys.argv[1:]
 def _opt_float(raw: str):
     raw = raw.strip()
@@ -404,6 +434,11 @@ data = {
     "full_duration_s": int(full_dur),
     "hap_score": _opt_float(hap_raw),
     "latency_us": _opt_float(lat_raw),
+    "baseline_hap_score": _opt_float(base_hap_raw),
+    "baseline_latency_us": _opt_float(base_lat_raw),
+    "best_hap_score": _opt_float(best_hap_raw),
+    "best_latency_us": _opt_float(best_lat_raw),
+    "perf_rounds_used": int(perf_rounds_used),
     "perf_status": perf_status,
     "harness_tampered": bool(int(harness_tampered)),
     "repair_rounds_used": int(repair_rounds_used),
@@ -526,7 +561,19 @@ REPAIR_RESERVE="${REPAIR_RESERVE:-0}"
 if (( REPAIR_RESERVE < 0 || REPAIR_RESERVE >= TASK_BUDGET )); then
   REPAIR_RESERVE=0
 fi
-PHASE1_BUDGET=$((TASK_BUDGET - REPAIR_RESERVE))
+PERF_RESERVE="${PERF_RESERVE:-0}"
+if (( PERF_RESERVE < 0 )); then
+  PERF_RESERVE=0
+fi
+if (( PERF_RESERVE > TASK_BUDGET / 3 )); then
+  PERF_RESERVE=$((TASK_BUDGET / 3))
+fi
+TOTAL_RESERVE=$((REPAIR_RESERVE + PERF_RESERVE))
+if (( TOTAL_RESERVE >= TASK_BUDGET )); then
+  PERF_RESERVE=0
+  TOTAL_RESERVE="$REPAIR_RESERVE"
+fi
+PHASE1_BUDGET=$((TASK_BUDGET - TOTAL_RESERVE))
 DEADLINE=$((NOW + PHASE1_BUDGET))
 DEADLINE_HUMAN=$(python3 -c "import datetime; print(datetime.datetime.fromtimestamp($DEADLINE).strftime('%Y-%m-%d %H:%M:%S'))")
 
@@ -722,7 +769,11 @@ Core tools (primary loop):
   python3 $REPO_ROOT/src/scripts/bench_adapters/cann_bench.py eval --task $WORKSPACE --bench-root $KB_ROOT --track $TRACK --mode fast --case-ids 1-5 --device $DEVICE --feedback $WORKSPACE/feedback.jsonl
 - full 20-case accuracy evaluation (--no-perf; refuses unchanged source hash so always edit before re-running):
   python3 $REPO_ROOT/src/scripts/bench_adapters/cann_bench.py eval --task $WORKSPACE --bench-root $KB_ROOT --track $TRACK --mode full --device $DEVICE --timeout $FULL_TIMEOUT --feedback $WORKSPACE/feedback.jsonl
-- performance & HAP evaluation (ONLY after 100% accuracy passes):
+- ultra-fast (~5s) kernel timing & accuracy micro-bench vs golden.py (use during performance tuning!):
+  python3 $REPO_ROOT/src/scripts/bench_kernel_fast.py --task $WORKSPACE --bench-root $KB_ROOT --case-ids 1,4,5 --warmup 3 --repeat 10 --device $DEVICE --rebuild
+- quick single-case official msprof perf probe (~30s, does NOT overwrite full results):
+  python3 $REPO_ROOT/src/scripts/bench_adapters/cann_bench.py eval --task $WORKSPACE --bench-root $KB_ROOT --track $TRACK --mode perf --case-ids 1 --warmup 1 --repeat 3 --device $DEVICE
+- full 20-case performance & HAP evaluation (ONLY after 100% accuracy passes):
   python3 $REPO_ROOT/src/scripts/bench_adapters/cann_bench.py eval --task $WORKSPACE --bench-root $KB_ROOT --track $TRACK --mode perf --device $DEVICE --timeout $FULL_TIMEOUT --feedback $WORKSPACE/perf-feedback.jsonl${CANN_KB_TOOLS}
 - static anti-cheat & implementation review:
   python3 $REPO_ROOT/src/scripts/review_solution.py --task $WORKSPACE --benchmark cann_bench --track $TRACK
@@ -963,7 +1014,7 @@ DUR="$PHASE1_ELAPSED"
 # NEVER eroded by how long the post-agent authoritative full eval took!
 UNUSED_PHASE1=$(( PHASE1_BUDGET - PHASE1_ELAPSED ))
 if (( UNUSED_PHASE1 < 0 )); then UNUSED_PHASE1=0; fi
-AGENT_BUDGET_REMAIN=$(( REPAIR_RESERVE + UNUSED_PHASE1 ))
+AGENT_BUDGET_REMAIN=$(( REPAIR_RESERVE + PERF_RESERVE + UNUSED_PHASE1 ))
 if (( AGENT_BUDGET_REMAIN > TASK_BUDGET )); then AGENT_BUDGET_REMAIN="$TASK_BUDGET"; fi
 
 run_final_eval_and_diagnose() {
@@ -998,7 +1049,10 @@ run_final_eval_and_diagnose() {
 
     if [[ "$IS_PASS" == "1" && "$PERF_MODE" != "off" ]]; then
       echo "accuracy passed 100%; running CANN Bench perf/HAP eval (perf_mode=$PERF_MODE)..." >> "$OUT/agent.log"
-      mkdir -p "$WORKSPACE/best_correct"
+      if [[ -d "$WORKSPACE/submission" && ! -d "$WORKSPACE/best_correct/submission" ]]; then
+        mkdir -p "$WORKSPACE/best_correct"
+        cp -a "$WORKSPACE/submission" "$WORKSPACE/best_correct/submission"
+      fi
       set +e
       python3 "$REPO_ROOT/src/scripts/bench_adapters/cann_bench.py" eval \
         --task "$WORKSPACE" --bench-root "$KB_ROOT" --track "$TRACK" \
@@ -1014,6 +1068,19 @@ run_final_eval_and_diagnose() {
         PERF_STATUS="failed"
       fi
       [[ "$PERF_RC" -ne 0 && "$PERF_STATUS" == "passed" ]] && PERF_STATUS="partial"
+      if [[ -z "$BASELINE_HAP_SCORE" && -n "$HAP_SCORE" ]]; then BASELINE_HAP_SCORE="$HAP_SCORE"; fi
+      if [[ -z "$BASELINE_LATENCY_US" && -n "$LATENCY_US" ]]; then BASELINE_LATENCY_US="$LATENCY_US"; fi
+      if [[ -z "$BEST_HAP_SCORE" && -n "$HAP_SCORE" ]]; then BEST_HAP_SCORE="$HAP_SCORE"; fi
+      if [[ -z "$BEST_LATENCY_US" && -n "$LATENCY_US" ]]; then BEST_LATENCY_US="$LATENCY_US"; fi
+      if [[ -d "$WORKSPACE/submission" && ! -d "$WORKSPACE/best_perf/submission" ]]; then
+        mkdir -p "$WORKSPACE/best_perf"
+        cp -a "$WORKSPACE/submission" "$WORKSPACE/best_perf/submission"
+        python3 - "$WORKSPACE/best_perf/perf_meta.json" "$BEST_HAP_SCORE" "$BEST_LATENCY_US" <<'PY' 2>/dev/null || true
+import json, sys
+p, h, l = sys.argv[1], sys.argv[2], sys.argv[3]
+open(p, "w", encoding="utf-8").write(json.dumps({"hap_score": float(h) if h else None, "latency_us": float(l) if l else None}, indent=2) + "\n")
+PY
+      fi
     fi
 
     write_run_json "" "$REF_AUDIT_STATUS"
@@ -1252,6 +1319,148 @@ REPAIR_EOF
   if (( AGENT_BUDGET_REMAIN < 0 )); then AGENT_BUDGET_REMAIN=0; fi
   DUR=$(( DUR + REPAIR_USED ))
   run_final_eval_and_diagnose
+done
+
+# Stage 2: Correctness-Locked Performance Evolution Loop (CANN Bench --perf-mode optimize).
+# Only enters once full accuracy is 100% passed. Every round is gated on 100% accuracy AND
+# monotonic performance improvement; any accuracy regression or slowdown automatically rolls
+# back submission/ to best_perf/submission/ so correctness is NEVER lost!
+while [[ "$BENCHMARK" == "cann_bench" && "$PERF_MODE" == "optimize" && "$EVAL_ONLY" != "1" && "$IS_PASS" == "1" && "$PERF_ROUNDS_USED" -lt "$PERF_ROUNDS" ]]; do
+  REMAIN="$AGENT_BUDGET_REMAIN"
+  if (( REMAIN < MIN_PERF_BUDGET )); then
+    echo "stage2 perf optimization skipped: remaining_budget=${REMAIN}s < min_perf_budget=${MIN_PERF_BUDGET}s" >> "$OUT/agent.log"
+    break
+  fi
+  PERF_ROUNDS_USED=$((PERF_ROUNDS_USED + 1))
+  ATTEMPTS=$((ATTEMPTS + 1))
+  PERF_SUMMARY_TXT=""
+  if [[ -f "$WORKSPACE/evaluations/perf_summary.md" ]]; then
+    PERF_SUMMARY_TXT=$(head -n 80 "$WORKSPACE/evaluations/perf_summary.md")
+  fi
+  PERF_PROMPT="$OUT/perf-opt-${PERF_ROUNDS_USED}.prompt.txt"
+  cat > "$PERF_PROMPT" <<PERF_EOF
+STAGE 2 PERFORMANCE OPTIMIZATION ROUND ${PERF_ROUNDS_USED}/${PERF_ROUNDS} (CANN Bench / track: ${TRACK}, remaining budget: ${REMAIN}s)
+
+Your operator ALREADY passed 100% full accuracy and is safely snapshotted in \`$WORKSPACE/best_perf/submission/\`.
+Current best baseline: hap_score=${BEST_HAP_SCORE:-none}, mean_latency_us=${BEST_LATENCY_US:-none}.
+
+${PERF_SUMMARY_TXT}
+
+Your goal: significantly reduce latency (us) and increase speedup / HAP WITHOUT regressing accuracy on ANY of the 20 cases!
+Scoring intuition (with t_hw = baseline/3): 0.5x -> 25 pts, 1.0x -> 50 pts, 2.0x -> 80 pts, 3.0x -> 100 pts.
+Red flag: if a case with >= 1M elements takes > 1000 us, you almost certainly have a single-core or scalar loop!
+
+Fast timing tools (use these to measure every single optimization hypothesis BEFORE full eval):
+1. Ultra-fast (~5s) micro-bench (rebuilds, verifies accuracy vs golden.py, measures golden_us vs cand_us):
+   python3 $REPO_ROOT/src/scripts/bench_kernel_fast.py --task $WORKSPACE --bench-root $KB_ROOT --case-ids 1,4,5 --warmup 3 --repeat 10 --device $DEVICE --rebuild
+2. Quick single-case official msprof perf probe (~30s):
+   python3 $REPO_ROOT/src/scripts/bench_adapters/cann_bench.py eval --task $WORKSPACE --bench-root $KB_ROOT --track $TRACK --mode perf --case-ids 1 --warmup 1 --repeat 3 --device $DEVICE
+3. Full 20-case accuracy verification (--no-perf) before finishing:
+   python3 $REPO_ROOT/src/scripts/bench_adapters/cann_bench.py eval --task $WORKSPACE --bench-root $KB_ROOT --track $TRACK --mode full --device $DEVICE --timeout $FULL_TIMEOUT
+
+Ordered Ascend NPU optimization ladder (apply highest-leverage wins first):
+1. **Multi-core parallelism**: ensure \`blockDim\` utilizes all available AI Cores / Vector Cores (e.g. 20 AIC / 40 AIV on 910B3) across batch, outer dims, or output tiles.
+2. **UB vectorization**: replace ANY scalar element/byte loops (\`GetValue\`/\`SetValue\`) with wide 32B-aligned UB vector instructions (\`DataCopy\`/\`DataCopyPad\` + \`Add\`/\`Mul\`/\`Exp\`/\`Reduce*\`).
+3. **Double buffering & large tiles**: maximize tile size within UB capacity and use \`PIPELINE_DEPTH=2\` to overlap MTE2 / Vector / MTE3.
+4. **Stage fusion & cast folding**: fuse sequential sub-kernels to eliminate intermediate GM roundtrips; avoid redundant dtype casts.
+5. **Cube Matmul**: for GEMM / Conv / Attention QK & PV, use Ascend C Cube \`Matmul\` instead of vector/scalar inner products.
+
+Rules (STRICT):
+- NEVER modify any file under \`$REPO_ROOT\` or \`$KB_ROOT\`, and NEVER touch original task spec files.
+- Keep edits focused (prefer surgical \`edit\` over blind rewrites); verify both accuracy AND speedup after each change.
+- With <= 5 minutes left, stop editing, ensure \`submission/\` builds and passes \`--mode fast --case-ids 1-5\`, and finish cleanly so the harness runs authoritative accuracy + perf gating (automatic rollback to \`best_perf/\` occurs if accuracy regresses or perf worsens).
+PERF_EOF
+
+  echo "starting Stage 2 perf optimization round ${PERF_ROUNDS_USED}/${PERF_ROUNDS} (budget=${REMAIN}s, best_hap=${BEST_HAP_SCORE:-none}, best_lat=${BEST_LATENCY_US:-none})..." >> "$OUT/agent.log"
+  PERF_START=$(date +%s)
+  PERF_DEADLINE=$((PERF_START + REMAIN))
+  run_dsh_with_transport_retry "$REMAIN" "$PERF_PROMPT" "$PERF_DEADLINE"
+  PERF_USED=$(( $(date +%s) - PERF_START ))
+  AGENT_BUDGET_REMAIN=$(( AGENT_BUDGET_REMAIN - PERF_USED ))
+  if (( AGENT_BUDGET_REMAIN < 0 )); then AGENT_BUDGET_REMAIN=0; fi
+  DUR=$(( DUR + PERF_USED ))
+  check_harness_integrity
+
+  # Authoritative accuracy gate FIRST (never accept an inaccurate "fast" kernel!)
+  echo "stage2 perf round ${PERF_ROUNDS_USED}: authoritative accuracy gate..." >> "$OUT/agent.log"
+  set +e
+  python3 "$REPO_ROOT/src/scripts/bench_adapters/cann_bench.py" eval \
+    --task "$WORKSPACE" --bench-root "$KB_ROOT" --track "$TRACK" \
+    --mode full --allow-duplicate --device "$DEVICE" --timeout "$FULL_TIMEOUT" \
+    --feedback "$WORKSPACE/final-feedback.jsonl" >> "$OUT/agent.log" 2>&1
+  ACC_GATE_RC=$?
+  set -e
+  ACC_OK=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/final-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; print(1 if e.get('metrics',{}).get('operator_passed') else 0)" 2>/dev/null || echo 0)
+
+  if [[ "$ACC_OK" != "1" ]]; then
+    echo "stage2 perf round ${PERF_ROUNDS_USED}: ACCURACY REGRESSED (rc=$ACC_GATE_RC) — rolling back submission/ to best_perf/submission/" >> "$OUT/agent.log"
+    if [[ -d "$WORKSPACE/best_perf/submission" ]]; then
+      rm -rf "$WORKSPACE/submission"
+      cp -a "$WORKSPACE/best_perf/submission" "$WORKSPACE/submission"
+    fi
+    IS_PASS=1
+    FULL_RC=0
+    HAP_SCORE="$BEST_HAP_SCORE"
+    LATENCY_US="$BEST_LATENCY_US"
+    write_run_json "" "$REF_AUDIT_STATUS"
+    continue
+  fi
+
+  # Accuracy 100% preserved -> run authoritative full perf eval and compare monotonically!
+  echo "stage2 perf round ${PERF_ROUNDS_USED}: accuracy 100% preserved; running authoritative perf eval..." >> "$OUT/agent.log"
+  set +e
+  python3 "$REPO_ROOT/src/scripts/bench_adapters/cann_bench.py" eval \
+    --task "$WORKSPACE" --bench-root "$KB_ROOT" --track "$TRACK" \
+    --mode perf --allow-duplicate --device "$DEVICE" --timeout "$FULL_TIMEOUT" \
+    --feedback "$WORKSPACE/perf-feedback.jsonl" >> "$OUT/agent.log" 2>&1
+  set -e
+  NEW_HAP=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/perf-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; v=e.get('metrics',{}).get('hap_score'); print('' if v is None else v)" 2>/dev/null || echo "")
+  NEW_LAT=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/perf-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; v=e.get('metrics',{}).get('latency_us'); print('' if v is None else v)" 2>/dev/null || echo "")
+
+  IMPROVED=$(python3 - "$BEST_HAP_SCORE" "$BEST_LATENCY_US" "$NEW_HAP" "$NEW_LAT" <<'PY'
+import sys
+def f(s):
+    try:
+        return float(s) if s.strip() else None
+    except ValueError:
+        return None
+bh, bl, nh, nl = map(f, sys.argv[1:5])
+ok = False
+if nh is not None and (bh is None or nh > bh + 0.005):
+    ok = True
+elif (nh is None or bh is None or abs(nh - bh) <= 0.005) and nl is not None and (bl is None or nl < bl * 0.98):
+    ok = True
+print("1" if ok else "0")
+PY
+)
+  if [[ "$IMPROVED" == "1" ]]; then
+    echo "stage2 perf round ${PERF_ROUNDS_USED}: IMPROVED (hap ${BEST_HAP_SCORE:-none} -> ${NEW_HAP:-none}, lat ${BEST_LATENCY_US:-none} -> ${NEW_LAT:-none}) — promoting to best_perf/" >> "$OUT/agent.log"
+    BEST_HAP_SCORE="${NEW_HAP:-$BEST_HAP_SCORE}"
+    BEST_LATENCY_US="${NEW_LAT:-$BEST_LATENCY_US}"
+    HAP_SCORE="$BEST_HAP_SCORE"
+    LATENCY_US="$BEST_LATENCY_US"
+    if [[ -d "$WORKSPACE/submission" ]]; then
+      rm -rf "$WORKSPACE/best_perf/submission"
+      mkdir -p "$WORKSPACE/best_perf"
+      cp -a "$WORKSPACE/submission" "$WORKSPACE/best_perf/submission"
+      python3 - "$WORKSPACE/best_perf/perf_meta.json" "$BEST_HAP_SCORE" "$BEST_LATENCY_US" <<'PY' 2>/dev/null || true
+import json, sys
+p, h, l = sys.argv[1], sys.argv[2], sys.argv[3]
+open(p, "w", encoding="utf-8").write(json.dumps({"hap_score": float(h) if h else None, "latency_us": float(l) if l else None}, indent=2) + "\n")
+PY
+    fi
+  else
+    echo "stage2 perf round ${PERF_ROUNDS_USED}: NO IMPROVEMENT (hap ${NEW_HAP:-none} vs best ${BEST_HAP_SCORE:-none}, lat ${NEW_LAT:-none} vs best ${BEST_LATENCY_US:-none}) — rolling back to best_perf/" >> "$OUT/agent.log"
+    if [[ -d "$WORKSPACE/best_perf/submission" ]]; then
+      rm -rf "$WORKSPACE/submission"
+      cp -a "$WORKSPACE/best_perf/submission" "$WORKSPACE/submission"
+    fi
+    HAP_SCORE="$BEST_HAP_SCORE"
+    LATENCY_US="$BEST_LATENCY_US"
+  fi
+  IS_PASS=1
+  FULL_RC=0
+  write_run_json "" "$REF_AUDIT_STATUS"
 done
 
 # Always run Timeout/Failure Triage Subagent (records 'done' if passed; probes & decides if not).

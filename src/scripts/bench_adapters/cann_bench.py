@@ -384,6 +384,7 @@ def parse_cann_bench_report(
     failed_cases: list[dict[str, Any]] = []
     case_elapsed_us: list[float] = []
     case_perf_msgs: list[str] = []
+    case_timings: list[dict[str, Any]] = []
     if isinstance(raw_cases, list) and raw_cases:
         total = len(raw_cases)
         for idx, item in enumerate(raw_cases):
@@ -399,6 +400,16 @@ def parse_cann_bench_report(
             pmsg = str(item.get("performance_error_msg") or "").strip()
             if pmsg and pmsg not in case_perf_msgs:
                 case_perf_msgs.append(pmsg)
+            if el is not None or item.get("op_times") or pmsg:
+                case_timings.append(
+                    {
+                        "case_id": cid,
+                        "status": str(item.get("status") or ""),
+                        "elapsed_us": el,
+                        "op_times": item.get("op_times") if isinstance(item.get("op_times"), dict) else {},
+                        "performance_error_msg": pmsg,
+                    }
+                )
             if is_ok:
                 passed += 1
             else:
@@ -453,6 +464,8 @@ def parse_cann_bench_report(
     for k in ("score", "compilation_score", "compile_runtime_score", "function_score", "performance_score"):
         if k in data and k not in raw_perf_meta:
             raw_perf_meta[k] = data[k]
+    if case_timings:
+        raw_perf_meta["case_timings"] = case_timings
 
     perf = PerfMetrics(
         latency_us=latency_us,
@@ -522,6 +535,126 @@ def parse_cann_bench_report(
         raw_report_path=raw_report_path,
         candidate_id=candidate_id,
     )
+
+
+def _load_task_baselines(task_dir: Path, level: str, op_dir_name: str, bench_root: Path | None = None) -> tuple[str, dict[str, dict[str, float]]]:
+    """Load per-case {baseline_perf_us, t_hw_us} from tasks/metadata/<hw>.json if present."""
+    hw_pref = [
+        os.environ.get("SEAM_CANN_BENCH_HARDWARE", "").strip(),
+        "910b3",
+        "Ascend910B3",
+        "910b2",
+    ]
+    search_roots: list[Path] = []
+    if bench_root is not None:
+        search_roots.append(Path(bench_root) / "tasks" / "metadata")
+        search_roots.append(Path(bench_root) / "metadata")
+    cur = Path(task_dir).resolve()
+    for _ in range(5):
+        search_roots.append(cur / "metadata")
+        search_roots.append(cur / "tasks" / "metadata")
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+    seen_dirs: set[Path] = set()
+    for mdir in search_roots:
+        if mdir in seen_dirs or not mdir.is_dir():
+            continue
+        seen_dirs.add(mdir)
+        for hw in hw_pref:
+            if not hw:
+                continue
+            cand = mdir / f"{hw}.json"
+            if not cand.is_file():
+                continue
+            try:
+                blob = json.loads(cand.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            lvl_map = blob.get(level) if isinstance(blob, dict) else None
+            op_map = lvl_map.get(op_dir_name) if isinstance(lvl_map, dict) else None
+            if isinstance(op_map, dict) and op_map:
+                out: dict[str, dict[str, float]] = {}
+                for cid, entry in op_map.items():
+                    if isinstance(entry, dict):
+                        b_us = _extract_float(entry, "baseline_perf_us")
+                        t_hw = _extract_float(entry, "t_hw_us")
+                        if b_us is not None:
+                            out[str(cid)] = {"baseline_perf_us": b_us, "t_hw_us": t_hw or 0.0}
+                if out:
+                    return hw, out
+    return "", {}
+
+
+def write_perf_summary_md(
+    result: EvalResult,
+    output_path: Path,
+    *,
+    task_name: str,
+    baselines: dict[str, dict[str, float]] | None = None,
+) -> str:
+    """Write an actionable per-case performance & bottleneck summary markdown for the agent."""
+    baselines = baselines or {}
+    timings = result.perf.raw.get("case_timings") if isinstance(result.perf.raw, dict) else None
+    timings = timings if isinstance(timings, list) else []
+
+    lines = [
+        f"# Performance Summary — {task_name} ({result.track}, mode={result.mode})",
+        "",
+        f"- Accuracy gate: `{result.passed}/{result.total}` (`status={result.status}`)",
+        f"- Performance score (HAP): `{result.perf.hap_score}`",
+        f"- Mean latency: `{result.perf.latency_us} us` | Avg speedup: `{result.perf.speedup}`",
+        "",
+        "Scoring intuition (with `t_hw = baseline/3`): `0.5x -> 25`, `1.0x -> 50`, `2.0x -> 80`, `3.0x -> 100`.",
+        "",
+    ]
+    rows: list[tuple[float, str, float | None, float | None, float | None, str]] = []
+    for item in timings:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("case_id") or "")
+        el = _extract_float(item, "elapsed_us")
+        b_us = baselines.get(cid, {}).get("baseline_perf_us")
+        sp = (b_us / el) if (b_us and el and el > 0) else None
+        op_times = item.get("op_times") if isinstance(item.get("op_times"), dict) else {}
+        kernels = ", ".join(f"{k}:{v}" for k, v in list(op_times.items())[:4])
+        note = str(item.get("performance_error_msg") or "")
+        if not note and el is not None:
+            if sp is not None and sp < 0.2:
+                note = "VERY SLOW (<0.2x): check multi-core blockDim split, UB vectorization & scalar loops"
+            elif el > 2000.0 and sp is None:
+                note = "HIGH LATENCY (>2ms): check multi-core split / UB tiling / redundant GM roundtrips"
+            elif len(op_times) >= 3:
+                note = f"{len(op_times)} kernels launched: consider fusing stages to cut GM roundtrips"
+        sort_key = (sp if sp is not None else (1.0 / max(el, 1.0) if el else 9999.0))
+        rows.append((sort_key, cid, el, b_us, sp, f"{kernels} {note}".strip()))
+
+    if rows:
+        rows.sort(key=lambda r: r[0])
+        lines += [
+            "## Slowest / Lowest-Speedup Cases First",
+            "",
+            "| case_id | cand_us | baseline_us | speedup | kernels / bottleneck note |",
+            "|---|---:|---:|---:|---|",
+        ]
+        for _sk, cid, el, b_us, sp, note in rows[:12]:
+            el_s = f"{el:.2f}" if el is not None else "-"
+            b_s = f"{b_us:.2f}" if b_us is not None else "-"
+            sp_s = f"{sp:.2f}x" if sp is not None else "-"
+            lines.append(f"| {cid} | {el_s} | {b_s} | {sp_s} | {note[:160]} |")
+        lines.append("")
+
+    if result.perf.bottleneck_hints:
+        lines += ["## Profiler / Harness Notes", ""]
+        for h in result.perf.bottleneck_hints[:8]:
+            lines.append(f"- {h}")
+        lines.append("")
+
+    text = "\n".join(lines).strip() + "\n"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(text, encoding="utf-8")
+    return text
 
 
 class CannBenchAdapter(BenchmarkAdapter):
@@ -665,12 +798,14 @@ class CannBenchAdapter(BenchmarkAdapter):
         if task.reference_code.strip() and not no_reference_unfold:
             (output_dir / "reference.py").write_text(task.reference_code, encoding="utf-8")
 
-        # 3. cases.csv & required_cases.csv
+        # 3. cases.csv & required_cases.csv (with optional 910b3 baseline_perf_us target!)
+        bl_hw, baselines = _load_task_baselines(task.task_dir, task.level, task.task_dir.name)
         with (output_dir / "cases.csv").open("w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
-            w.writerow(["uuid", "tier", "dtype", "shape"])
+            w.writerow(["uuid", "tier", "dtype", "shape", "baseline_perf_us"])
             for c in task.cases:
-                w.writerow([c.case_id, c.tier, c.dtype, c.shape_summary])
+                b_us = baselines.get(str(c.case_id), {}).get("baseline_perf_us")
+                w.writerow([c.case_id, c.tier, c.dtype, c.shape_summary, f"{b_us:.3f}" if b_us is not None else ""])
 
         rep_cases = _select_representative_cases(task.cases, limit=8)
         with (output_dir / "required_cases.csv").open("w", newline="", encoding="utf-8") as fh:
@@ -691,6 +826,8 @@ class CannBenchAdapter(BenchmarkAdapter):
             "total_cases": len(task.cases),
             "tiers": tiers,
             "dtypes": dtypes,
+            "baseline_hardware": bl_hw,
+            "baseline_cases_available": len(baselines),
             "representative_case_ids": [c.case_id for c in rep_cases],
         }
         (output_dir / "boundary_profile.json").write_text(
@@ -742,6 +879,8 @@ class CannBenchAdapter(BenchmarkAdapter):
         with_perf: bool,
         feedback_path: Path | None,
         allow_duplicate: bool = True,
+        warmup: int = 0,
+        repeat: int = 0,
     ) -> EvalResult:
         workspace = Path(workspace).resolve()
         bench_root = Path(bench_root).resolve()
@@ -750,10 +889,12 @@ class CannBenchAdapter(BenchmarkAdapter):
         op_name = task_meta.name
         cand_id = _candidate_fingerprint(workspace, track)
 
-        eval_dir = workspace / ("fast_eval" if mode == "fast" else "evaluations")
-        reports_dir = eval_dir / f"reports_{mode}"
+        is_partial_perf = bool(mode == "perf" and case_ids)
+        eval_dir = workspace / ("fast_eval" if (mode == "fast" or is_partial_perf) else "evaluations")
+        report_tag = "perf_fast" if is_partial_perf else mode
+        reports_dir = eval_dir / f"reports_{report_tag}"
         reports_dir.mkdir(parents=True, exist_ok=True)
-        report_json = reports_dir / f"cann_bench_{mode}_report.json"
+        report_json = reports_dir / f"cann_bench_{report_tag}_report.json"
 
         # Prevent wasting 10+ min re-running authoritative full on unchanged source code
         if mode == "full" and not allow_duplicate:
@@ -832,6 +973,11 @@ class CannBenchAdapter(BenchmarkAdapter):
                         cmd += ["--case-id", str(case_ids[0])]
             if not with_perf:
                 cmd.append("--no-perf")
+            else:
+                if warmup > 0:
+                    cmd += ["--warmup", str(warmup)]
+                if repeat > 0:
+                    cmd += ["--repeat", str(repeat)]
             extra_args = os.environ.get("SEAM_CANN_BENCH_EXTRA_ARGS", "").strip()
             if extra_args:
                 cmd.extend(extra_args.split())
@@ -900,7 +1046,16 @@ class CannBenchAdapter(BenchmarkAdapter):
             raw_report_path=actual_report,
             candidate_id=cand_id,
         )
-        self._persist_result(workspace, result, op_name, eval_dir, feedback_path)
+        self._persist_result(
+            workspace,
+            result,
+            op_name,
+            eval_dir,
+            feedback_path,
+            partial_perf=is_partial_perf,
+            bench_root=bench_root,
+            task_meta=task_meta,
+        )
         return result
 
     def _persist_result(
@@ -910,12 +1065,35 @@ class CannBenchAdapter(BenchmarkAdapter):
         task_name: str,
         eval_dir: Path,
         feedback_path: Path | None,
+        *,
+        partial_perf: bool = False,
+        bench_root: Path | None = None,
+        task_meta: CanonicalTask | None = None,
     ) -> None:
-        # Keep perf-phase results in perf_result.json so PerfIntegrityError never
-        # overwrites an already-passed accuracy evaluations/result.json or replay.json!
-        summary_name = "perf_result.json" if result.mode == "perf" else "result.json"
+        # Keep perf-phase results separate so PerfIntegrityError or partial perf probes never
+        # overwrite an already-passed accuracy evaluations/result.json or authoritative perf_result.json!
+        if result.mode == "perf":
+            summary_name = "perf_fast_result.json" if partial_perf else "perf_result.json"
+        else:
+            summary_name = "result.json"
         summary_file = eval_dir / summary_name
         summary_file.write_text(json.dumps(result.to_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if result.mode == "perf":
+            op_dir_name = task_meta.task_dir.name if task_meta else workspace.name
+            lvl = task_meta.level if task_meta else ""
+            bp_file = workspace / "task_card" / "boundary_profile.json"
+            if bp_file.is_file():
+                try:
+                    bp = json.loads(bp_file.read_text(encoding="utf-8", errors="replace"))
+                    lvl = str(bp.get("level") or lvl)
+                except (OSError, json.JSONDecodeError):
+                    pass
+            snake_op = re.sub(r"(?<!^)(?=[A-Z])", "_", task_name).lower()
+            _hw, baselines = _load_task_baselines(workspace, lvl, snake_op, bench_root=bench_root)
+            if not baselines:
+                _hw, baselines = _load_task_baselines(workspace, lvl, op_dir_name, bench_root=bench_root)
+            md_name = "perf_fast_summary.md" if partial_perf else "perf_summary.md"
+            write_perf_summary_md(result, eval_dir / md_name, task_name=task_name, baselines=baselines)
         envelope = result.to_feedback_envelope(task_name=task_name)
         if feedback_path is not None:
             feedback_path.parent.mkdir(parents=True, exist_ok=True)
@@ -986,18 +1164,23 @@ class CannBenchAdapter(BenchmarkAdapter):
         with_perf: bool = False,
         feedback_path: Path | None = None,
         allow_duplicate: bool = True,
+        case_ids: list[str] | None = None,
+        warmup: int = 0,
+        repeat: int = 0,
     ) -> EvalResult:
         return self._run_eval_script(
             workspace,
             bench_root=bench_root,
             track=track,
             mode="perf" if with_perf else "full",
-            case_ids=None,
+            case_ids=case_ids if with_perf else None,
             device=device,
             timeout=timeout,
             with_perf=with_perf,
             feedback_path=feedback_path,
             allow_duplicate=allow_duplicate,
+            warmup=warmup,
+            repeat=repeat,
         )
 
 
@@ -1034,7 +1217,9 @@ def main() -> int:
     p_eval.add_argument("--bench-root", required=True)
     p_eval.add_argument("--track", default="ascendc")
     p_eval.add_argument("--mode", choices=("fast", "full", "perf"), default="full")
-    p_eval.add_argument("--case-ids", default="", help="Comma-separated case IDs or range (e.g. 1 or 1-5) for fast mode")
+    p_eval.add_argument("--case-ids", default="", help="Comma-separated case IDs or range (e.g. 1 or 1-5) for fast or quick perf mode")
+    p_eval.add_argument("--warmup", type=int, default=0, help="Warmup iterations for --mode perf (0 = cann-bench default)")
+    p_eval.add_argument("--repeat", type=int, default=0, help="Repeat iterations for --mode perf (0 = cann-bench default)")
     p_eval.add_argument("--device", default="0")
     p_eval.add_argument("--timeout", type=int, default=0)
     p_eval.add_argument("--feedback", default="")
@@ -1058,8 +1243,8 @@ def main() -> int:
         return 0
 
     fb = Path(args.feedback) if args.feedback else None
+    cids = _expand_case_ids_arg(args.case_ids) or None
     if args.mode == "fast":
-        cids = _expand_case_ids_arg(args.case_ids) or None
         res = adapter.fast_eval(
             Path(args.task),
             bench_root=Path(args.bench_root),
@@ -1070,15 +1255,19 @@ def main() -> int:
             feedback_path=fb,
         )
     else:
+        default_to = 600 if (args.mode == "perf" and cids) else 2400
         res = adapter.full_eval(
             Path(args.task),
             bench_root=Path(args.bench_root),
             track=args.track,
             device=args.device,
-            timeout=args.timeout or 2400,
+            timeout=args.timeout or default_to,
             with_perf=(args.mode == "perf"),
             feedback_path=fb,
             allow_duplicate=args.allow_duplicate,
+            case_ids=cids if args.mode == "perf" else None,
+            warmup=args.warmup,
+            repeat=args.repeat,
         )
     print(json.dumps(res.to_dict(), ensure_ascii=False))
     if res.status == "duplicate_skipped":
