@@ -342,18 +342,27 @@ def compute_launcher_timeout(
     repair_rounds: int = 1,
     eval_only: bool = False,
     extra_timeout: int = 1800,
+    perf_mode: str = "off",
+    perf_rounds: int = 0,
 ) -> int:
     """Compute hard outer timeout for one run_operator_agent.sh invocation.
 
-    Accounts for in-budget repair rounds that trigger additional authoritative full
-    evaluations, so the scheduler never kills a legitimate full eval mid-flight.
+    Accounts for in-budget repair rounds AND Stage 2 perf optimization gates
+    (accuracy + perf eval per round) so the scheduler never kills a legitimate
+    full/perf eval mid-flight.
     """
     extra = max(300, int(extra_timeout))
     full_t = max(60, int(full_timeout))
+    perf_eval_blocks = 0
+    if perf_mode == "eval_only":
+        perf_eval_blocks = 1
+    elif perf_mode == "optimize":
+        eff_perf_rounds = int(perf_rounds) if int(perf_rounds) > 0 else 3
+        perf_eval_blocks = 1 + 2 * eff_perf_rounds
     if eval_only:
-        return max(600, full_t + extra)
+        return max(600, full_t * (1 + (1 if perf_mode != "off" else 0)) + extra)
     rounds = max(0, int(repair_rounds))
-    return max(600, int(budget) + full_t * (1 + rounds) + extra)
+    return max(600, int(budget) + full_t * (1 + rounds + perf_eval_blocks) + extra)
 
 
 def main() -> int:
@@ -653,6 +662,8 @@ def main() -> int:
                 repair_rounds=args.repair_rounds,
                 eval_only=task_state.eval_only,
                 extra_timeout=args.launcher_extra_timeout,
+                perf_mode=perf_mode,
+                perf_rounds=args.perf_rounds,
             )
             log_file = task_state.out_dir / f"launcher-a{task_state.attempts}.log"
             interrupted = False

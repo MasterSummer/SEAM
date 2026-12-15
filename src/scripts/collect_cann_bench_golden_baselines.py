@@ -66,6 +66,7 @@ def merge_golden_baselines(
     device: str = "0",
     warmup: int = 5,
     repeat: int = 15,
+    op_timeout: int = 600,
     overwrite: bool = False,
     cpu_mode: bool = False,
     dry_run: bool = False,
@@ -95,9 +96,18 @@ def merge_golden_baselines(
     meta_hdr["golden_fallback_collected_at"] = dt.datetime.now().isoformat(timespec="seconds")
     meta_hdr["golden_fallback_formula"] = "t_hw_us = max(1.0, round(baseline_perf_us / 3.0, 3))"
     golden_ops_list = set(meta_hdr.get("golden_fallback_ops") or [])
+    dest = output_path or metadata_path
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    def _flush() -> None:
+        meta_hdr["golden_fallback_ops"] = sorted(golden_ops_list)
+        tmp = dest.with_suffix(dest.suffix + ".tmp")
+        tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(dest)
 
     collected_cases = 0
     failed_cases = 0
+    failed_ops: list[dict[str, Any]] = []
     for lvl, op_dir, tdir, cids in missing:
         res = bench_cases(
             tdir,
@@ -108,7 +118,12 @@ def merge_golden_baselines(
             device=device,
             cpu_mode=cpu_mode,
             golden_only=True,
+            timeout=op_timeout,
         )
+        if res.get("status") != "ok":
+            failed_cases += len(cids)
+            failed_ops.append({"op": f"{lvl}/{op_dir}", "status": res.get("status"), "error": str(res.get("error") or "")[:300]})
+            continue
         lvl_dict = merged.setdefault(lvl, {})
         op_dict = lvl_dict.setdefault(op_dir, {})
         any_ok = False
@@ -125,17 +140,16 @@ def merge_golden_baselines(
                 failed_cases += 1
         if any_ok:
             golden_ops_list.add(f"{lvl}/{op_dir}")
+            _flush()
 
-    meta_hdr["golden_fallback_ops"] = sorted(golden_ops_list)
-    dest = output_path or metadata_path
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _flush()
     return {
         "dry_run": False,
         "output": str(dest),
         "ops_processed": len(missing),
         "collected_cases": collected_cases,
         "failed_cases": failed_cases,
+        "failed_ops": failed_ops,
     }
 
 
@@ -149,6 +163,7 @@ def main() -> int:
     parser.add_argument("--device", default="0")
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeat", type=int, default=15)
+    parser.add_argument("--op-timeout", type=int, default=600, help="Per-operator isolated subprocess timeout (s)")
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--cpu", action="store_true", help="CPU timing mode (local testing only)")
     parser.add_argument("--dry-run", action="store_true")
@@ -164,6 +179,7 @@ def main() -> int:
         device=args.device,
         warmup=args.warmup,
         repeat=args.repeat,
+        op_timeout=args.op_timeout,
         overwrite=args.overwrite,
         cpu_mode=args.cpu,
         dry_run=args.dry_run,

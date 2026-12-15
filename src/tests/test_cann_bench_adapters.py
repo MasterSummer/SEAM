@@ -873,3 +873,218 @@ exit 0
     assert (out_dir / "workspace" / "best_perf" / "perf_meta.json").is_file()
     assert (out_dir / "perf-opt-1.prompt.txt").is_file()
     assert (out_dir / "perf-opt-2.prompt.txt").is_file()
+    # Rollback MUST NOT poison final-feedback.jsonl, evaluations/result.json, or triage.json!
+    assert run_meta["triage_decision"] == "done"
+    assert run_meta["agent_exit"] == 0
+    fb_lines = [
+        json.loads(l)
+        for l in (out_dir / "workspace" / "final-feedback.jsonl").read_text(encoding="utf-8").splitlines()
+        if l.strip()
+    ]
+    assert fb_lines[-1]["metrics"]["operator_passed"] is True
+    eval_res = json.loads((out_dir / "workspace" / "evaluations" / "result.json").read_text(encoding="utf-8"))
+    assert eval_res["operator_passed"] is True
+    perf_res = json.loads((out_dir / "workspace" / "evaluations" / "perf_result.json").read_text(encoding="utf-8"))
+    assert perf_res["perf"]["latency_us"] == pytest.approx(25.0)
+
+
+def test_stage2_blocks_partial_perf_promotion_and_handles_stage2_timeout(tmp_path: Path):
+    """Audit regression test:
+    - Round 1 passes accuracy but perf crashes on 1/2 cases (only 1 tiny case timed at 5us vs 2 cases at 80us) -> MUST NOT promote!
+    - Round 2 times out (dsh exit 124) after breaking accuracy -> MUST rollback AND still exit 0 with triage=done!
+    - Round 2 prompt MUST include rollback warning from Round 1 AND best_perf's perf_summary.md!
+    """
+    bench_root, l1_task = _make_mock_cann_bench(tmp_path, eval_behavior="pass")
+    eval_sh = bench_root / "scripts" / "run_evaluation.sh"
+    eval_sh.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+HAS_NO_PERF=0
+SRC_DIR=""
+REPORTS_DIR=""
+prev=""
+for a in "$@"; do
+  [[ "$a" == "--no-perf" ]] && HAS_NO_PERF=1
+  [[ "$prev" == "--source-dir" ]] && SRC_DIR="$a"
+  [[ "$prev" == "--reports-dir" ]] && REPORTS_DIR="$a"
+  prev="$a"
+done
+mkdir -p "${REPORTS_DIR:-/tmp}"
+REPORT_FILE="${REPORTS_DIR:-/tmp}/eval_report_mock.json"
+python3 - "$SRC_DIR" "$REPORT_FILE" "$HAS_NO_PERF" <<'PY'
+import json, pathlib, sys
+src_dir, out_path, no_perf = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3] == "1"
+cpp = src_dir / "op_kernel" / "exp.cpp"
+txt = cpp.read_text(encoding="utf-8") if cpp.is_file() else ""
+if "V2_PARTIAL_PERF" in txt:
+    if no_perf:
+        report = {
+            "total_operators": 1, "total_cases": 2, "passed_cases": 2, "failed_cases": 0,
+            "operators": [{"total_cases": 2, "passed_cases": 2, "failed_cases": 0, "compile_runtime_score": 1.0,
+                           "cases": [{"case_id": "1", "status": "success"}, {"case_id": "2", "status": "success"}]}]
+        }
+        rc = 0
+    else:
+        # Case 2 crashes during perf, leaving only tiny case 1 at 5.0 us!
+        report = {
+            "total_operators": 1, "total_cases": 2, "passed_cases": 1, "failed_cases": 1,
+            "operators": [{"total_cases": 2, "passed_cases": 1, "failed_cases": 1, "compile_runtime_score": 1.0,
+                           "performance_score": 0.0, "avg_speedup": 0.0,
+                           "cases": [{"case_id": "1", "status": "success", "elapsed_us": 5.0},
+                                     {"case_id": "2", "status": "failed", "error_msg": "msprof OOM"}]}]
+        }
+        rc = 1
+elif "V3_TIMEOUT_BROKEN" in txt:
+    report = {
+        "total_operators": 1, "total_cases": 2, "passed_cases": 0, "failed_cases": 2,
+        "operators": [{"total_cases": 2, "passed_cases": 0, "failed_cases": 2, "compile_runtime_score": 0.0,
+                       "cases": [{"case_id": "1", "status": "failed"}, {"case_id": "2", "status": "failed"}]}]
+    }
+    rc = 1
+else:
+    report = {
+        "total_operators": 1, "total_cases": 2, "passed_cases": 2, "failed_cases": 0,
+        "operators": [{"total_cases": 2, "passed_cases": 2, "failed_cases": 0, "compile_runtime_score": 1.0,
+                       "performance_score": 0.0, "avg_speedup": 0.0,
+                       "cases": [{"case_id": "1", "status": "success", "elapsed_us": None if no_perf else 70.0},
+                                 {"case_id": "2", "status": "success", "elapsed_us": None if no_perf else 90.0}]}]
+    }
+    rc = 0
+open(out_path, "w", encoding="utf-8").write(json.dumps(report))
+raise SystemExit(rc)
+PY
+""",
+        encoding="utf-8",
+    )
+    eval_sh.chmod(eval_sh.stat().st_mode | stat.S_IXUSR)
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    fake_timeout = fake_bin / "timeout"
+    fake_timeout.write_text(
+        "#!/usr/bin/env bash\n"
+        "while [[ \"$1\" == -* ]]; do\n"
+        "  [[ \"$1\" == --signal* || \"$1\" == -s || \"$1\" == -k ]] && shift\n"
+        "  shift\n"
+        "done\n"
+        "shift\n"
+        "exec \"$@\"\n",
+        encoding="utf-8",
+    )
+    fake_timeout.chmod(fake_timeout.stat().st_mode | stat.S_IXUSR)
+    counter_file = tmp_path / "dsh_calls2.txt"
+    fake_dsh = fake_bin / "dsh"
+    fake_dsh.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+n=0
+[[ -f {str(counter_file)!r} ]] && n=$(cat {str(counter_file)!r})
+n=$((n + 1))
+echo "$n" > {str(counter_file)!r}
+mkdir -p submission/op_kernel
+if [[ "$n" -eq 1 ]]; then
+  echo 'extern "C" __global__ void exp_op() {{ /* V1_BASE */ }}' > submission/op_kernel/exp.cpp
+  exit 0
+elif [[ "$n" -eq 2 ]]; then
+  echo 'extern "C" __global__ void exp_op() {{ /* V2_PARTIAL_PERF */ }}' > submission/op_kernel/exp.cpp
+  exit 0
+else
+  echo 'extern "C" __global__ void exp_op() {{ /* V3_TIMEOUT_BROKEN */ }}' > submission/op_kernel/exp.cpp
+  exit 124
+fi
+""",
+        encoding="utf-8",
+    )
+    fake_dsh.chmod(fake_dsh.stat().st_mode | stat.S_IXUSR)
+
+    out_dir = tmp_path / "run_guard"
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["SEAM_SKIP_KB_BUILD"] = "1"
+    env["SEAM_TMPDIR"] = str(tmp_path / "seam_tmp")
+    env["UV_CACHE_DIR"] = str(tmp_path / "uv_cache")
+    env["PIP_CACHE_DIR"] = str(tmp_path / "pip_cache")
+    env["MODELSCOPE_CACHE"] = str(tmp_path / "ms_cache")
+    env["TEST_OPT_KEY"] = "dummy-key"
+
+    proc = subprocess.run(
+        [
+            "bash",
+            str(SCRIPTS_DIR / "run_operator_agent.sh"),
+            str(l1_task),
+            str(bench_root),
+            "--benchmark", "cann_bench",
+            "--track", "ascendc",
+            "--perf-mode", "optimize",
+            "--perf-rounds", "2",
+            "--perf-reserve", "30",
+            "--min-perf-budget", "5",
+            "--task-budget", "120",
+            "--target-soc", "Ascend910B3",
+            "--device", "0",
+            "--api-key-env", "TEST_OPT_KEY",
+            "--operator-output-dir", str(out_dir),
+            "--no-triage-agent",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    # Even though Stage 2 Round 2 exited 124, Phase 1 passed and best_perf was restored cleanly -> exit 0!
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    run_meta = json.loads((out_dir / "run.json").read_text(encoding="utf-8"))
+    assert run_meta["agent_exit"] == 0
+    assert run_meta["triage_decision"] == "done"
+    # Partial perf (5us on 1/2 cases) MUST NOT have been promoted over V1_BASE (80us on 2/2 cases)
+    assert run_meta["best_latency_us"] == pytest.approx(80.0)
+    final_cpp = (out_dir / "workspace" / "submission" / "op_kernel" / "exp.cpp").read_text(encoding="utf-8")
+    assert "V1_BASE" in final_cpp
+    # Round 2 prompt MUST include rollback warning and restored best_perf summary (80.0 us / 90.00, NOT 5.00!)
+    p2 = (out_dir / "perf-opt-2.prompt.txt").read_text(encoding="utf-8")
+    assert "WARNING FROM PREVIOUS ROUND" in p2
+    assert "80.0 us" in p2
+    assert "90.00" in p2
+    assert "5.00" not in p2
+
+
+def test_bench_kernel_fast_official_inputs_signature_and_scheduler_timeout(tmp_path: Path):
+    import schedule_operator_runs as sched  # noqa: E402
+
+    t_off = sched.compute_launcher_timeout(budget=3600, full_timeout=1800, repair_rounds=1, perf_mode="off")
+    t_eval = sched.compute_launcher_timeout(budget=3600, full_timeout=1800, repair_rounds=1, perf_mode="eval_only")
+    t_opt = sched.compute_launcher_timeout(budget=3600, full_timeout=1800, repair_rounds=1, perf_mode="optimize", perf_rounds=3)
+    assert t_eval == t_off + 1800
+    assert t_opt == t_off + 7 * 1800
+
+    try:
+        import torch  # noqa: F401, PLC0415
+    except ImportError:
+        return
+
+    import bench_kernel_fast as bkf  # noqa: E402
+
+    bench_root = tmp_path / "cb"
+    inputs_py = bench_root / "scripts" / "baseline" / "inputs.py"
+    inputs_py.parent.mkdir(parents=True, exist_ok=True)
+    marker = tmp_path / "inputs_called.json"
+    inputs_py.write_text(
+        f"""import json, torch
+def build_inputs(input_shape, dtype, value_range, case_id: int, op_key: str = ""):
+    open({str(marker)!r}, "w").write(json.dumps({{"case_id": case_id, "op_key": op_key}}))
+    return [torch.ones(input_shape[0], dtype=torch.float32)]
+def to_device(inputs, device):
+    return [x.to(device) if hasattr(x, "to") else x for x in inputs]
+""",
+        encoding="utf-8",
+    )
+    tensors, _attrs = bkf._build_inputs_for_case(
+        {"input_shape": [[4, 4]], "dtype": ["float32"], "value_range": [-1, 1]},
+        bench_root=bench_root,
+        device="cpu",
+        case_id_int=7,
+        op_key="level3/roi_align",
+    )
+    assert len(tensors) == 1 and tuple(tensors[0].shape) == (4, 4)
+    called = json.loads(marker.read_text(encoding="utf-8"))
+    assert called == {"case_id": 7, "op_key": "level3/roi_align"}

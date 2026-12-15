@@ -371,6 +371,8 @@ BASELINE_HAP_SCORE=""
 BASELINE_LATENCY_US=""
 BEST_HAP_SCORE=""
 BEST_LATENCY_US=""
+BEST_PERF_PASSED=0
+BEST_PERF_STATUS=""
 PERF_ROUNDS_USED=0
 PERF_STATUS=""
 HARNESS_TAMPERED=0
@@ -390,6 +392,44 @@ check_harness_integrity() {
     echo "CRITICAL GOVERNANCE WARNING: HARNESS_TAMPER_DETECTED — files under $REPO_ROOT changed during agent run!" >> "$OUT/agent.log"
     printf '%s\n' "$after" >> "$OUT/agent.log"
   fi
+}
+
+snapshot_best_perf() {
+  if [[ ! -d "$WORKSPACE/submission" ]]; then
+    return 0
+  fi
+  rm -rf "$WORKSPACE/best_perf/submission" "$WORKSPACE/best_perf/eval_snapshot"
+  mkdir -p "$WORKSPACE/best_perf/eval_snapshot"
+  cp -a "$WORKSPACE/submission" "$WORKSPACE/best_perf/submission"
+  for rel in evaluations/result.json evaluations/perf_result.json evaluations/perf_summary.md replay.json; do
+    if [[ -f "$WORKSPACE/$rel" ]]; then
+      mkdir -p "$WORKSPACE/best_perf/eval_snapshot/$(dirname "$rel")"
+      cp -a "$WORKSPACE/$rel" "$WORKSPACE/best_perf/eval_snapshot/$rel"
+    fi
+  done
+  python3 - "$WORKSPACE/best_perf/perf_meta.json" "$BEST_HAP_SCORE" "$BEST_LATENCY_US" "${BEST_PERF_PASSED:-0}" "${BEST_PERF_STATUS:-}" <<'PY' 2>/dev/null || true
+import json, sys
+p, h, l, passed, status = sys.argv[1:6]
+open(p, "w", encoding="utf-8").write(json.dumps({
+    "hap_score": float(h) if h else None,
+    "latency_us": float(l) if l else None,
+    "perf_passed": int(passed) if passed else 0,
+    "perf_status": status,
+}, indent=2) + "\n")
+PY
+}
+
+restore_best_perf() {
+  if [[ -d "$WORKSPACE/best_perf/submission" ]]; then
+    rm -rf "$WORKSPACE/submission"
+    cp -a "$WORKSPACE/best_perf/submission" "$WORKSPACE/submission"
+  fi
+  for rel in evaluations/result.json evaluations/perf_result.json evaluations/perf_summary.md replay.json; do
+    if [[ -f "$WORKSPACE/best_perf/eval_snapshot/$rel" ]]; then
+      mkdir -p "$WORKSPACE/$(dirname "$rel")"
+      cp -a "$WORKSPACE/best_perf/eval_snapshot/$rel" "$WORKSPACE/$rel"
+    fi
+  done
 }
 
 write_run_json() {
@@ -1060,26 +1100,29 @@ run_final_eval_and_diagnose() {
         --feedback "$WORKSPACE/perf-feedback.jsonl" >> "$OUT/agent.log" 2>&1
       PERF_RC=$?
       set -e
+      local cur_perf_passed=0
       if [[ -f "$WORKSPACE/perf-feedback.jsonl" ]]; then
         PERF_STATUS=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/perf-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; print(str(e.get('status') or ''))" 2>/dev/null || echo "")
         HAP_SCORE=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/perf-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; v=e.get('metrics',{}).get('hap_score'); print('' if v is None else v)" 2>/dev/null || echo "")
         LATENCY_US=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/perf-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; v=e.get('metrics',{}).get('latency_us'); print('' if v is None else v)" 2>/dev/null || echo "")
+        cur_perf_passed=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/perf-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; print(int(e.get('metrics',{}).get('passed') or 0))" 2>/dev/null || echo 0)
       else
         PERF_STATUS="failed"
       fi
       [[ "$PERF_RC" -ne 0 && "$PERF_STATUS" == "passed" ]] && PERF_STATUS="partial"
       if [[ -z "$BASELINE_HAP_SCORE" && -n "$HAP_SCORE" ]]; then BASELINE_HAP_SCORE="$HAP_SCORE"; fi
       if [[ -z "$BASELINE_LATENCY_US" && -n "$LATENCY_US" ]]; then BASELINE_LATENCY_US="$LATENCY_US"; fi
-      if [[ -z "$BEST_HAP_SCORE" && -n "$HAP_SCORE" ]]; then BEST_HAP_SCORE="$HAP_SCORE"; fi
-      if [[ -z "$BEST_LATENCY_US" && -n "$LATENCY_US" ]]; then BEST_LATENCY_US="$LATENCY_US"; fi
-      if [[ -d "$WORKSPACE/submission" && ! -d "$WORKSPACE/best_perf/submission" ]]; then
-        mkdir -p "$WORKSPACE/best_perf"
-        cp -a "$WORKSPACE/submission" "$WORKSPACE/best_perf/submission"
-        python3 - "$WORKSPACE/best_perf/perf_meta.json" "$BEST_HAP_SCORE" "$BEST_LATENCY_US" <<'PY' 2>/dev/null || true
-import json, sys
-p, h, l = sys.argv[1], sys.argv[2], sys.argv[3]
-open(p, "w", encoding="utf-8").write(json.dumps({"hap_score": float(h) if h else None, "latency_us": float(l) if l else None}, indent=2) + "\n")
-PY
+      if [[ ! -d "$WORKSPACE/best_perf/submission" ]]; then
+        BEST_HAP_SCORE="$HAP_SCORE"
+        BEST_LATENCY_US="$LATENCY_US"
+        BEST_PERF_PASSED="$cur_perf_passed"
+        BEST_PERF_STATUS="$PERF_STATUS"
+        snapshot_best_perf
+      elif [[ -f "$WORKSPACE/best_perf/perf_meta.json" && -z "$BEST_HAP_SCORE" && -z "$BEST_LATENCY_US" ]]; then
+        BEST_HAP_SCORE=$(python3 -c "import json; v=json.load(open('$WORKSPACE/best_perf/perf_meta.json')).get('hap_score'); print('' if v is None else v)" 2>/dev/null || echo "")
+        BEST_LATENCY_US=$(python3 -c "import json; v=json.load(open('$WORKSPACE/best_perf/perf_meta.json')).get('latency_us'); print('' if v is None else v)" 2>/dev/null || echo "")
+        BEST_PERF_PASSED=$(python3 -c "import json; print(int(json.load(open('$WORKSPACE/best_perf/perf_meta.json')).get('perf_passed') or 0))" 2>/dev/null || echo 0)
+        BEST_PERF_STATUS=$(python3 -c "import json; print(str(json.load(open('$WORKSPACE/best_perf/perf_meta.json')).get('perf_status') or ''))" 2>/dev/null || echo "")
       fi
     fi
 
@@ -1324,25 +1367,36 @@ done
 # Stage 2: Correctness-Locked Performance Evolution Loop (CANN Bench --perf-mode optimize).
 # Only enters once full accuracy is 100% passed. Every round is gated on 100% accuracy AND
 # monotonic performance improvement; any accuracy regression or slowdown automatically rolls
-# back submission/ to best_perf/submission/ so correctness is NEVER lost!
+# back submission/ AND evaluation artifacts to best_perf/ so correctness is NEVER lost!
+LAST_STAGE2_NOTE=""
+STAGE2_ENTERED=0
 while [[ "$BENCHMARK" == "cann_bench" && "$PERF_MODE" == "optimize" && "$EVAL_ONLY" != "1" && "$IS_PASS" == "1" && "$PERF_ROUNDS_USED" -lt "$PERF_ROUNDS" ]]; do
   REMAIN="$AGENT_BUDGET_REMAIN"
   if (( REMAIN < MIN_PERF_BUDGET )); then
     echo "stage2 perf optimization skipped: remaining_budget=${REMAIN}s < min_perf_budget=${MIN_PERF_BUDGET}s" >> "$OUT/agent.log"
     break
   fi
+  STAGE2_ENTERED=1
   PERF_ROUNDS_USED=$((PERF_ROUNDS_USED + 1))
   ATTEMPTS=$((ATTEMPTS + 1))
   PERF_SUMMARY_TXT=""
   if [[ -f "$WORKSPACE/evaluations/perf_summary.md" ]]; then
     PERF_SUMMARY_TXT=$(head -n 80 "$WORKSPACE/evaluations/perf_summary.md")
   fi
+  STAGE2_ROLLBACK_SECTION=""
+  if [[ -n "$LAST_STAGE2_NOTE" ]]; then
+    STAGE2_ROLLBACK_SECTION="
+WARNING FROM PREVIOUS ROUND:
+${LAST_STAGE2_NOTE}
+Workspace \`submission/\` has already been restored to \`best_perf/submission/\`. Do NOT repeat the failed/slower edit; choose a different optimization."
+  fi
   PERF_PROMPT="$OUT/perf-opt-${PERF_ROUNDS_USED}.prompt.txt"
   cat > "$PERF_PROMPT" <<PERF_EOF
 STAGE 2 PERFORMANCE OPTIMIZATION ROUND ${PERF_ROUNDS_USED}/${PERF_ROUNDS} (CANN Bench / track: ${TRACK}, remaining budget: ${REMAIN}s)
 
 Your operator ALREADY passed 100% full accuracy and is safely snapshotted in \`$WORKSPACE/best_perf/submission/\`.
-Current best baseline: hap_score=${BEST_HAP_SCORE:-none}, mean_latency_us=${BEST_LATENCY_US:-none}.
+Current best baseline: hap_score=${BEST_HAP_SCORE:-none}, mean_latency_us=${BEST_LATENCY_US:-none}, perf_passed=${BEST_PERF_PASSED:-0}.
+${STAGE2_ROLLBACK_SECTION}
 
 ${PERF_SUMMARY_TXT}
 
@@ -1371,7 +1425,7 @@ Rules (STRICT):
 - With <= 5 minutes left, stop editing, ensure \`submission/\` builds and passes \`--mode fast --case-ids 1-5\`, and finish cleanly so the harness runs authoritative accuracy + perf gating (automatic rollback to \`best_perf/\` occurs if accuracy regresses or perf worsens).
 PERF_EOF
 
-  echo "starting Stage 2 perf optimization round ${PERF_ROUNDS_USED}/${PERF_ROUNDS} (budget=${REMAIN}s, best_hap=${BEST_HAP_SCORE:-none}, best_lat=${BEST_LATENCY_US:-none})..." >> "$OUT/agent.log"
+  echo "starting Stage 2 perf optimization round ${PERF_ROUNDS_USED}/${PERF_ROUNDS} (budget=${REMAIN}s, best_hap=${BEST_HAP_SCORE:-none}, best_lat=${BEST_LATENCY_US:-none}, best_perf_passed=${BEST_PERF_PASSED:-0})..." >> "$OUT/agent.log"
   PERF_START=$(date +%s)
   PERF_DEADLINE=$((PERF_START + REMAIN))
   run_dsh_with_transport_retry "$REMAIN" "$PERF_PROMPT" "$PERF_DEADLINE"
@@ -1381,27 +1435,30 @@ PERF_EOF
   DUR=$(( DUR + PERF_USED ))
   check_harness_integrity
 
-  # Authoritative accuracy gate FIRST (never accept an inaccurate "fast" kernel!)
+  # Stage 2 writes candidate gate logs to separate files first; only promoted rounds append to
+  # final-feedback.jsonl / perf-feedback.jsonl so rollback NEVER leaves a failing final record!
+  STAGE2_ACC_FB="$WORKSPACE/evaluations/stage2-acc-feedback.jsonl"
+  STAGE2_PERF_FB="$WORKSPACE/evaluations/stage2-perf-feedback.jsonl"
   echo "stage2 perf round ${PERF_ROUNDS_USED}: authoritative accuracy gate..." >> "$OUT/agent.log"
   set +e
   python3 "$REPO_ROOT/src/scripts/bench_adapters/cann_bench.py" eval \
     --task "$WORKSPACE" --bench-root "$KB_ROOT" --track "$TRACK" \
     --mode full --allow-duplicate --device "$DEVICE" --timeout "$FULL_TIMEOUT" \
-    --feedback "$WORKSPACE/final-feedback.jsonl" >> "$OUT/agent.log" 2>&1
+    --feedback "$STAGE2_ACC_FB" >> "$OUT/agent.log" 2>&1
   ACC_GATE_RC=$?
   set -e
-  ACC_OK=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/final-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; print(1 if e.get('metrics',{}).get('operator_passed') else 0)" 2>/dev/null || echo 0)
+  ACC_OK=$(python3 -c "import json; lines=[l for l in open('$STAGE2_ACC_FB').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; print(1 if e.get('metrics',{}).get('operator_passed') else 0)" 2>/dev/null || echo 0)
 
   if [[ "$ACC_OK" != "1" ]]; then
-    echo "stage2 perf round ${PERF_ROUNDS_USED}: ACCURACY REGRESSED (rc=$ACC_GATE_RC) — rolling back submission/ to best_perf/submission/" >> "$OUT/agent.log"
-    if [[ -d "$WORKSPACE/best_perf/submission" ]]; then
-      rm -rf "$WORKSPACE/submission"
-      cp -a "$WORKSPACE/best_perf/submission" "$WORKSPACE/submission"
-    fi
+    echo "stage2 perf round ${PERF_ROUNDS_USED}: ACCURACY REGRESSED (rc=$ACC_GATE_RC) — rolling back submission/ and eval snapshots to best_perf/" >> "$OUT/agent.log"
+    restore_best_perf
+    LAST_STAGE2_NOTE="Round ${PERF_ROUNDS_USED} REGRESSED ACCURACY (rc=${ACC_GATE_RC}) and was automatically rolled back."
     IS_PASS=1
     FULL_RC=0
+    RC=0
     HAP_SCORE="$BEST_HAP_SCORE"
     LATENCY_US="$BEST_LATENCY_US"
+    PERF_STATUS="$BEST_PERF_STATUS"
     write_run_json "" "$REF_AUDIT_STATUS"
     continue
   fi
@@ -1412,19 +1469,33 @@ PERF_EOF
   python3 "$REPO_ROOT/src/scripts/bench_adapters/cann_bench.py" eval \
     --task "$WORKSPACE" --bench-root "$KB_ROOT" --track "$TRACK" \
     --mode perf --allow-duplicate --device "$DEVICE" --timeout "$FULL_TIMEOUT" \
-    --feedback "$WORKSPACE/perf-feedback.jsonl" >> "$OUT/agent.log" 2>&1
+    --feedback "$STAGE2_PERF_FB" >> "$OUT/agent.log" 2>&1
+  STAGE2_PERF_RC=$?
   set -e
-  NEW_HAP=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/perf-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; v=e.get('metrics',{}).get('hap_score'); print('' if v is None else v)" 2>/dev/null || echo "")
-  NEW_LAT=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/perf-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; v=e.get('metrics',{}).get('latency_us'); print('' if v is None else v)" 2>/dev/null || echo "")
+  NEW_PERF_STATUS=$(python3 -c "import json; lines=[l for l in open('$STAGE2_PERF_FB').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; print(str(e.get('status') or ''))" 2>/dev/null || echo "")
+  [[ "$STAGE2_PERF_RC" -ne 0 && "$NEW_PERF_STATUS" == "passed" ]] && NEW_PERF_STATUS="partial"
+  NEW_PERF_PASSED=$(python3 -c "import json; lines=[l for l in open('$STAGE2_PERF_FB').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; print(int(e.get('metrics',{}).get('passed') or 0))" 2>/dev/null || echo 0)
+  NEW_HAP=$(python3 -c "import json; lines=[l for l in open('$STAGE2_PERF_FB').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; v=e.get('metrics',{}).get('hap_score'); print('' if v is None else v)" 2>/dev/null || echo "")
+  NEW_LAT=$(python3 -c "import json; lines=[l for l in open('$STAGE2_PERF_FB').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; v=e.get('metrics',{}).get('latency_us'); print('' if v is None else v)" 2>/dev/null || echo "")
 
-  IMPROVED=$(python3 - "$BEST_HAP_SCORE" "$BEST_LATENCY_US" "$NEW_HAP" "$NEW_LAT" <<'PY'
+  IMPROVED=$(python3 - "$BEST_HAP_SCORE" "$BEST_LATENCY_US" "${BEST_PERF_PASSED:-0}" "${BEST_PERF_STATUS:-}" "$NEW_HAP" "$NEW_LAT" "${NEW_PERF_PASSED:-0}" "${NEW_PERF_STATUS:-}" <<'PY'
 import sys
 def f(s):
     try:
         return float(s) if s.strip() else None
     except ValueError:
         return None
-bh, bl, nh, nl = map(f, sys.argv[1:5])
+bh, bl = f(sys.argv[1]), f(sys.argv[2])
+bp, bstat = int(sys.argv[3] or 0), sys.argv[4].strip()
+nh, nl = f(sys.argv[5]), f(sys.argv[6])
+np, nstat = int(sys.argv[7] or 0), sys.argv[8].strip()
+# Never promote a broken/partial perf run with fewer passing perf cases!
+if np <= 0 or np < bp:
+    print("0")
+    raise SystemExit(0)
+if bstat == "passed" and nstat != "passed":
+    print("0")
+    raise SystemExit(0)
 ok = False
 if nh is not None and (bh is None or nh > bh + 0.005):
     ok = True
@@ -1434,34 +1505,34 @@ print("1" if ok else "0")
 PY
 )
   if [[ "$IMPROVED" == "1" ]]; then
-    echo "stage2 perf round ${PERF_ROUNDS_USED}: IMPROVED (hap ${BEST_HAP_SCORE:-none} -> ${NEW_HAP:-none}, lat ${BEST_LATENCY_US:-none} -> ${NEW_LAT:-none}) — promoting to best_perf/" >> "$OUT/agent.log"
+    echo "stage2 perf round ${PERF_ROUNDS_USED}: IMPROVED (hap ${BEST_HAP_SCORE:-none} -> ${NEW_HAP:-none}, lat ${BEST_LATENCY_US:-none} -> ${NEW_LAT:-none}, perf_passed ${BEST_PERF_PASSED:-0} -> ${NEW_PERF_PASSED:-0}) — promoting to best_perf/" >> "$OUT/agent.log"
     BEST_HAP_SCORE="${NEW_HAP:-$BEST_HAP_SCORE}"
     BEST_LATENCY_US="${NEW_LAT:-$BEST_LATENCY_US}"
+    BEST_PERF_PASSED="$NEW_PERF_PASSED"
+    BEST_PERF_STATUS="$NEW_PERF_STATUS"
     HAP_SCORE="$BEST_HAP_SCORE"
     LATENCY_US="$BEST_LATENCY_US"
-    if [[ -d "$WORKSPACE/submission" ]]; then
-      rm -rf "$WORKSPACE/best_perf/submission"
-      mkdir -p "$WORKSPACE/best_perf"
-      cp -a "$WORKSPACE/submission" "$WORKSPACE/best_perf/submission"
-      python3 - "$WORKSPACE/best_perf/perf_meta.json" "$BEST_HAP_SCORE" "$BEST_LATENCY_US" <<'PY' 2>/dev/null || true
-import json, sys
-p, h, l = sys.argv[1], sys.argv[2], sys.argv[3]
-open(p, "w", encoding="utf-8").write(json.dumps({"hap_score": float(h) if h else None, "latency_us": float(l) if l else None}, indent=2) + "\n")
-PY
-    fi
+    PERF_STATUS="$BEST_PERF_STATUS"
+    LAST_STAGE2_NOTE=""
+    tail -n 1 "$STAGE2_ACC_FB" >> "$WORKSPACE/final-feedback.jsonl" 2>/dev/null || true
+    tail -n 1 "$STAGE2_PERF_FB" >> "$WORKSPACE/perf-feedback.jsonl" 2>/dev/null || true
+    snapshot_best_perf
   else
-    echo "stage2 perf round ${PERF_ROUNDS_USED}: NO IMPROVEMENT (hap ${NEW_HAP:-none} vs best ${BEST_HAP_SCORE:-none}, lat ${NEW_LAT:-none} vs best ${BEST_LATENCY_US:-none}) — rolling back to best_perf/" >> "$OUT/agent.log"
-    if [[ -d "$WORKSPACE/best_perf/submission" ]]; then
-      rm -rf "$WORKSPACE/submission"
-      cp -a "$WORKSPACE/best_perf/submission" "$WORKSPACE/submission"
-    fi
+    echo "stage2 perf round ${PERF_ROUNDS_USED}: NO IMPROVEMENT (hap ${NEW_HAP:-none} vs best ${BEST_HAP_SCORE:-none}, lat ${NEW_LAT:-none} vs best ${BEST_LATENCY_US:-none}, perf_passed ${NEW_PERF_PASSED:-0} vs ${BEST_PERF_PASSED:-0}) — rolling back to best_perf/" >> "$OUT/agent.log"
+    restore_best_perf
+    LAST_STAGE2_NOTE="Round ${PERF_ROUNDS_USED} did NOT improve perf (hap=${NEW_HAP:-none}, lat=${NEW_LAT:-none}us, perf_passed=${NEW_PERF_PASSED:-0}/${NEW_PERF_STATUS:-unknown} vs best hap=${BEST_HAP_SCORE:-none}, lat=${BEST_LATENCY_US:-none}us, perf_passed=${BEST_PERF_PASSED:-0}/${BEST_PERF_STATUS:-unknown}) and was rolled back."
     HAP_SCORE="$BEST_HAP_SCORE"
     LATENCY_US="$BEST_LATENCY_US"
+    PERF_STATUS="$BEST_PERF_STATUS"
   fi
   IS_PASS=1
   FULL_RC=0
+  RC=0
   write_run_json "" "$REF_AUDIT_STATUS"
 done
+if [[ "$STAGE2_ENTERED" == "1" && "$IS_PASS" == "1" ]]; then
+  RC=0
+fi
 
 # Always run Timeout/Failure Triage Subagent (records 'done' if passed; probes & decides if not).
 TRIAGE_ARGS=(
