@@ -328,6 +328,11 @@ def should_resume_existing(out_dir: Path) -> bool:
     kernel_dir = ws / "op_kernel"
     if kernel_dir.is_dir() and any(kernel_dir.glob("*.cpp")):
         return True
+    sub_dir = ws / "submission"
+    if sub_dir.is_dir() and any(
+        p.is_file() for ext in ("*.cpp", "*.py") for p in sub_dir.rglob(ext)
+    ):
+        return True
     return False
 
 
@@ -372,7 +377,8 @@ def main() -> int:
     parser.add_argument("--model", default=os.environ.get("SEAM_MODEL", "deepseek-v4-flash-0731"))
     parser.add_argument("--base-url", default=os.environ.get("SEAM_BASE_URL", "https://apicz.boyuerichdata.com/v1"))
     parser.add_argument("--api-key-env", default=os.environ.get("SEAM_API_KEY_ENV", "CHUANGZHI_KEY"))
-    parser.add_argument("--initial-budget", type=int, default=10800)
+    parser.add_argument("--initial-budget", type=int, default=0,
+                        help="initial task budget in seconds (0 = auto: 5400 [90 min] for cann_bench, 10800 for npu_kernelbench)")
     parser.add_argument("--extra-budget", type=int, default=3600)
     parser.add_argument("--min-repair-budget", type=int, default=1800)
     parser.add_argument("--max-total-budget", type=int, default=21600)
@@ -417,6 +423,7 @@ def main() -> int:
     benchmark = normalize_benchmark_name(args.benchmark)
     track = normalize_track_name(args.track)
     perf_mode = normalize_perf_mode(args.perf_mode, benchmark=benchmark)
+    initial_budget = args.initial_budget if args.initial_budget > 0 else (5400 if benchmark == "cann_bench" else 10800)
 
     data_root = Path(args.data_root).expanduser().resolve()
     kb_root = Path(args.kernelbench_root).expanduser().resolve()
@@ -474,7 +481,7 @@ def main() -> int:
             name=name,
             out_dir=task_out,
             resume=resume_init,
-            next_budget_s=args.initial_budget,
+            next_budget_s=initial_budget,
         )
         all_states.append(st)
         enqueue(st)
@@ -623,6 +630,8 @@ def main() -> int:
                 env["SEAM_NPU_POOL_DIR"] = str(pool_dir)
                 if args.fast_reserve >= 0:
                     env["SEAM_NPU_FAST_RESERVE"] = str(args.fast_reserve)
+            if benchmark == "cann_bench" and len(cards) > 1 and not env.get("SEAM_CANN_BENCH_VENV") and not env.get("SEAM_CANN_BENCH_VENV_BASE"):
+                env["SEAM_CANN_BENCH_VENV_BASE"] = str(out_root / ".cann_bench_venvs")
             emit("START", slot_label, task_state.level, task_state.name, f"attempt={task_state.attempts}",
                  f"prio={task_state.priority}", f"resume={int(task_state.resume)}",
                  f"eval_only={int(task_state.eval_only)}", f"input_cpu={used_input_cpu}",
@@ -708,9 +717,7 @@ def main() -> int:
                 except OSError:
                     triage = {}
             if not triage and code == 124:
-                has_sol = (task_state.out_dir / "workspace" / "solution.json").is_file() or (
-                    task_state.out_dir / "workspace" / "best" / "solution.json"
-                ).is_file()
+                has_sol = should_resume_existing(task_state.out_dir)
                 triage = {
                     "decision": "resume" if has_sol else "stop",
                     "reason": "launcher hard-timed out before triage.json was written",

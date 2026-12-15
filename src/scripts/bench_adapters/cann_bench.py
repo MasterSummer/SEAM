@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import fcntl
 import hashlib
 import json
 import os
@@ -182,16 +183,24 @@ def _classify_case_tier(idx: int, shape_summary: str) -> str:
     return "large"
 
 
+_HARNESS_META_FILES = {
+    "replay.json", "review.json", "triage.json", "config.json", "run.json",
+    "golden.py", "reference.py", "ref.py", "generator.py",
+}
+
+
 def _candidate_fingerprint(workspace: Path, track: str) -> str:
     h = hashlib.sha256()
     h.update(track.encode("utf-8"))
-    exts = {".cpp", ".h", ".hpp", ".py", ".cmake", ".json"}
+    exts = {".cpp", ".cc", ".h", ".hpp", ".py", ".cmake", ".txt"}
+    scan_root = workspace / "submission" if (workspace / "submission").is_dir() else workspace
     files = sorted(
-        p for p in workspace.rglob("*")
+        p for p in scan_root.rglob("*")
         if p.is_file()
-        and p.suffix in exts
+        and (p.suffix in exts or p.name in {"CMakeLists.txt", "build.sh", "setup.py"})
+        and p.name not in _HARNESS_META_FILES
         and not any(
-            part in {"task_card", "evaluations", "analysis", "fast_eval", "checkpoints", "best", "best_correct", "best_perf", "build_tmp", ".git"}
+            part in {"task_card", "evaluations", "analysis", "fast_eval", "checkpoints", "best", "best_correct", "best_perf", "build_tmp", "build", "dist", ".git", "__pycache__"}
             for part in p.relative_to(workspace).parts
         )
     )
@@ -243,6 +252,62 @@ def _extract_float(mapping: dict[str, Any], *keys: str) -> float | None:
     return None
 
 
+_DEVICE_TRAP_RE = re.compile(
+    r"(?:rtDeviceSynchronize(?:WithTimeout)?|rtStreamSynchronize(?:WithTimeout)?|"
+    r"aicore exception|aivec exception|Vector core execution timed out|"
+    r"MTE (?:read|write) address out of range|Illegal instruction|unaligned UUB|"
+    r"ez9999|507014|507015|507033|507034|507035)",
+    re.I,
+)
+
+_COMPILE_OK_RE = re.compile(
+    r"(?:Wheel package built successfully|Successfully built\s+cann_bench|Successfully installed\s+cann[_-]bench)",
+    re.I,
+)
+
+_COMPILE_FAIL_RE = re.compile(
+    r"(?:(?:compile|build)\s+(?:failed|error)|CMake Error|error:\s+no matching|fatal error:|"
+    r"undeclared identifier|was not declared in this scope|ld returned \d+ exit status)",
+    re.I,
+)
+
+_TRAP_CODE_HINTS = (
+    ("507014", "507014 (AICore timeout/deadlock: check host-vs-kernel tiling POD layout, loop bounds, or AIC/AIV KFC/SyncAll handshake)"),
+    ("507015", "507015 (MTE/GM out-of-range or illegal instruction: check GM offset arithmetic, broadcast/strided indexing, and UUB alignment)"),
+    ("507034", "507034 (Vector core execution timeout: avoid byte-level LocalTensor::GetValue loops or unbounded scalar polls on UB)"),
+    ("507035", "507035 (AIV illegal instruction / unaligned UB: ensure 32B/256B alignment on DataCopy/DataCopyPad/Brcb buffers)"),
+)
+
+
+def _decode_trap_hints(text: str) -> list[str]:
+    hints: list[str] = []
+    for code, hint in _TRAP_CODE_HINTS:
+        if code in text:
+            hints.append(hint)
+    return hints
+
+
+def _ensure_card_venv(venv_base: Path, card_id: int) -> Path | None:
+    """Create (once, flock-protected) an isolated per-card venv inheriting system site-packages."""
+    venv_base.mkdir(parents=True, exist_ok=True)
+    card_venv = venv_base / f"card_{card_id}"
+    if (card_venv / "bin" / "python3").is_file() or (card_venv / "bin" / "python").is_file():
+        return card_venv
+    lock_file = venv_base / f".card_{card_id}.lock"
+    with lock_file.open("w", encoding="utf-8") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        if not ((card_venv / "bin" / "python3").is_file() or (card_venv / "bin" / "python").is_file()):
+            proc = subprocess.run(
+                [sys.executable, "-m", "venv", "--system-site-packages", str(card_venv)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return None
+    return card_venv
+
+
 def parse_cann_bench_report(
     report: dict[str, Any] | None,
     *,
@@ -266,6 +331,26 @@ def parse_cann_bench_report(
                 break
 
     combined_logs = f"{stdout}\n{stderr}".strip()
+    raw_cases = data.get("cases") or data.get("case_results") or data.get("workloads") or []
+    case_error_blob = "\n".join(
+        str(c.get("error_msg") or c.get("message") or c.get("error") or "")
+        for c in raw_cases
+        if isinstance(c, dict)
+    )
+    all_diag_text = "\n".join(
+        part for part in (
+            combined_logs,
+            str(data.get("error_summary") or ""),
+            str(data.get("error") or ""),
+            str(data.get("message") or ""),
+            case_error_blob,
+        )
+        if part
+    )
+    saw_device_trap = bool(_DEVICE_TRAP_RE.search(all_diag_text))
+    saw_wheel_built = bool(_COMPILE_OK_RE.search(all_diag_text))
+    saw_compile_fail = bool(_COMPILE_FAIL_RE.search(all_diag_text))
+
     raw_compile = data.get("compile_ok")
     if raw_compile is None:
         c_status = str(data.get("compile_status") or data.get("build_status") or "").lower()
@@ -275,16 +360,24 @@ def parse_cann_bench_report(
             compile_ok = True
         elif c_status in {"fail", "failed", "error", "compile_error", "build_error"}:
             compile_ok = False
+        elif saw_device_trap and not saw_compile_fail:
+            # Device-side NPU traps (507014/507015/507034/aicore exception) happen AFTER successful build!
+            compile_ok = True
+        elif saw_wheel_built and not saw_compile_fail:
+            compile_ok = True
         elif comp_score is not None:
-            compile_ok = not (comp_score <= 0.0 and (comp_fails > 0 or int(data.get("passed_cases") or 0) == 0))
-        else:
-            compile_ok = not bool(
-                re.search(r"(?:compile|build)\s+(?:failed|error)|CMake Error|error:\s+no matching", combined_logs, re.I)
+            # Note: CANN Bench's compile_runtime_score combines compile + runtime failures;
+            # only treat as build failure if no case ran and no device trap occurred.
+            has_ran_cases = isinstance(raw_cases, list) and len(raw_cases) > 0
+            compile_ok = not (
+                comp_score <= 0.0
+                and (comp_fails > 0 or int(data.get("passed_cases") or 0) == 0)
+                and (saw_compile_fail or not has_ran_cases)
             )
+        else:
+            compile_ok = not saw_compile_fail
     else:
         compile_ok = bool(raw_compile)
-
-    raw_cases = data.get("cases") or data.get("case_results") or data.get("workloads") or []
     passed = 0
     total = 0
     tested_ids: list[str] = []
@@ -380,10 +473,16 @@ def parse_cann_bench_report(
     elif total > 0 and passed == total and returncode == 0:
         status = "passed"
         error_stage = ""
+    elif saw_device_trap:
+        status = "device_trap"
+        error_stage = "device_trap"
     elif total > 0 and passed < total:
         status = "failed"
         error_stage = "accuracy"
-        if any("runtime" in str(fc.get("status", "")).lower() or "5070" in str(fc.get("message", "")) for fc in failed_cases):
+        if any(_DEVICE_TRAP_RE.search(str(fc.get("message", ""))) for fc in failed_cases):
+            status = "device_trap"
+            error_stage = "device_trap"
+        elif any("runtime" in str(fc.get("status", "")).lower() for fc in failed_cases):
             error_stage = "runtime"
     elif returncode == 0 and str(data.get("status") or "").lower() in {"pass", "passed", "ok"}:
         status = "passed"
@@ -394,8 +493,17 @@ def parse_cann_bench_report(
 
     err_summary = str(data.get("error_summary") or data.get("error") or data.get("message") or "")
     if not err_summary and status != "passed":
-        tail = [ln.strip() for ln in combined_logs.splitlines() if ln.strip()][-6:]
-        err_summary = " | ".join(tail)[:800]
+        if failed_cases:
+            first_msg = next((str(fc.get("message") or "").strip() for fc in failed_cases if fc.get("message")), "")
+            if first_msg:
+                err_summary = first_msg[:800]
+        if not err_summary:
+            tail = [ln.strip() for ln in combined_logs.splitlines() if ln.strip()][-6:]
+            err_summary = " | ".join(tail)[:800]
+    if error_stage == "device_trap":
+        trap_hints = _decode_trap_hints(all_diag_text)
+        if trap_hints:
+            err_summary = f"{err_summary} | HINTS: {'; '.join(trap_hints)}"[:1000]
 
     return EvalResult(
         benchmark="cann_bench",
@@ -595,8 +703,11 @@ class CannBenchAdapter(BenchmarkAdapter):
             "",
             "- Read `task_card/api_desc.md`, `task_card/reference.py` (if present), and `task_card/cases.csv`.",
             f"- Follow track `{track_spec.name}` packaging and anti-cheat rules (no torch/torch_npu math fallback).",
-            "- Pass representative fast cases (`--no-perf`) before running full accuracy.",
-            "- After full accuracy passes 100%, collect HAP / latency baseline before any performance tuning.",
+            "- **Entrypoint parity**: test directly via `torch.ops.cann_bench.<op>` (not only Python wrapper) so broadcasting/contig/casting live in C++/kernel or match evaluator invocation.",
+            "- **Golden rounding parity**: match `golden.py`'s fp32 accumulation & bias-addition order; do NOT introduce extra TwoSum/Kahan re-association that flips 1-ULP cancellation points under MARE.",
+            "- **Mandatory 5 boundary self-checks**: (1) NaN/Inf propagation & all-masked rows, (2) broadcast / zero-stride inputs, (3) non-last & negative `dim` axes, (4) large `num_segments` / multi-block offsets, (5) non-32B aligned tails + Host/Kernel tiling POD exact layout + `V_S` sync before scalar UB reads.",
+            "- Iterate fast on 1–2 cases (`--mode fast --case-ids 1`) before running `--mode full` (`--no-perf`); NEVER re-run `--mode full` without editing code.",
+            "- After full accuracy passes 100%, collect HAP / latency baseline (`--mode perf`) before any performance tuning.",
         ]
         (output_dir / "checklist.md").write_text("\n".join(checklist) + "\n", encoding="utf-8")
 
@@ -630,6 +741,7 @@ class CannBenchAdapter(BenchmarkAdapter):
         timeout: int,
         with_perf: bool,
         feedback_path: Path | None,
+        allow_duplicate: bool = True,
     ) -> EvalResult:
         workspace = Path(workspace).resolve()
         bench_root = Path(bench_root).resolve()
@@ -642,6 +754,34 @@ class CannBenchAdapter(BenchmarkAdapter):
         reports_dir = eval_dir / f"reports_{mode}"
         reports_dir.mkdir(parents=True, exist_ok=True)
         report_json = reports_dir / f"cann_bench_{mode}_report.json"
+
+        # Prevent wasting 10+ min re-running authoritative full on unchanged source code
+        if mode == "full" and not allow_duplicate:
+            prev_file = eval_dir / "result.json"
+            if prev_file.is_file():
+                try:
+                    prev = json.loads(prev_file.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(prev, dict) and prev.get("candidate_id") == cand_id and cand_id:
+                        return EvalResult(
+                            benchmark=self.name,
+                            track=track,
+                            mode="full",
+                            status="duplicate_skipped",
+                            compile_ok=bool(prev.get("compile_ok")),
+                            passed=int(prev.get("passed") or 0),
+                            total=int(prev.get("total") or 0),
+                            failed_cases=list(prev.get("failed_cases") or []),
+                            error_stage="duplicate_skipped",
+                            error_summary=(
+                                f"Skipped redundant full eval: source fingerprint {cand_id} is identical to previous full run "
+                                f"({prev.get('passed', 0)}/{prev.get('total', 0)}). Edit kernel/host code before re-running full."
+                            ),
+                            duration_s=0.0,
+                            tested_case_ids=[str(x) for x in (prev.get("tested_case_ids") or [])],
+                            candidate_id=cand_id,
+                        )
+                except (OSError, json.JSONDecodeError):
+                    pass
 
         source_dir = workspace / "submission" if (workspace / "submission").is_dir() else workspace
         per_proc_timeout = max(30, min(timeout, int(os.environ.get("SEAM_WORKLOAD_TIMEOUT", "300") or "300")))
@@ -666,13 +806,15 @@ class CannBenchAdapter(BenchmarkAdapter):
 
         started = time.time()
         with npu_lease(device, kind="fast" if mode == "fast" else "full") as leased_dev:
+            # CRITICAL: When ASCEND_RT_VISIBLE_DEVICES isolates a single physical card,
+            # the child process sees that card as logical device index 0 (not leased_dev!).
             cmd = [
                 "bash",
                 str(eval_script),
                 "--source-dir", str(source_dir),
                 "--operator", op_name,
                 "--device", "npu",
-                "--device-id", str(leased_dev),
+                "--device-id", "0",
                 "--reports-dir", str(reports_dir),
                 "--processes-per-card", "1",
                 "--timeout-per-process", str(per_proc_timeout),
@@ -698,10 +840,14 @@ class CannBenchAdapter(BenchmarkAdapter):
             env["ASCEND_RT_VISIBLE_DEVICES"] = str(leased_dev)
             env["SEAM_CANN_BENCH_TRACK"] = track
             env["SEAM_CANN_BENCH_REPORT_OUT"] = str(report_json)
-            # Optional isolated per-card venv prevents concurrent --source-dir wheel uninstall races.
+            # Isolated per-card venv prevents concurrent --source-dir wheel uninstall races across 8 cards.
             venv_override = os.environ.get("SEAM_CANN_BENCH_VENV", "").strip()
             venv_base = os.environ.get("SEAM_CANN_BENCH_VENV_BASE", "").strip()
-            venv_path = Path(venv_override) if venv_override else (Path(venv_base) / f"card_{leased_dev}" if venv_base else None)
+            venv_path: Path | None = None
+            if venv_override:
+                venv_path = Path(venv_override)
+            elif venv_base:
+                venv_path = _ensure_card_venv(Path(venv_base), int(leased_dev))
             if venv_path and (venv_path / "bin").is_dir():
                 env["VIRTUAL_ENV"] = str(venv_path)
                 env["PATH"] = f"{venv_path / 'bin'}:{env.get('PATH', '')}"
@@ -765,20 +911,24 @@ class CannBenchAdapter(BenchmarkAdapter):
         eval_dir: Path,
         feedback_path: Path | None,
     ) -> None:
-        summary_file = eval_dir / "result.json"
+        # Keep perf-phase results in perf_result.json so PerfIntegrityError never
+        # overwrites an already-passed accuracy evaluations/result.json or replay.json!
+        summary_name = "perf_result.json" if result.mode == "perf" else "result.json"
+        summary_file = eval_dir / summary_name
         summary_file.write_text(json.dumps(result.to_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         envelope = result.to_feedback_envelope(task_name=task_name)
         if feedback_path is not None:
             feedback_path.parent.mkdir(parents=True, exist_ok=True)
             with feedback_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(envelope, ensure_ascii=False) + "\n")
-        if result.mode != "fast":
+        if result.mode == "full":
             replay = {
                 "benchmark": self.name,
                 "track": result.track,
                 "operator_passed": result.operator_passed,
                 "passed": result.passed,
                 "total": result.total,
+                "error_stage": result.error_stage,
                 "failed_uuids": [
                     str(fc.get("case_id") or fc.get("uuid"))
                     for fc in result.failed_cases
@@ -801,17 +951,17 @@ class CannBenchAdapter(BenchmarkAdapter):
     ) -> EvalResult:
         selected_ids = list(case_ids) if case_ids else []
         if not selected_ids:
-            # Default fast gate: run cases 1-5 in one build via --case-id-range 1-5
-            # (or fall back to required_cases.csv when case IDs are non-numeric).
+            # Fast single-case probe by default (keeps feedback loop ~30-60s instead of 5-10 min);
+            # callers can pass --case-ids 1-5 or 1,2,3 to widen coverage before full.
             task_meta = self.load_task(Path(workspace))
             numeric_ids = [c.case_id for c in task_meta.cases if str(c.case_id).isdigit()]
             if numeric_ids:
-                selected_ids = numeric_ids[:5]
+                selected_ids = [numeric_ids[0]]
             else:
                 req_csv = Path(workspace) / "task_card" / "required_cases.csv"
                 if req_csv.is_file():
                     with req_csv.open(newline="", encoding="utf-8") as fh:
-                        selected_ids = [r["uuid"] for r in csv.DictReader(fh) if r.get("uuid")][:5]
+                        selected_ids = [r["uuid"] for r in csv.DictReader(fh) if r.get("uuid")][:1]
         return self._run_eval_script(
             workspace,
             bench_root=bench_root,
@@ -822,6 +972,7 @@ class CannBenchAdapter(BenchmarkAdapter):
             timeout=timeout,
             with_perf=False,
             feedback_path=feedback_path,
+            allow_duplicate=True,
         )
 
     def full_eval(
@@ -834,6 +985,7 @@ class CannBenchAdapter(BenchmarkAdapter):
         timeout: int = 2400,
         with_perf: bool = False,
         feedback_path: Path | None = None,
+        allow_duplicate: bool = True,
     ) -> EvalResult:
         return self._run_eval_script(
             workspace,
@@ -845,7 +997,24 @@ class CannBenchAdapter(BenchmarkAdapter):
             timeout=timeout,
             with_perf=with_perf,
             feedback_path=feedback_path,
+            allow_duplicate=allow_duplicate,
         )
+
+
+def _expand_case_ids_arg(raw: str) -> list[str]:
+    out: list[str] = []
+    for tok in (raw or "").split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        m = re.match(r"^(\d+)-(\d+)$", tok)
+        if m:
+            lo, hi = int(m.group(1)), int(m.group(2))
+            if lo <= hi:
+                out.extend(str(i) for i in range(lo, hi + 1))
+                continue
+        out.append(tok)
+    return out
 
 
 def main() -> int:
@@ -865,10 +1034,12 @@ def main() -> int:
     p_eval.add_argument("--bench-root", required=True)
     p_eval.add_argument("--track", default="ascendc")
     p_eval.add_argument("--mode", choices=("fast", "full", "perf"), default="full")
-    p_eval.add_argument("--case-ids", default="", help="Comma-separated case IDs for fast mode")
+    p_eval.add_argument("--case-ids", default="", help="Comma-separated case IDs or range (e.g. 1 or 1-5) for fast mode")
     p_eval.add_argument("--device", default="0")
     p_eval.add_argument("--timeout", type=int, default=0)
     p_eval.add_argument("--feedback", default="")
+    p_eval.add_argument("--allow-duplicate", action="store_true",
+                        help="Allow re-running full eval even when workspace source hash is unchanged")
 
     args = parser.parse_args()
     adapter = CannBenchAdapter()
@@ -888,7 +1059,7 @@ def main() -> int:
 
     fb = Path(args.feedback) if args.feedback else None
     if args.mode == "fast":
-        cids = [c.strip() for c in args.case_ids.split(",") if c.strip()] or None
+        cids = _expand_case_ids_arg(args.case_ids) or None
         res = adapter.fast_eval(
             Path(args.task),
             bench_root=Path(args.bench_root),
@@ -907,8 +1078,11 @@ def main() -> int:
             timeout=args.timeout or 2400,
             with_perf=(args.mode == "perf"),
             feedback_path=fb,
+            allow_duplicate=args.allow_duplicate,
         )
     print(json.dumps(res.to_dict(), ensure_ascii=False))
+    if res.status == "duplicate_skipped":
+        return 2
     return 0 if res.operator_passed else 1
 
 

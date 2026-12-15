@@ -25,10 +25,9 @@ class AscendCTrack(TrackSpec):
         if benchmark == "cann_bench":
             return (
                 "- Track: **Ascend C (Native)** for CANN Bench.\n"
-                "- Follow the official packaging layout in `<CANN_BENCH_ROOT>/examples/aclnn_launch_example` or "
-                "`<CANN_BENCH_ROOT>/examples/direct_launch_example` (Host tiling + Kernel C++ + `CMakeLists.txt`/`build.sh` + PyTorch/aclnn wheel binding).\n"
-                "- On CMake 3.31+, set `set(CMAKE_LINK_DEPENDS_USE_LINKER FALSE)` before `add_library()` so `cce-ld` does not reject `--dependency-file`.\n"
-                "- Implement all mathematical computation inside native Ascend C `__aicore__` kernels; NEVER bypass computation with `torch.*` or `torch_npu.*` math APIs in Python wrapper code.\n"
+                "- **Prefer `<CANN_BENCH_ROOT>/examples/direct_launch_example`** (`<<<>>>` self-registering kernel + tiling + launch — much simpler and faster to iterate than `aclnn_launch_example`; fall back to `aclnn_launch_example` only if explicitly required).\n"
+                "- On CMake 3.31+, keep `set(CMAKE_LINK_DEPENDS_USE_LINKER FALSE)` before `add_library()` so `cce-ld` does not reject `--dependency-file`.\n"
+                "- Implement all mathematical computation inside native Ascend C `__aicore__` kernels; NEVER bypass computation with `torch.*` or `torch_npu.*` math APIs in Python wrapper OR C++ plugin (CANN Bench enforces both Python TorchFunctionMode and C++ ATen TorchDispatchMode guards).\n"
                 "- For complex L4/L5 fused operators, you may decompose correctness into 2–3 clean sequential native Ascend C sub-kernels "
                 "first (verifying intermediate tensors against `task_card/reference.py`), then fuse/tune in the performance phase."
             )

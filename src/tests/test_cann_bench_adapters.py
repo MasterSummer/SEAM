@@ -241,9 +241,9 @@ def test_parse_cann_bench_report_variants():
     assert env["metrics"]["operator_passed"] is True
     assert env["metrics"]["hap_score"] == pytest.approx(0.815)
 
-    # 2. Build failure
+    # 2. True build failure (C++ compile error)
     res_build = parse_cann_bench_report(
-        {"compile_ok": False, "error": "undeclared identifier DataCopyPad"},
+        {"compile_ok": False, "error": "kernel.cpp:435: error: no matching function for call to 'imin'"},
         returncode=1,
         track="ascendc",
         mode="fast",
@@ -252,7 +252,38 @@ def test_parse_cann_bench_report_variants():
     assert res_build.error_stage == "build"
     assert res_build.operator_passed is False
 
-    # 3. Timeout
+    # 3. Device trap (wheel built successfully, then 507014/aicore exception at runtime)
+    # MUST NOT be misclassified as build_error even when compile_runtime_score == 0.0!
+    res_trap = parse_cann_bench_report(
+        {
+            "operators": [
+                {
+                    "total_cases": 20,
+                    "passed_cases": 0,
+                    "failed_cases": 20,
+                    "compile_runtime_score": 0.0,
+                    "compile_runtime_fail_cases": 20,
+                    "cases": [
+                        {
+                            "case_id": "1",
+                            "status": "failed",
+                            "error_msg": "rtDeviceSynchronizeWithTimeout execute failed, reason=[aicore exception] 507014",
+                        }
+                    ],
+                }
+            ]
+        },
+        stdout="Wheel package built successfully\n",
+        returncode=1,
+        track="ascendc",
+        mode="full",
+    )
+    assert res_trap.compile_ok is True
+    assert res_trap.status == "device_trap"
+    assert res_trap.error_stage == "device_trap"
+    assert "507014" in res_trap.error_summary
+
+    # 4. Timeout
     res_to = parse_cann_bench_report({}, returncode=124, track="tilelang", mode="full")
     assert res_to.status == "timeout"
     assert res_to.error_stage == "timeout"
@@ -270,27 +301,52 @@ def test_cann_bench_fast_full_and_perf_eval_mock(tmp_path: Path):
     adapter.build_task_card(task, ws / "task_card", track="ascendc")
 
     fb_fast = ws / "feedback.jsonl"
-    r_fast = adapter.fast_eval(ws, bench_root=bench_root, track="ascendc", device="0", feedback_path=fb_fast)
+    # Test non-zero physical card (device="3"): child must receive --device-id 0!
+    r_fast = adapter.fast_eval(ws, bench_root=bench_root, track="ascendc", device="3", feedback_path=fb_fast)
     assert r_fast.operator_passed is True
     assert not r_fast.perf.has_data()
     fast_args = (ws / "fast_eval" / "reports_fast" / "mock_invoked.args").read_text(encoding="utf-8")
     assert "--no-perf" in fast_args
     assert "--device-id\n0" in fast_args
-    assert "--case-id-range\n1-3" in fast_args
+    assert "--case-id\n1" in fast_args
     assert "--reports-dir" in fast_args
 
+    # Test explicit multi-case range in fast mode
+    r_fast_range = adapter.fast_eval(
+        ws, bench_root=bench_root, track="ascendc", case_ids=["1", "2", "3"], device="3", feedback_path=fb_fast
+    )
+    assert r_fast_range.operator_passed is True
+    range_args = (ws / "fast_eval" / "reports_fast" / "mock_invoked.args").read_text(encoding="utf-8")
+    assert "--case-id-range\n1-3" in range_args
+
+    # Test full accuracy eval + duplicate-source-hash guard + perf_result.json separation
+    fb_full = ws / "final-feedback.jsonl"
+    r_full = adapter.full_eval(
+        ws, bench_root=bench_root, track="ascendc", device="3", with_perf=False, feedback_path=fb_full, allow_duplicate=False
+    )
+    assert r_full.operator_passed is True
+    assert (ws / "evaluations" / "result.json").is_file()
+
+    # Re-running full with unchanged source and allow_duplicate=False MUST skip cleanly
+    r_dup = adapter.full_eval(
+        ws, bench_root=bench_root, track="ascendc", device="3", with_perf=False, feedback_path=fb_full, allow_duplicate=False
+    )
+    assert r_dup.status == "duplicate_skipped"
+    assert r_dup.error_stage == "duplicate_skipped"
+
+    # Perf eval writes evaluations/perf_result.json without clobbering evaluations/result.json
     fb_perf = ws / "perf-feedback.jsonl"
-    r_perf = adapter.full_eval(ws, bench_root=bench_root, track="ascendc", device="0", with_perf=True, feedback_path=fb_perf)
+    r_perf = adapter.full_eval(ws, bench_root=bench_root, track="ascendc", device="3", with_perf=True, feedback_path=fb_perf)
     assert r_perf.operator_passed is True
     assert r_perf.perf.hap_score == pytest.approx(0.734)
     assert r_perf.perf.latency_us == pytest.approx(42.5)
     assert r_perf.perf.speedup == pytest.approx(1.60)
+    assert (ws / "evaluations" / "perf_result.json").is_file()
     perf_args = (ws / "evaluations" / "reports_perf" / "mock_invoked.args").read_text(encoding="utf-8")
     assert "--no-perf" not in perf_args
     assert "--device-id\n0" in perf_args
     replay = json.loads((ws / "replay.json").read_text(encoding="utf-8"))
     assert replay["operator_passed"] is True
-    assert replay["perf"]["hap_score"] == pytest.approx(0.734)
 
 
 def test_track_static_audits_and_review_solution_cli(tmp_path: Path):
@@ -420,9 +476,13 @@ def test_run_operator_agent_cann_bench_eval_only_smoke(tmp_path: Path, track: st
     assert run_meta["full_exit"] == 0
     assert run_meta["hap_score"] == pytest.approx(0.734)
     assert run_meta["latency_us"] == pytest.approx(42.5)
+    assert run_meta["perf_status"] == "passed"
+    assert run_meta["harness_tampered"] is False
     assert (ws / "task_card" / "api_desc.md").is_file()
     assert (ws / "review.json").is_file()
     assert (ws / "perf-feedback.jsonl").is_file()
+    assert (ws / "evaluations" / "result.json").is_file()
+    assert (ws / "evaluations" / "perf_result.json").is_file()
 
 
 def test_probe_cann_bench_env_script_syntax_and_mock_run(tmp_path: Path):
@@ -509,3 +569,36 @@ def test_no_kb_ablation_blocks_query_kb_and_diagnose_agent_prompt(tmp_path: Path
     assert "query_kb.py" not in prompt_txt
     assert "kb_context.md" not in prompt_txt
     assert "04_sync_and_mix_core.md" not in prompt_txt
+
+
+def test_review_solution_merges_full_eval_coverage_and_scheduler_resumes_submission(tmp_path: Path):
+    ws = tmp_path / "out" / "workspace"
+    (ws / "submission" / "op_kernel").mkdir(parents=True)
+    (ws / "submission" / "op_kernel" / "exp.cpp").write_text('extern "C" __global__ void exp_k() {}\n', encoding="utf-8")
+    (ws / "task_card").mkdir(parents=True)
+    (ws / "task_card" / "required_cases.csv").write_text("uuid,tier,reason\n1,tiny,r1\n2,small,r2\n3,large,r3\n", encoding="utf-8")
+    (ws / "fast_eval").mkdir(parents=True)
+    (ws / "evaluations").mkdir(parents=True)
+
+    from bench_adapters.cann_bench import _candidate_fingerprint  # noqa: E402
+    cid = _candidate_fingerprint(ws, "ascendc")
+    # fast_eval only covered case 1, while evaluations/result.json covered cases 1, 2, 3
+    (ws / "fast_eval" / "result.json").write_text(
+        json.dumps({"status": "passed", "candidate_id": cid, "tested_case_ids": ["1"]}), encoding="utf-8"
+    )
+    (ws / "evaluations" / "result.json").write_text(
+        json.dumps({"status": "passed", "candidate_id": cid, "tested_case_ids": ["1", "2", "3"]}), encoding="utf-8"
+    )
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "review_solution.py"), "--task", str(ws), "--benchmark", "cann_bench", "--track", "ascendc"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    rep = json.loads((ws / "review.json").read_text(encoding="utf-8"))
+    assert rep["missing_required"] == []
+    assert not any("required local cases" in w for w in rep["warnings"])
+
+    import schedule_operator_runs as sched  # noqa: E402
+    assert sched.should_resume_existing(tmp_path / "out") is True

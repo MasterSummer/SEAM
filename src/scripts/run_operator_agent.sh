@@ -64,7 +64,8 @@ PROVIDER="${SEAM_PROVIDER:-chuangzhi}"
 MODEL="${SEAM_MODEL:-deepseek-v4-flash-0731}"
 BASE_URL="${SEAM_BASE_URL:-https://apicz.boyuerichdata.com/v1}"
 API_KEY_ENV="${SEAM_API_KEY_ENV:-CHUANGZHI_KEY}"
-TASK_BUDGET="${SEAM_TASK_BUDGET:-10800}"
+TASK_BUDGET="${SEAM_TASK_BUDGET:-}"
+TASK_BUDGET_SET=0
 FULL_TIMEOUT="${SEAM_FULL_TIMEOUT:-2400}"
 WORKLOAD_TIMEOUT="${SEAM_WORKLOAD_TIMEOUT:-900}"
 COMPILE_TIMEOUT="${SEAM_COMPILE_TIMEOUT:-600}"
@@ -101,7 +102,7 @@ while [[ $# -gt 0 ]]; do
     --model) MODEL="$2"; shift 2 ;;
     --base-url) BASE_URL="$2"; shift 2 ;;
     --api-key-env) API_KEY_ENV="$2"; shift 2 ;;
-    --task-budget) TASK_BUDGET="$2"; shift 2 ;;
+    --task-budget) TASK_BUDGET="$2"; TASK_BUDGET_SET=1; shift 2 ;;
     --full-timeout) FULL_TIMEOUT="$2"; shift 2 ;;
     --workload-timeout) WORKLOAD_TIMEOUT="$2"; shift 2 ;;
     --compile-timeout) COMPILE_TIMEOUT="$2"; shift 2 ;;
@@ -155,6 +156,13 @@ case "$PERF_MODE" in
   off|eval_only|optimize) ;;
   *) echo "unknown --perf-mode: $PERF_MODE (valid: off, eval_only, optimize)" >&2; exit 2 ;;
 esac
+if [[ -z "$TASK_BUDGET" ]]; then
+  if [[ "$BENCHMARK" == "cann_bench" ]]; then
+    TASK_BUDGET="5400"
+  else
+    TASK_BUDGET="10800"
+  fi
+fi
 export SEAM_BENCHMARK="$BENCHMARK"
 export SEAM_TRACK="$TRACK"
 export SEAM_PERF_MODE="$PERF_MODE"
@@ -340,6 +348,25 @@ fi
 
 HAP_SCORE=""
 LATENCY_US=""
+PERF_STATUS=""
+HARNESS_TAMPERED=0
+HARNESS_GIT_BEFORE=""
+if [[ -d "$REPO_ROOT/.git" ]]; then
+  HARNESS_GIT_BEFORE=$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null || true)
+fi
+
+check_harness_integrity() {
+  if [[ ! -d "$REPO_ROOT/.git" ]]; then
+    return 0
+  fi
+  local after
+  after=$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null || true)
+  if [[ "$after" != "$HARNESS_GIT_BEFORE" ]]; then
+    HARNESS_TAMPERED=1
+    echo "CRITICAL GOVERNANCE WARNING: HARNESS_TAMPER_DETECTED — files under $REPO_ROOT changed during agent run!" >> "$OUT/agent.log"
+    printf '%s\n' "$after" >> "$OUT/agent.log"
+  fi
+}
 
 write_run_json() {
   local triage_dec="${1:-}"
@@ -348,13 +375,13 @@ write_run_json() {
     "$REVIEW_RC" "$BUILD_GATE" "$triage_dec" "$FULL_RC" "$FULL_DUR" \
     "$WORKSPACE" "$ref_status" "$RESUME" "$EVAL_ONLY" "$REPAIR_ROUNDS_USED" "${DSH_API_ERROR:-0}" \
     "$ABLATION_TAG" "$ABLATION_BARE" "$ABLATION_NO_KB" "$ABLATION_NO_DIAG" "$ABLATION_NO_MULTISTAGE" "$ABLATION_NO_FAST_ITER" \
-    "$BENCHMARK" "$TRACK" "$PERF_MODE" "$HAP_SCORE" "$LATENCY_US" <<'PY'
+    "$BENCHMARK" "$TRACK" "$PERF_MODE" "$HAP_SCORE" "$LATENCY_US" "$PERF_STATUS" "$HARNESS_TAMPERED" <<'PY'
 import json, sys
 (
     path, run_id, task, attempts, rc, dur, review_rc, build_gate,
     triage_dec, full_rc, full_dur, workspace, ref_status, resume, eval_only, repair_rounds_used, dsh_api_error,
     ab_tag, ab_bare, ab_no_kb, ab_no_diag, ab_no_ms, ab_no_fi,
-    benchmark, track, perf_mode, hap_raw, lat_raw,
+    benchmark, track, perf_mode, hap_raw, lat_raw, perf_status, harness_tampered,
 ) = sys.argv[1:]
 def _opt_float(raw: str):
     raw = raw.strip()
@@ -381,6 +408,8 @@ data = {
     "full_duration_s": int(full_dur),
     "hap_score": _opt_float(hap_raw),
     "latency_us": _opt_float(lat_raw),
+    "perf_status": perf_status,
+    "harness_tampered": bool(int(harness_tampered)),
     "repair_rounds_used": int(repair_rounds_used),
     "dsh_api_error": bool(int(dsh_api_error)),
     "resume": bool(int(resume)),
@@ -691,24 +720,34 @@ Task deadline: $DEADLINE ($DEADLINE_HUMAN, about $((TASK_BUDGET / 60)) minutes f
 
 Core tools (primary loop):
 - read / write / edit / glob / grep / bash / subagent
-- fast representative accuracy check (--no-perf):
-  python3 $REPO_ROOT/src/scripts/bench_adapters/cann_bench.py eval --task $WORKSPACE --bench-root $KB_ROOT --track $TRACK --mode fast --device $DEVICE --feedback $WORKSPACE/feedback.jsonl
-- full accuracy evaluation (--no-perf):
+- fast single-case probe (--no-perf, default case 1; pass --case-ids 1-5 for 5-case gate):
+  python3 $REPO_ROOT/src/scripts/bench_adapters/cann_bench.py eval --task $WORKSPACE --bench-root $KB_ROOT --track $TRACK --mode fast --case-ids 1 --device $DEVICE --feedback $WORKSPACE/feedback.jsonl
+- fast 5-case boundary gate (--no-perf):
+  python3 $REPO_ROOT/src/scripts/bench_adapters/cann_bench.py eval --task $WORKSPACE --bench-root $KB_ROOT --track $TRACK --mode fast --case-ids 1-5 --device $DEVICE --feedback $WORKSPACE/feedback.jsonl
+- full 20-case accuracy evaluation (--no-perf; refuses unchanged source hash so always edit before re-running):
   python3 $REPO_ROOT/src/scripts/bench_adapters/cann_bench.py eval --task $WORKSPACE --bench-root $KB_ROOT --track $TRACK --mode full --device $DEVICE --timeout $FULL_TIMEOUT --feedback $WORKSPACE/feedback.jsonl
-- performance & HAP evaluation (after 100% accuracy passes):
+- performance & HAP evaluation (ONLY after 100% accuracy passes):
   python3 $REPO_ROOT/src/scripts/bench_adapters/cann_bench.py eval --task $WORKSPACE --bench-root $KB_ROOT --track $TRACK --mode perf --device $DEVICE --timeout $FULL_TIMEOUT --feedback $WORKSPACE/perf-feedback.jsonl${CANN_KB_TOOLS}
 - static anti-cheat & implementation review:
   python3 $REPO_ROOT/src/scripts/review_solution.py --task $WORKSPACE --benchmark cann_bench --track $TRACK
 
-Rules:
-1. Read task_card/api_desc.md, task_card/reference.py (if present), task_card/cases.csv, task_card/required_cases.csv, task_card/checklist.md, and task_card/kb_context.md (if present) FIRST.
+Rules (STRICT):
+0. **NEVER modify any file under \`$REPO_ROOT\` (SEAM harness) or \`$KB_ROOT\` (CANN Bench repo)** — edit ONLY inside \`$WORKSPACE/submission/\` and workspace notes! Harness tampering is audited automatically.
+1. Read task_card/api_desc.md, task_card/reference.py (if present), task_card/cases.csv, task_card/required_cases.csv, task_card/checklist.md, and task_card/kb_context.md (if present) FIRST. Move quickly to coding/building — avoid spending 50+ bash calls re-reading the same files.
 2. Track rules (place your buildable operator package under \`$WORKSPACE/submission/\`, matching the official example layout under \`$KB_ROOT/examples/\`):
 ${TRACK_RULES}
-3. Correctness first, then performance:
-   - Pass representative fast cases (\`--mode fast\`) and full accuracy (\`--mode full\`, \`--no-perf\`) BEFORE optimizing for HAP/latency.
-   - Run \`review_solution.py --task $WORKSPACE --benchmark cann_bench --track $TRACK\` and fix every critical issue before finishing.
+3. Correctness & engineering discipline:
+   - **Direct entrypoint parity**: test directly via \`torch.ops.cann_bench.<op>\` (NOT only the Python wrapper \`cann_bench.<op>\`) so broadcasting/contig/dtype handling works regardless of entrypoint.
+   - **Golden rounding parity**: follow \`golden.py\`'s exact fp32 accumulation & bias-addition order; do NOT add TwoSum/Kahan re-association that differs by 1 ULP at cancellation points under MARE.
+   - **5 mandatory boundary checks**: NaN/Inf & all-masked rows, broadcast/zero-stride, non-last/negative \`dim\`, large \`num_segments\`, non-32B aligned tails + exact Host/Kernel tiling POD layout + \`V_S\` sync before scalar UB reads.
+   - **Fast-before-full gate**: iterate with \`--mode fast --case-ids 1\` -> \`--case-ids 1-5\` BEFORE running \`--mode full\`. NEVER re-run \`--mode full\` on unchanged source code.
+   - **Device traps vs compile errors**: if eval reports \`error_stage=device_trap\` (\`507014/507015/507034/507035\`), the wheel compiled fine — fix GM/UB offset, tiling POD layout, or sync instead of re-reading compile logs.
+4. Deadline & checkpoint protection (CRITICAL):
+   - Record concise progress & current best pass count in \`notes.md\` after each verified milestone; snapshot any high-pass-rate \`submission/\` into \`$WORKSPACE/best_correct/\`.
+   - **With <= 10 minutes remaining**: FREEZE architecture (NO full kernel rewrites!); make only narrow targeted fixes.
+   - **With <= 5 minutes remaining**: MUST build, verify with \`--mode fast\`, run \`review_solution.py --task $WORKSPACE --benchmark cann_bench --track $TRACK\`, and leave a clean buildable \`submission/\` on disk.
    - Do NOT modify original benchmark task spec files (\`desc.md\`, \`proto.yaml\`, \`golden.py\`, \`cases.*\`).
-4. If perf mode is \`optimize\` and full accuracy is 100%, inspect HAP / latency metrics from \`--mode perf\` and iterate carefully without regressing accuracy.
+5. If perf mode is \`optimize\` and full accuracy is 100%, inspect HAP / latency metrics from \`--mode perf\` and iterate carefully without regressing accuracy.
 
 Start now. Work autonomously until the task is solved or the deadline is reached. Do not ask questions.
 EOF
@@ -881,26 +920,45 @@ if [[ "$EVAL_ONLY" != "1" ]]; then
   run_dsh_with_transport_retry "$PHASE1_BUDGET" "$PROMPT" "$DEADLINE"
 
   # Headless dsh exits 0 when the model ends a turn without a tool call. If that
-  # happened before solution.json existed, continue in the same workspace once
+  # happened before any candidate artifact existed, continue in the same workspace once
   # instead of treating a transient empty turn as a completed task.
-  if [[ "$RC" -eq 0 && ! -f "$WORKSPACE/solution.json" ]]; then
+  HAS_CANDIDATE=0
+  if [[ "$BENCHMARK" == "cann_bench" ]]; then
+    if find "$WORKSPACE/submission" -maxdepth 6 \( -name "*.cpp" -o -name "*.py" \) 2>/dev/null | grep -q .; then
+      HAS_CANDIDATE=1
+    fi
+  elif [[ -f "$WORKSPACE/solution.json" ]]; then
+    HAS_CANDIDATE=1
+  fi
+  if [[ "$RC" -eq 0 && "$HAS_CANDIDATE" == "0" ]]; then
     REMAIN=$(( DEADLINE - $(date +%s) ))
     if (( REMAIN > 300 )); then
       ATTEMPTS=$((ATTEMPTS + 1))
       {
-        cat <<'RETRY'
+        if [[ "$BENCHMARK" == "cann_bench" ]]; then
+          cat <<'RETRY'
+IMPORTANT — CONTINUE EXISTING WORKSPACE (previous session ended before creating any candidate source under submission/):
+Read notes.md, task_card/api_desc.md, and existing files; DO NOT restart from scratch.
+Create a valid buildable operator package under submission/ immediately, then build and test.
+
+--- ORIGINAL TASK CONTEXT ---
+RETRY
+        else
+          cat <<'RETRY'
 IMPORTANT — CONTINUE EXISTING WORKSPACE (previous session ended before writing solution.json):
 Read notes.md, experiments.md, research.md and existing files; DO NOT restart from scratch.
 Write a valid compilable solution.json immediately, then build and test.
 
 --- ORIGINAL TASK CONTEXT ---
 RETRY
+        fi
         cat "$PROMPT"
       } > "$OUT/retry.prompt.txt"
-      echo "retry: previous session produced no solution; remaining=${REMAIN}s" >> "$OUT/agent.log"
+      echo "retry: previous session produced no candidate artifact; remaining=${REMAIN}s" >> "$OUT/agent.log"
       run_dsh_with_transport_retry "$REMAIN" "$OUT/retry.prompt.txt" "$DEADLINE"
     fi
   fi
+  check_harness_integrity
   PHASE1_ELAPSED=$(( $(date +%s) - START ))
 fi
 DUR="$PHASE1_ELAPSED"
@@ -922,21 +980,23 @@ run_final_eval_and_diagnose() {
   LATENCY_US=""
 
   if [[ "$BENCHMARK" == "cann_bench" ]]; then
-    echo "implementation review (cann_bench / $TRACK)..." >> "$OUT/agent.log"
-    python3 "$REPO_ROOT/src/scripts/review_solution.py" \
-      --task "$WORKSPACE" --benchmark cann_bench --track "$TRACK" \
-      --output "$WORKSPACE/review.json" >> "$OUT/agent.log" 2>&1 || REVIEW_RC=$?
-
+    PERF_STATUS="skipped"
+    check_harness_integrity
     echo "final authoritative CANN Bench accuracy eval (track=$TRACK, timeout=${FULL_TIMEOUT}s)..." >> "$OUT/agent.log"
     FULL_START=$(date +%s)
     set +e
     python3 "$REPO_ROOT/src/scripts/bench_adapters/cann_bench.py" eval \
       --task "$WORKSPACE" --bench-root "$KB_ROOT" --track "$TRACK" \
-      --mode full --device "$DEVICE" --timeout "$FULL_TIMEOUT" \
+      --mode full --allow-duplicate --device "$DEVICE" --timeout "$FULL_TIMEOUT" \
       --feedback "$WORKSPACE/final-feedback.jsonl" >> "$OUT/agent.log" 2>&1
     FULL_RC=$?
     set -e
     FULL_DUR=$(( $(date +%s) - FULL_START ))
+
+    echo "implementation review (cann_bench / $TRACK)..." >> "$OUT/agent.log"
+    python3 "$REPO_ROOT/src/scripts/review_solution.py" \
+      --task "$WORKSPACE" --benchmark cann_bench --track "$TRACK" \
+      --output "$WORKSPACE/review.json" >> "$OUT/agent.log" 2>&1 || REVIEW_RC=$?
 
     IS_PASS=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/final-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; print(1 if e.get('metrics',{}).get('operator_passed') else 0)" 2>/dev/null || echo 0)
 
@@ -946,13 +1006,18 @@ run_final_eval_and_diagnose() {
       set +e
       python3 "$REPO_ROOT/src/scripts/bench_adapters/cann_bench.py" eval \
         --task "$WORKSPACE" --bench-root "$KB_ROOT" --track "$TRACK" \
-        --mode perf --device "$DEVICE" --timeout "$FULL_TIMEOUT" \
+        --mode perf --allow-duplicate --device "$DEVICE" --timeout "$FULL_TIMEOUT" \
         --feedback "$WORKSPACE/perf-feedback.jsonl" >> "$OUT/agent.log" 2>&1
+      PERF_RC=$?
       set -e
       if [[ -f "$WORKSPACE/perf-feedback.jsonl" ]]; then
+        PERF_STATUS=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/perf-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; print(str(e.get('status') or ''))" 2>/dev/null || echo "")
         HAP_SCORE=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/perf-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; v=e.get('metrics',{}).get('hap_score'); print('' if v is None else v)" 2>/dev/null || echo "")
         LATENCY_US=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/perf-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; v=e.get('metrics',{}).get('latency_us'); print('' if v is None else v)" 2>/dev/null || echo "")
+      else
+        PERF_STATUS="failed"
       fi
+      [[ "$PERF_RC" -ne 0 && "$PERF_STATUS" == "passed" ]] && PERF_STATUS="partial"
     fi
 
     write_run_json "" "$REF_AUDIT_STATUS"

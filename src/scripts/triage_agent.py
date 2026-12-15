@@ -117,7 +117,7 @@ def _recent_source_activity(task: Path, window_s: int = 1800) -> dict:
         p = task / name
         if p.is_file():
             candidates.append(p)
-    for sub in ("op_host", "op_kernel"):
+    for sub in ("op_host", "op_kernel", "submission"):
         d = task / sub
         if d.is_dir():
             candidates.extend(p for p in d.rglob("*") if p.is_file())
@@ -174,7 +174,11 @@ def collect_evidence(task: Path, device: int | None = None, probe: bool = False)
     notes = task / "notes.md"
     checkpoints_dir = task / "checkpoints"
     checkpoints = sorted(p.name for p in checkpoints_dir.iterdir() if p.is_dir()) if checkpoints_dir.is_dir() else []
-    solution_exists = (task / "best" / "solution.json").is_file() or (task / "solution.json").is_file()
+    sub_dir = task / "submission"
+    has_submission = sub_dir.is_dir() and any(
+        p.is_file() for ext in ("*.cpp", "*.py") for p in sub_dir.rglob(ext)
+    )
+    solution_exists = (task / "best" / "solution.json").is_file() or (task / "solution.json").is_file() or has_submission
     card_probe = _probe_card(device) if (probe and device is not None) else {"probed": False, "card": device, "healthy": None}
 
     return {
@@ -373,7 +377,7 @@ def _snapshot_protected(task: Path) -> dict[Path, bytes]:
         p = task / name
         if p.is_file():
             snap[p] = p.read_bytes()
-    for sub in ("op_host", "op_kernel"):
+    for sub in ("op_host", "op_kernel", "submission"):
         d = task / sub
         if d.is_dir():
             for p in d.rglob("*"):

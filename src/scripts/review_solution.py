@@ -316,7 +316,18 @@ def main() -> int:
             warnings.extend(static_boundary_warnings(task))
         warnings.extend(check_inplace_input_mutation(task, solution))
 
-    # 4. local smoke result and cumulative required case coverage for current candidate
+    # 4. local smoke / full result and cumulative required case coverage for current candidate
+    if benchmark == "cann_bench" and not candidate_id:
+        try:
+            from bench_adapters.cann_bench import _candidate_fingerprint
+            candidate_id = _candidate_fingerprint(task, track)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _collect_ids(mapping: dict) -> list[str]:
+        raw = mapping.get("tested_uuids") or mapping.get("tested_case_ids") or []
+        return [str(u) for u in raw if u is not None and str(u).strip()]
+
     local = {}
     result_path = task / "fast_eval" / "result.json"
     if result_path.is_file():
@@ -328,24 +339,47 @@ def main() -> int:
             local = {}
         local_cid = str(local.get("candidate_id") or "")
         if local and candidate_id and local_cid and local_cid != candidate_id:
-            warnings.append("fast_eval/result.json belongs to an older candidate_id (re-run fast_iter.py run)")
+            warnings.append("fast_eval/result.json belongs to an older candidate_id (re-run fast check)")
             local = {}
         elif local and local.get("status") != "passed":
             warnings.append("latest local smoke did not pass")
-    else:
+
+    full_res = {}
+    full_path = task / "evaluations" / "result.json"
+    if full_path.is_file():
+        try:
+            parsed_full = json.loads(full_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(parsed_full, dict):
+                full_cid = str(parsed_full.get("candidate_id") or "")
+                if not (candidate_id and full_cid and full_cid != candidate_id):
+                    full_res = parsed_full
+        except (json.JSONDecodeError, OSError):
+            full_res = {}
+
+    if not result_path.is_file() and not full_res:
         warnings.append("no fast_eval/result.json")
 
-    tested = set(local.get("tested_uuids") or [])
-    for entry in load_feedback_entries(task / "feedback.jsonl"):
-        if entry.get("kind") != "local_smoke":
-            continue
-        entry_cid = str(entry.get("candidate_id") or "")
-        if candidate_id and entry_cid and entry_cid != candidate_id:
-            continue
-        metrics = entry.get("metrics") or {}
-        for uid in metrics.get("tested_uuids") or []:
-            if uid:
-                tested.add(str(uid))
+    tested = set(_collect_ids(local)) | set(_collect_ids(full_res))
+    for fb_name in ("feedback.jsonl", "final-feedback.jsonl"):
+        for entry in load_feedback_entries(task / fb_name):
+            if entry.get("kind") not in {"local_smoke", "full"}:
+                continue
+            entry_cid = str(entry.get("candidate_id") or "")
+            if candidate_id and entry_cid and entry_cid != candidate_id:
+                continue
+            metrics = entry.get("metrics") or {}
+            for uid in _collect_ids(metrics):
+                tested.add(uid)
+
+    def _is_tested(uid: str) -> bool:
+        if uid in tested:
+            return True
+        # Match numeric case_id against suffixed forms like "exp_1" or "case_1"
+        if uid.isdigit():
+            for t in tested:
+                if t == uid or t.endswith(f"_{uid}") or t.endswith(f"-{uid}"):
+                    return True
+        return False
 
     required_path = task / "task_card" / "required_cases.csv"
     missing_required = []
@@ -353,7 +387,7 @@ def main() -> int:
         with required_path.open(newline="", encoding="utf-8") as stream:
             for row in csv.DictReader(stream):
                 uuid = row.get("uuid")
-                if uuid and uuid not in tested:
+                if uuid and not _is_tested(str(uuid)):
                     missing_required.append({"uuid": uuid, "reason": row.get("reason"), "tier": row.get("tier")})
         if missing_required:
             warnings.append(f"required local cases not tested: {len(missing_required)}")
