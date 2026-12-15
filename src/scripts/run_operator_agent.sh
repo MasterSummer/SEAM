@@ -157,11 +157,7 @@ case "$PERF_MODE" in
   *) echo "unknown --perf-mode: $PERF_MODE (valid: off, eval_only, optimize)" >&2; exit 2 ;;
 esac
 if [[ -z "$TASK_BUDGET" ]]; then
-  if [[ "$BENCHMARK" == "cann_bench" ]]; then
-    TASK_BUDGET="5400"
-  else
-    TASK_BUDGET="10800"
-  fi
+  TASK_BUDGET="10800"
 fi
 export SEAM_BENCHMARK="$BENCHMARK"
 export SEAM_TRACK="$TRACK"

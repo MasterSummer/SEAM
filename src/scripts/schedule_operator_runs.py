@@ -378,7 +378,7 @@ def main() -> int:
     parser.add_argument("--base-url", default=os.environ.get("SEAM_BASE_URL", "https://apicz.boyuerichdata.com/v1"))
     parser.add_argument("--api-key-env", default=os.environ.get("SEAM_API_KEY_ENV", "CHUANGZHI_KEY"))
     parser.add_argument("--initial-budget", type=int, default=0,
-                        help="initial task budget in seconds (0 = auto: 5400 [90 min] for cann_bench, 10800 for npu_kernelbench)")
+                        help="initial task budget in seconds (0 = auto: 10800 [3h])")
     parser.add_argument("--extra-budget", type=int, default=3600)
     parser.add_argument("--min-repair-budget", type=int, default=1800)
     parser.add_argument("--max-total-budget", type=int, default=21600)
@@ -423,7 +423,7 @@ def main() -> int:
     benchmark = normalize_benchmark_name(args.benchmark)
     track = normalize_track_name(args.track)
     perf_mode = normalize_perf_mode(args.perf_mode, benchmark=benchmark)
-    initial_budget = args.initial_budget if args.initial_budget > 0 else (5400 if benchmark == "cann_bench" else 10800)
+    initial_budget = args.initial_budget if args.initial_budget > 0 else 10800
 
     data_root = Path(args.data_root).expanduser().resolve()
     kb_root = Path(args.kernelbench_root).expanduser().resolve()
