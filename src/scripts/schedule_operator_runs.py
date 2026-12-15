@@ -430,6 +430,12 @@ def main() -> int:
                         help="Stage 2 correctness-locked performance rounds when --perf-mode optimize (0 = runner default)")
     parser.add_argument("--perf-reserve", type=int, default=int(os.environ.get("SEAM_PERF_RESERVE", "0") or "0"),
                         help="budget reserved for Stage 2 perf optimization in seconds (0 = runner default)")
+    parser.add_argument("--perf-round-budget", type=int, default=int(os.environ.get("SEAM_PERF_ROUND_BUDGET", "0") or "0"),
+                        help="max budget per single Stage 2 perf round in seconds (0 = runner default 1800)")
+    parser.add_argument("--perf-target-hap", default=os.environ.get("SEAM_PERF_TARGET_HAP", ""),
+                        help="auto-skip remaining Stage 2 rounds once best HAP >= target (empty = runner default 0.90)")
+    parser.add_argument("--perf-max-stalls", type=int, default=int(os.environ.get("SEAM_PERF_MAX_STALLS", "-1") or "-1"),
+                        help="early-stop Stage 2 after N consecutive non-improving rounds (-1 = runner default 2)")
     parser.add_argument("--python", default=os.environ.get("FAST_PYTHON", sys.executable))
     args = parser.parse_args()
     ablation_tag, ablation_env = parse_ablation_flags(args.ablation, env=dict(os.environ))
@@ -625,6 +631,12 @@ def main() -> int:
                 cmd += ["--perf-rounds", str(args.perf_rounds)]
             if args.perf_reserve > 0:
                 cmd += ["--perf-reserve", str(args.perf_reserve)]
+            if args.perf_round_budget > 0:
+                cmd += ["--perf-round-budget", str(args.perf_round_budget)]
+            if str(args.perf_target_hap).strip():
+                cmd += ["--perf-target-hap", str(args.perf_target_hap).strip()]
+            if args.perf_max_stalls >= 0:
+                cmd += ["--perf-max-stalls", str(args.perf_max_stalls)]
             if args.skip_ref_audit:
                 cmd.append("--skip-ref-audit")
             if task_state.eval_only:
@@ -788,25 +800,34 @@ def main() -> int:
     for t in threads:
         t.join(timeout=1.0)
 
-    summary = [
-        {
-            "level": s.level,
-            "name": s.name,
-            "benchmark": benchmark,
-            "track": track,
-            "perf_mode": perf_mode,
-            "status": s.status,
-            "attempts": s.attempts,
-            "repair_resumes": s.repair_resumes,
-            "infra_retries": s.infra_retries,
-            "input_gen_retries": s.input_gen_retries,
-            "last_pass_rate": s.last_pass_rate,
-            "total_budget_used": s.total_budget_used,
-            "last_triage": s.last_triage,
-            "out_dir": str(s.out_dir),
-        }
-        for s in all_states
-    ]
+    summary = []
+    for s in all_states:
+        run_meta = read_json(s.out_dir / "run.json")
+        summary.append(
+            {
+                "level": s.level,
+                "name": s.name,
+                "benchmark": benchmark,
+                "track": track,
+                "perf_mode": perf_mode,
+                "status": s.status,
+                "attempts": s.attempts,
+                "repair_resumes": s.repair_resumes,
+                "infra_retries": s.infra_retries,
+                "input_gen_retries": s.input_gen_retries,
+                "last_pass_rate": s.last_pass_rate,
+                "total_budget_used": s.total_budget_used,
+                "last_triage": s.last_triage,
+                "baseline_hap_score": run_meta.get("baseline_hap_score"),
+                "best_hap_score": run_meta.get("best_hap_score"),
+                "baseline_latency_us": run_meta.get("baseline_latency_us"),
+                "best_latency_us": run_meta.get("best_latency_us"),
+                "perf_rounds_used": run_meta.get("perf_rounds_used", 0),
+                "perf_status": run_meta.get("perf_status", ""),
+                "harness_tampered": bool(run_meta.get("harness_tampered", False)),
+                "out_dir": str(s.out_dir),
+            }
+        )
     (out_root / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     emit("DONE", stop_reason.get("reason") or "completed", time.strftime("%F %T"))
     print(json.dumps({

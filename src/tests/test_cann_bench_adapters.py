@@ -1088,3 +1088,193 @@ def to_device(inputs, device):
     assert len(tensors) == 1 and tuple(tensors[0].shape) == (4, 4)
     called = json.loads(marker.read_text(encoding="utf-8"))
     assert called == {"case_id": 7, "op_key": "level3/roi_align"}
+
+
+def test_stage2_early_stop_round_cap_and_resume_fast_path(tmp_path: Path):
+    """Verify:
+    1) --resume on an already-passing CANN Bench workspace skips Phase 1 dsh and jumps straight to Stage 2.
+    2) --perf-round-budget caps the per-round budget shown in the Stage 2 prompt.
+    3) --perf-target-hap early-stops remaining Stage 2 rounds once target HAP is reached.
+    """
+    bench_root, l1_task = _make_mock_cann_bench(tmp_path, eval_behavior="pass")
+    eval_sh = bench_root / "scripts" / "run_evaluation.sh"
+    eval_sh.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+HAS_NO_PERF=0
+SRC_DIR=""
+REPORTS_DIR=""
+prev=""
+for a in "$@"; do
+  [[ "$a" == "--no-perf" ]] && HAS_NO_PERF=1
+  [[ "$prev" == "--source-dir" ]] && SRC_DIR="$a"
+  [[ "$prev" == "--reports-dir" ]] && REPORTS_DIR="$a"
+  prev="$a"
+done
+mkdir -p "${REPORTS_DIR:-/tmp}"
+REPORT_FILE="${REPORTS_DIR:-/tmp}/eval_report_mock.json"
+python3 - "$SRC_DIR" "$REPORT_FILE" "$HAS_NO_PERF" <<'PY'
+import json, pathlib, sys
+src_dir, out_path, no_perf = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3] == "1"
+cpp = src_dir / "op_kernel" / "exp.cpp"
+txt = cpp.read_text(encoding="utf-8") if cpp.is_file() else ""
+if "V2_TARGET" in txt:
+    hap, lat = (0.0 if no_perf else 0.92), (None if no_perf else 15.0)
+else:
+    hap, lat = (0.0 if no_perf else 0.45), (None if no_perf else 60.0)
+report = {
+    "total_operators": 1, "total_cases": 2, "passed_cases": 2, "failed_cases": 0,
+    "operators": [{"total_cases": 2, "passed_cases": 2, "failed_cases": 0, "compile_runtime_score": 1.0,
+                   "performance_score": hap, "avg_speedup": 2.5 if "V2_TARGET" in txt else 0.8,
+                   "cases": [{"case_id": "1", "status": "success", "elapsed_us": lat},
+                             {"case_id": "2", "status": "success", "elapsed_us": lat}]}]
+}
+open(out_path, "w", encoding="utf-8").write(json.dumps(report))
+PY
+""",
+        encoding="utf-8",
+    )
+    eval_sh.chmod(eval_sh.stat().st_mode | stat.S_IXUSR)
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    fake_timeout = fake_bin / "timeout"
+    fake_timeout.write_text(
+        "#!/usr/bin/env bash\n"
+        "while [[ \"$1\" == -* ]]; do\n"
+        "  [[ \"$1\" == --signal* || \"$1\" == -s || \"$1\" == -k ]] && shift\n"
+        "  shift\n"
+        "done\n"
+        "shift\n"
+        "exec \"$@\"\n",
+        encoding="utf-8",
+    )
+    fake_timeout.chmod(fake_timeout.stat().st_mode | stat.S_IXUSR)
+    counter_file = tmp_path / "dsh_resume_calls.txt"
+    fake_dsh = fake_bin / "dsh"
+    fake_dsh.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+n=0
+[[ -f {str(counter_file)!r} ]] && n=$(cat {str(counter_file)!r})
+n=$((n + 1))
+echo "$n" > {str(counter_file)!r}
+mkdir -p submission/op_kernel
+echo 'extern "C" __global__ void exp_op() {{ /* V2_TARGET */ }}' > submission/op_kernel/exp.cpp
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_dsh.chmod(fake_dsh.stat().st_mode | stat.S_IXUSR)
+
+    # Pre-seed an already-passing workspace (simulating resuming a 56/60 passing op)
+    out_dir = tmp_path / "run_resume_opt"
+    ws = out_dir / "workspace"
+    import shutil
+
+    shutil.copytree(l1_task, ws)
+    (ws / "submission" / "op_kernel").mkdir(parents=True, exist_ok=True)
+    (ws / "submission" / "op_kernel" / "exp.cpp").write_text(
+        'extern "C" __global__ void exp_op() { /* V1_ALREADY_PASS */ }\n', encoding="utf-8"
+    )
+    (ws / "final-feedback.jsonl").write_text(
+        json.dumps({"status": "passed", "metrics": {"operator_passed": True, "passed": 2, "total": 2}}) + "\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["SEAM_SKIP_KB_BUILD"] = "1"
+    env["SEAM_TMPDIR"] = str(tmp_path / "seam_tmp")
+    env["UV_CACHE_DIR"] = str(tmp_path / "uv_cache")
+    env["PIP_CACHE_DIR"] = str(tmp_path / "pip_cache")
+    env["MODELSCOPE_CACHE"] = str(tmp_path / "ms_cache")
+    env["TEST_OPT_KEY"] = "dummy-key"
+
+    proc = subprocess.run(
+        [
+            "bash",
+            str(SCRIPTS_DIR / "run_operator_agent.sh"),
+            str(l1_task),
+            str(bench_root),
+            "--benchmark", "cann_bench",
+            "--track", "ascendc",
+            "--resume",
+            "--perf-mode", "optimize",
+            "--perf-rounds", "3",
+            "--perf-reserve", "30",
+            "--perf-round-budget", "45",
+            "--perf-target-hap", "0.90",
+            "--min-perf-budget", "5",
+            "--task-budget", "300",
+            "--target-soc", "Ascend910B3",
+            "--device", "0",
+            "--api-key-env", "TEST_OPT_KEY",
+            "--operator-output-dir", str(out_dir),
+            "--no-triage-agent",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    # Phase 1 was skipped, Round 1 hit hap=0.92 >= 0.90, so Rounds 2 & 3 were early-stopped -> dsh called ONLY ONCE!
+    assert int(counter_file.read_text(encoding="utf-8").strip()) == 1
+    run_meta = json.loads((out_dir / "run.json").read_text(encoding="utf-8"))
+    assert run_meta["perf_rounds_used"] == 1
+    assert run_meta["baseline_hap_score"] == pytest.approx(0.45)
+    assert run_meta["best_hap_score"] == pytest.approx(0.92)
+    assert run_meta["triage_decision"] == "done"
+    p1 = (out_dir / "perf-opt-1.prompt.txt").read_text(encoding="utf-8")
+    assert "round budget: 45s" in p1
+    assert not (out_dir / "perf-opt-2.prompt.txt").exists()
+
+
+def test_run_cann_bench_batch_dry_run_discovers_and_filters(tmp_path: Path):
+    bench_root, _ = _make_mock_cann_bench(tmp_path, eval_behavior="pass")
+    out_all = tmp_path / "batch_all"
+    proc = subprocess.run(
+        [
+            "bash",
+            str(SCRIPTS_DIR / "run_cann_bench_batch.sh"),
+            "--bench-root", str(bench_root),
+            "--output-root", str(out_all),
+            "--collect-baselines",
+            "--cards", "0,1",
+            "--perf-rounds", "3",
+            "--perf-round-budget", "1800",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    tasks = json.loads((out_all / "tasks.json").read_text(encoding="utf-8"))
+    assert {(t["level"], t["name"]) for t in tasks} == {("level1", "exp"), ("level4", "sparse_attn")}
+    assert "--benchmark cann_bench" in proc.stdout
+    assert "--perf-mode optimize" in proc.stdout
+    assert "--max-resumes 2" in proc.stdout
+    assert "collect_cann_bench_golden_baselines.py" in proc.stdout
+
+    # Filter by --ops
+    out_one = tmp_path / "batch_one"
+    proc2 = subprocess.run(
+        [
+            "bash",
+            str(SCRIPTS_DIR / "run_cann_bench_batch.sh"),
+            "--bench-root", str(bench_root),
+            "--output-root", str(out_one),
+            "--ops", "sparse_attn",
+            "--resume-existing",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc2.returncode == 0, proc2.stdout + "\n" + proc2.stderr
+    tasks2 = json.loads((out_one / "tasks.json").read_text(encoding="utf-8"))
+    assert tasks2 == [{"level": "level4", "name": "sparse_attn"}]
+    assert "--resume-existing" in proc2.stdout

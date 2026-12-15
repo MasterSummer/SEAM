@@ -54,6 +54,9 @@ Options:
   --perf-mode MODE           Perf phase: off, eval_only, or optimize (auto: off for npu_kernelbench, eval_only for cann_bench)
   --perf-rounds N            Stage 2 correctness-locked performance optimization rounds when --perf-mode optimize (default 2)
   --perf-reserve SEC         Budget reserved for Stage 2 performance optimization when --perf-mode optimize (default 1800)
+  --perf-round-budget SEC    Max budget per single Stage 2 perf round (default 1800; 0 = uncapped)
+  --perf-target-hap FLOAT    Auto-skip remaining Stage 2 rounds once best HAP reaches target (default 0.90; 0 = disabled)
+  --perf-max-stalls N        Early-stop Stage 2 after N consecutive non-improving/rolled-back rounds (default 2; 0 = disabled)
   --min-perf-budget SEC      Minimum remaining budget to start a Stage 2 perf round (default 600)
   -h, --help
 USAGE
@@ -96,6 +99,9 @@ TRACK="${SEAM_TRACK:-ascendc}"
 PERF_MODE="${SEAM_PERF_MODE:-}"
 PERF_ROUNDS="${SEAM_PERF_ROUNDS:-}"
 PERF_RESERVE="${SEAM_PERF_RESERVE:-}"
+PERF_ROUND_BUDGET="${SEAM_PERF_ROUND_BUDGET:-1800}"
+PERF_TARGET_HAP="${SEAM_PERF_TARGET_HAP:-0.90}"
+PERF_MAX_STALLS="${SEAM_PERF_MAX_STALLS:-2}"
 MIN_PERF_BUDGET="${SEAM_MIN_PERF_BUDGET:-600}"
 
 while [[ $# -gt 0 ]]; do
@@ -136,6 +142,9 @@ while [[ $# -gt 0 ]]; do
     --perf-mode) PERF_MODE="$2"; shift 2 ;;
     --perf-rounds) PERF_ROUNDS="$2"; shift 2 ;;
     --perf-reserve) PERF_RESERVE="$2"; shift 2 ;;
+    --perf-round-budget) PERF_ROUND_BUDGET="$2"; shift 2 ;;
+    --perf-target-hap) PERF_TARGET_HAP="$2"; shift 2 ;;
+    --perf-max-stalls) PERF_MAX_STALLS="$2"; shift 2 ;;
     --min-perf-budget) MIN_PERF_BUDGET="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -1002,7 +1011,17 @@ TRETRY
 
 START=$(date +%s)
 PHASE1_ELAPSED=0
-if [[ "$EVAL_ONLY" != "1" ]]; then
+SKIP_PHASE1_FOR_PERF=0
+if [[ "$RESUME" == "1" && "$EVAL_ONLY" != "1" && "$BENCHMARK" == "cann_bench" && "$PERF_MODE" == "optimize" ]]; then
+  if find "$WORKSPACE/submission" -maxdepth 6 \( -name "*.cpp" -o -name "*.py" \) 2>/dev/null | grep -q .; then
+    PREV_PASSED=$(python3 -c "import json; lines=[l for l in open('$WORKSPACE/final-feedback.jsonl').read().splitlines() if l.strip()]; e=json.loads(lines[-1]) if lines else {}; print(1 if e.get('metrics',{}).get('operator_passed') else 0)" 2>/dev/null || echo 0)
+    if [[ "$PREV_PASSED" == "1" ]]; then
+      SKIP_PHASE1_FOR_PERF=1
+      echo "resume fast-path: workspace already passed 100% accuracy; skipping Phase 1 dsh and proceeding directly to verification + Stage 2 perf optimization" >> "$OUT/agent.log"
+    fi
+  fi
+fi
+if [[ "$EVAL_ONLY" != "1" && "$SKIP_PHASE1_FOR_PERF" != "1" ]]; then
   ATTEMPTS=1
   run_dsh_with_transport_retry "$PHASE1_BUDGET" "$PROMPT" "$DEADLINE"
 
@@ -1370,11 +1389,34 @@ done
 # back submission/ AND evaluation artifacts to best_perf/ so correctness is NEVER lost!
 LAST_STAGE2_NOTE=""
 STAGE2_ENTERED=0
+PERF_STALLS=0
 while [[ "$BENCHMARK" == "cann_bench" && "$PERF_MODE" == "optimize" && "$EVAL_ONLY" != "1" && "$IS_PASS" == "1" && "$PERF_ROUNDS_USED" -lt "$PERF_ROUNDS" ]]; do
+  TARGET_REACHED=$(python3 - "$BEST_HAP_SCORE" "$PERF_TARGET_HAP" <<'PY' 2>/dev/null || echo 0
+import sys
+try:
+    bh = float(sys.argv[1]) if sys.argv[1].strip() else None
+    th = float(sys.argv[2]) if sys.argv[2].strip() else 0.0
+except ValueError:
+    bh, th = None, 0.0
+print("1" if (th > 0 and bh is not None and bh >= th) else "0")
+PY
+)
+  if [[ "$TARGET_REACHED" == "1" ]]; then
+    echo "stage2 perf optimization early-stop: best_hap=${BEST_HAP_SCORE} >= target_hap=${PERF_TARGET_HAP}" >> "$OUT/agent.log"
+    break
+  fi
+  if (( PERF_MAX_STALLS > 0 && PERF_STALLS >= PERF_MAX_STALLS )); then
+    echo "stage2 perf optimization early-stop: ${PERF_STALLS} consecutive non-improving rounds (max_stalls=${PERF_MAX_STALLS})" >> "$OUT/agent.log"
+    break
+  fi
   REMAIN="$AGENT_BUDGET_REMAIN"
   if (( REMAIN < MIN_PERF_BUDGET )); then
     echo "stage2 perf optimization skipped: remaining_budget=${REMAIN}s < min_perf_budget=${MIN_PERF_BUDGET}s" >> "$OUT/agent.log"
     break
+  fi
+  ROUND_BUDGET="$REMAIN"
+  if (( PERF_ROUND_BUDGET > 0 && ROUND_BUDGET > PERF_ROUND_BUDGET )); then
+    ROUND_BUDGET="$PERF_ROUND_BUDGET"
   fi
   STAGE2_ENTERED=1
   PERF_ROUNDS_USED=$((PERF_ROUNDS_USED + 1))
@@ -1392,7 +1434,7 @@ Workspace \`submission/\` has already been restored to \`best_perf/submission/\`
   fi
   PERF_PROMPT="$OUT/perf-opt-${PERF_ROUNDS_USED}.prompt.txt"
   cat > "$PERF_PROMPT" <<PERF_EOF
-STAGE 2 PERFORMANCE OPTIMIZATION ROUND ${PERF_ROUNDS_USED}/${PERF_ROUNDS} (CANN Bench / track: ${TRACK}, remaining budget: ${REMAIN}s)
+STAGE 2 PERFORMANCE OPTIMIZATION ROUND ${PERF_ROUNDS_USED}/${PERF_ROUNDS} (CANN Bench / track: ${TRACK}, round budget: ${ROUND_BUDGET}s, total remaining: ${REMAIN}s)
 
 Your operator ALREADY passed 100% full accuracy and is safely snapshotted in \`$WORKSPACE/best_perf/submission/\`.
 Current best baseline: hap_score=${BEST_HAP_SCORE:-none}, mean_latency_us=${BEST_LATENCY_US:-none}, perf_passed=${BEST_PERF_PASSED:-0}.
@@ -1425,10 +1467,10 @@ Rules (STRICT):
 - With <= 5 minutes left, stop editing, ensure \`submission/\` builds and passes \`--mode fast --case-ids 1-5\`, and finish cleanly so the harness runs authoritative accuracy + perf gating (automatic rollback to \`best_perf/\` occurs if accuracy regresses or perf worsens).
 PERF_EOF
 
-  echo "starting Stage 2 perf optimization round ${PERF_ROUNDS_USED}/${PERF_ROUNDS} (budget=${REMAIN}s, best_hap=${BEST_HAP_SCORE:-none}, best_lat=${BEST_LATENCY_US:-none}, best_perf_passed=${BEST_PERF_PASSED:-0})..." >> "$OUT/agent.log"
+  echo "starting Stage 2 perf optimization round ${PERF_ROUNDS_USED}/${PERF_ROUNDS} (round_budget=${ROUND_BUDGET}s, total_remain=${REMAIN}s, best_hap=${BEST_HAP_SCORE:-none}, best_lat=${BEST_LATENCY_US:-none}, best_perf_passed=${BEST_PERF_PASSED:-0})..." >> "$OUT/agent.log"
   PERF_START=$(date +%s)
-  PERF_DEADLINE=$((PERF_START + REMAIN))
-  run_dsh_with_transport_retry "$REMAIN" "$PERF_PROMPT" "$PERF_DEADLINE"
+  PERF_DEADLINE=$((PERF_START + ROUND_BUDGET))
+  run_dsh_with_transport_retry "$ROUND_BUDGET" "$PERF_PROMPT" "$PERF_DEADLINE"
   PERF_USED=$(( $(date +%s) - PERF_START ))
   AGENT_BUDGET_REMAIN=$(( AGENT_BUDGET_REMAIN - PERF_USED ))
   if (( AGENT_BUDGET_REMAIN < 0 )); then AGENT_BUDGET_REMAIN=0; fi
@@ -1452,6 +1494,7 @@ PERF_EOF
   if [[ "$ACC_OK" != "1" ]]; then
     echo "stage2 perf round ${PERF_ROUNDS_USED}: ACCURACY REGRESSED (rc=$ACC_GATE_RC) — rolling back submission/ and eval snapshots to best_perf/" >> "$OUT/agent.log"
     restore_best_perf
+    PERF_STALLS=$((PERF_STALLS + 1))
     LAST_STAGE2_NOTE="Round ${PERF_ROUNDS_USED} REGRESSED ACCURACY (rc=${ACC_GATE_RC}) and was automatically rolled back."
     IS_PASS=1
     FULL_RC=0
@@ -1513,6 +1556,7 @@ PY
     HAP_SCORE="$BEST_HAP_SCORE"
     LATENCY_US="$BEST_LATENCY_US"
     PERF_STATUS="$BEST_PERF_STATUS"
+    PERF_STALLS=0
     LAST_STAGE2_NOTE=""
     tail -n 1 "$STAGE2_ACC_FB" >> "$WORKSPACE/final-feedback.jsonl" 2>/dev/null || true
     tail -n 1 "$STAGE2_PERF_FB" >> "$WORKSPACE/perf-feedback.jsonl" 2>/dev/null || true
@@ -1520,6 +1564,7 @@ PY
   else
     echo "stage2 perf round ${PERF_ROUNDS_USED}: NO IMPROVEMENT (hap ${NEW_HAP:-none} vs best ${BEST_HAP_SCORE:-none}, lat ${NEW_LAT:-none} vs best ${BEST_LATENCY_US:-none}, perf_passed ${NEW_PERF_PASSED:-0} vs ${BEST_PERF_PASSED:-0}) — rolling back to best_perf/" >> "$OUT/agent.log"
     restore_best_perf
+    PERF_STALLS=$((PERF_STALLS + 1))
     LAST_STAGE2_NOTE="Round ${PERF_ROUNDS_USED} did NOT improve perf (hap=${NEW_HAP:-none}, lat=${NEW_LAT:-none}us, perf_passed=${NEW_PERF_PASSED:-0}/${NEW_PERF_STATUS:-unknown} vs best hap=${BEST_HAP_SCORE:-none}, lat=${BEST_LATENCY_US:-none}us, perf_passed=${BEST_PERF_PASSED:-0}/${BEST_PERF_STATUS:-unknown}) and was rolled back."
     HAP_SCORE="$BEST_HAP_SCORE"
     LATENCY_US="$BEST_LATENCY_US"
